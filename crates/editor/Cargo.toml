@@ -1,0 +1,24 @@
+[package]
+name = "astrae-editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+astrae-assets.workspace = true
+astrae-render.workspace = true
+egui = "=0.34.3"
+egui_extras = { version = "=0.34.3", default-features = false, features = ["svg"] }
+egui-wgpu = { version = "=0.34.3", default-features = false }
+egui-winit = { version = "=0.34.3", default-features = false, features = ["clipboard"] }
+glam.workspace = true
+gltf = { version = "1.4", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tga"] }
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+wgpu.workspace = true
+winit = "0.30"

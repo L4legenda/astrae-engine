@@ -1,0 +1,411 @@
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{Context, Result};
+use bevy_scene_format::{self as format, Entity, ResolvedScene, Resource, Scene};
+use glam::{Quat, Vec3};
+
+use super::{Document, Node, resolve_asset};
+use crate::{Camera, DirectionalLight, Transform};
+
+const CAMERA: &str = "astrae.camera.v1";
+const LIGHT: &str = "astrae.directional_light.v1";
+const DISPLAY: &str = "astrae.display.v1";
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    scene: Arc<Scene>,
+    ids: Arc<HashMap<u64, String>>,
+    camera: Camera,
+    light: DirectionalLight,
+}
+
+pub fn is_source(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("scene"))
+        && !path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(super::LEGACY_SUFFIX)
+}
+
+pub fn is_packed(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sceneb"))
+}
+
+pub fn asset_root(path: &Path) -> Result<&Path> {
+    path.ancestors()
+        .skip(1)
+        .find(|folder| {
+            folder
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("assets"))
+        })
+        .or_else(|| {
+            path.parent().map(|parent| {
+                if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                }
+            })
+        })
+        .context("scene has no asset directory")
+}
+
+pub fn read_source(path: &Path) -> Result<Scene> {
+    let bytes = format::read_limited(path, format::MAX_SOURCE_BYTES)?;
+    Scene::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))
+}
+
+pub fn legacy_json(path: &Path) -> Result<Option<serde_json::Value>> {
+    let bytes = format::read_limited(path, format::MAX_SOURCE_BYTES)?;
+    let value: serde_json::Value =
+        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
+    Ok(
+        (value.get("format").is_none() && value["scene"].is_object() && value["models"].is_array())
+            .then_some(value),
+    )
+}
+
+pub fn cook(path: &Path, root: &Path) -> Result<Vec<u8>> {
+    let source = read_source(path)?;
+    Ok(format::compress(&format::cook(&resolve(&source, root)?)?)?)
+}
+
+pub fn cook_to(path: &Path, output: &Path) -> Result<()> {
+    anyhow::ensure!(
+        is_source(path) && is_packed(output),
+        "expected a .scene source and .sceneb output"
+    );
+    let revision = format::Revision::read(output)?;
+    format::atomic_write(output, &cook(path, asset_root(path)?)?, revision)?;
+    Ok(())
+}
+
+pub fn open(path: &Path, root: &Path) -> Result<Document> {
+    if is_packed(path) {
+        let bytes = format::read_limited(path, 512 << 20)?;
+        let bytes = format::decompress(&bytes)?;
+        return project(format::PackedScene::open(&bytes, None)?.unpack()?);
+    }
+    let source = read_source(path)?;
+    let composite = source
+        .entities
+        .iter()
+        .any(|entity| entity.instance.is_some());
+    let mut document = project(resolve(&source, root)?)?;
+    if !composite {
+        // The order used for the projection is also used to associate the opaque
+        // authoring IDs with the editor's numeric handles.
+        let mut entities: Vec<_> = source.entities.iter().collect();
+        entities.sort_by(|left, right| (left.order, &left.id).cmp(&(right.order, &right.id)));
+        document.native = Some(Source {
+            ids: Arc::new(
+                entities
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, entity)| (index as u64 + 1, entity.id.clone()))
+                    .collect(),
+            ),
+            scene: Arc::new(source),
+            camera: document.camera,
+            light: document.light,
+        });
+    }
+    Ok(document)
+}
+
+fn resolve(source: &Scene, root: &Path) -> Result<ResolvedScene> {
+    Ok(format::resolve(source, &mut |resource: &Resource| {
+        let result = (|| {
+            let relative = resource
+                .path
+                .as_deref()
+                .context("nested scene requires a path")?;
+            read_source(&resolve_asset(root, Path::new(relative))?)
+        })();
+        result.map_err(|error| format::Error(format!("{error:#}")))
+    })?)
+}
+fn project(mut scene: ResolvedScene) -> Result<Document> {
+    scene
+        .entities
+        .sort_by(|left, right| (left.order, &left.id).cmp(&(right.order, &right.id)));
+    let ids: HashMap<_, _> = scene
+        .entities
+        .iter()
+        .enumerate()
+        .map(|(index, entity)| (entity.id.as_str(), index as u64 + 1))
+        .collect();
+    let mut document = Document::new(scene.name);
+    for (index, entity) in scene.entities.iter().enumerate() {
+        let mesh = entity
+            .model
+            .as_ref()
+            .and_then(|key| scene.resources.get(key))
+            .and_then(|resource| resource.path.as_deref())
+            .map(PathBuf::from);
+        let mut node = Node::new(
+            index as u64 + 1,
+            entity.name.clone().unwrap_or_else(|| entity.id.clone()),
+            mesh,
+        );
+        node.parent = entity
+            .parent
+            .as_deref()
+            .and_then(|parent| ids.get(parent).copied());
+        (node.transform, node.axis_scale) = project_transform(entity.transform);
+        if let Some(display) = entity.components.get(DISPLAY) {
+            if let Some(visible) = display["visible"].as_bool() {
+                node.visible = visible;
+            }
+            if let Ok(color) = serde_json::from_value(display["color"].clone()) {
+                node.color = color;
+            }
+        }
+        document.nodes.push(node);
+    }
+    let poses = document.world_poses()?;
+    if let Some((index, lens)) = scene
+        .entities
+        .iter()
+        .enumerate()
+        .find_map(|(index, entity)| {
+            let camera = entity.components.get("camera")?;
+            let projection = camera["projection"].as_str().unwrap_or("perspective");
+            (projection == "perspective").then_some((index, camera["lens"].as_f64()))
+        })
+    {
+        let pose = poses[&(index as u64 + 1)].0;
+        let aim = pose.transform_vector3(-Vec3::Z).normalize();
+        document.camera.position = pose.w_axis.truncate().into();
+        document.camera.yaw_degrees = aim.x.atan2(-aim.z).to_degrees();
+        document.camera.pitch_degrees = aim.y.asin().to_degrees().clamp(-89., 89.);
+        if let Some(lens) = lens {
+            document.camera.fov_degrees = (lens as f32).clamp(2., 178.);
+        }
+    }
+    if let Some((index, light)) = scene
+        .entities
+        .iter()
+        .enumerate()
+        .find_map(|(index, entity)| {
+            let light = entity.components.get("light")?;
+            (light["kind"] == "directional").then_some((index, light))
+        })
+    {
+        let pose = poses[&(index as u64 + 1)].0;
+        document.light.direction = pose.transform_vector3(-Vec3::Z).normalize().into();
+        if let Ok(color) = serde_json::from_value::<[f32; 3]>(light["color"].clone()) {
+            document.light.color = color.map(|value| value.clamp(0., 1.));
+        }
+    }
+    if let Some(camera) = scene.settings.get(CAMERA) {
+        document.camera = serde_json::from_value::<Camera>(camera.clone())?;
+    }
+    if let Some(light) = scene.settings.get(LIGHT) {
+        document.light = serde_json::from_value::<DirectionalLight>(light.clone())?;
+    }
+    document.validate()?;
+    Ok(document)
+}
+
+fn project_transform(source: format::Transform) -> (Transform, Option<[f32; 3]>) {
+    let (x, y, z) = Quat::from_array(source.rotation)
+        .normalize()
+        .to_euler(glam::EulerRot::XYZ);
+    let [sx, sy, sz] = source.scale;
+    let uniform = sx > 0. && sx == sy && sx == sz;
+    (
+        Transform {
+            translation: source.translation,
+            rotation_degrees: [x, y, z].map(f32::to_degrees),
+            scale: if uniform { sx } else { 1. },
+        },
+        (!uniform).then_some(source.scale),
+    )
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+pub fn remap_source(source: &mut Scene, remap: impl Fn(&Path) -> PathBuf) {
+    for resource in source.resources.values_mut() {
+        if let Some(path) = &mut resource.path {
+            *path = path_string(&remap(Path::new(path)));
+        }
+    }
+}
+
+impl Source {
+    pub fn remap(&mut self, remap: impl Fn(&Path) -> PathBuf) {
+        remap_source(Arc::make_mut(&mut self.scene), remap);
+    }
+}
+
+// Native scenes load by (order, ID). Keep existing metadata for branches whose
+// sibling order already matches the editor, and assign ranks only where needed.
+fn preserve_sibling_order(entities: &mut [Entity]) {
+    let mut siblings = HashMap::<_, Vec<usize>>::new();
+    for (index, entity) in entities.iter().enumerate() {
+        siblings
+            .entry(entity.parent.clone())
+            .or_default()
+            .push(index);
+    }
+    for indices in siblings.values() {
+        if indices.windows(2).all(|pair| {
+            let [a, b] = [&entities[pair[0]], &entities[pair[1]]];
+            (a.order, &a.id) <= (b.order, &b.id)
+        }) {
+            continue;
+        }
+        for (rank, &index) in indices.iter().enumerate() {
+            entities[index].order = rank as i32;
+        }
+    }
+}
+
+pub fn save(document: &Document, new_file: bool) -> Result<(Vec<u8>, Source)> {
+    document.validate()?;
+    let mut scene = document.native.as_ref().map_or_else(
+        || Scene::new(&document.name),
+        |source| (*source.scene).clone(),
+    );
+    if new_file && document.native.is_some() {
+        scene.id = Scene::new(&document.name).id;
+    }
+    scene.name.clone_from(&document.name);
+    if document
+        .native
+        .as_ref()
+        .is_none_or(|source| source.camera != document.camera)
+    {
+        scene
+            .settings
+            .insert(CAMERA.into(), serde_json::to_value(document.camera)?);
+    }
+    if document
+        .native
+        .as_ref()
+        .is_none_or(|source| source.light != document.light)
+    {
+        scene
+            .settings
+            .insert(LIGHT.into(), serde_json::to_value(document.light)?);
+    }
+    let mut previous: HashMap<_, _> = std::mem::take(&mut scene.entities)
+        .into_iter()
+        .map(|entity| (entity.id.clone(), entity))
+        .collect();
+    let mut ids = HashMap::new();
+    let mut reserved: HashSet<_> = previous.keys().cloned().collect();
+    let mut next_order = previous
+        .values()
+        .map(|entity| entity.order)
+        .max()
+        .unwrap_or(-1)
+        .saturating_add(1);
+    for node in &document.nodes {
+        let original = document
+            .native
+            .as_ref()
+            .and_then(|source| source.ids.get(&node.id));
+        let id = match original {
+            Some(id) => id.clone(),
+            None => {
+                let mut id = format!("astrae_{}", node.id);
+                while !reserved.insert(id.clone()) {
+                    id.push('_');
+                }
+                id
+            }
+        };
+        ids.insert(node.id, id);
+    }
+    for node in &document.nodes {
+        let id = &ids[&node.id];
+        let mut entity = previous.remove(id).unwrap_or_else(|| {
+            let mut entity = Entity::new(id);
+            entity.order = next_order;
+            next_order = next_order.saturating_add(1);
+            entity
+        });
+        if entity.name.is_some() || node.name != entity.id {
+            entity.name = Some(node.name.clone());
+        }
+        entity.parent = node.parent.map(|id| ids[&id].clone());
+        if project_transform(entity.transform) != (node.transform, node.axis_scale) {
+            let [x, y, z] = node.transform.rotation_degrees.map(f32::to_radians);
+            entity.transform = format::Transform {
+                translation: node.transform.translation,
+                rotation: Quat::from_euler(glam::EulerRot::XYZ, x, y, z).into(),
+                scale: node
+                    .axis_scale
+                    .unwrap_or([1.; 3])
+                    .map(|axis| axis * node.transform.scale),
+            };
+        }
+        if let Some(mesh) = &node.mesh {
+            let path = path_string(mesh);
+            let existing = entity
+                .model
+                .as_ref()
+                .and_then(|key| scene.resources.get(key))
+                .and_then(|resource| resource.path.as_ref());
+            if existing != Some(&path) {
+                let key = scene
+                    .resources
+                    .iter()
+                    .find(|(_, resource)| {
+                        resource.kind == "model"
+                            && resource.selector.is_none()
+                            && resource.path.as_ref() == Some(&path)
+                    })
+                    .map(|(key, _)| key.clone())
+                    .unwrap_or_else(|| {
+                        let mut key = format!("model_{}", node.id);
+                        while scene.resources.contains_key(&key) {
+                            key.push('_');
+                        }
+                        scene
+                            .resources
+                            .insert(key.clone(), Resource::external("model", &path));
+                        key
+                    });
+                entity.model = Some(key);
+            }
+        }
+        if entity.components.contains_key(DISPLAY)
+            || !node.visible
+            || node.color != Node::DEFAULT_COLOR
+        {
+            let mut display = entity
+                .components
+                .remove(DISPLAY)
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            display.insert("color".into(), serde_json::to_value(node.color)?);
+            display.insert("visible".into(), node.visible.into());
+            entity.components.insert(DISPLAY.into(), display.into());
+        }
+        scene.entities.push(entity);
+    }
+    preserve_sibling_order(&mut scene.entities);
+    let bytes = scene.to_source()?;
+    Ok((
+        bytes,
+        Source {
+            scene: Arc::new(scene),
+            ids: Arc::new(ids),
+            camera: document.camera,
+            light: document.light,
+        },
+    ))
+}

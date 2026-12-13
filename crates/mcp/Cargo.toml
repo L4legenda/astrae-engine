@@ -1,0 +1,11 @@
+[package]
+name = "astrae-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+astrae.workspace = true
+serde = "1"
+serde_json = "1"

@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/ecs",
+    "crates/assets",
+    "crates/render",
+    "crates/app",
+    "crates/editor",
+    "crates/scene-format",
+    "crates/mcp",
+]
+default-members = ["crates/app"]
+resolver = "3"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.97.1"
+
+[workspace.dependencies]
+astrae = { path = "crates/app" }
+astrae-ecs = { path = "crates/ecs" }
+astrae-assets = { path = "crates/assets" }
+astrae-render = { path = "crates/render" }
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.30"
+wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "wgsl"] }

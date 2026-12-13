@@ -1,0 +1,6 @@
+[
+  { "keys": ["W"], "ticks": 140, "shot": "closed-door.png" },
+  { "keys": ["E"], "ticks": 1, "turn": [85.0, 0.0] },
+  { "yaw_degrees": 0.0, "ticks": 65, "shot": "open-door.png" },
+  { "keys": ["W"], "ticks": 90, "shot": "through-doorway.png" }
+]

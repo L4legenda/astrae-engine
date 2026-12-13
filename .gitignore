@@ -1,0 +1,5 @@
+/target/
+/screenshots/
+/headless/
+__pycache__/
+*.pyc
