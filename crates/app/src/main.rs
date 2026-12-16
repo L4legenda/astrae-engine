@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail, ensure};
-use astrae::{benchmark, headless, room, scenes, window};
+use astrae::{benchmark, headless, scenes, scenes::Input, window};
 use astrae_assets::Assets;
 
 const USAGE: &str = "Usage: astrae [--scene PATH [--asset-root PATH] | --cook-scene SOURCE.scene OUTPUT.sceneb | --play PATH | --triangle | --benchmark | --headless [OPTIONS]]";
@@ -12,10 +12,10 @@ fn main() -> Result<()> {
     let mut assets = Assets::default();
     let path = Path::new("assets/scene.json");
     match command.as_deref().and_then(std::ffi::OsStr::to_str) {
-        None if command.is_none() => window::run(assets.load_scene(path)?, &assets),
+        None if command.is_none() => window::run(scenes::load(path, None, &mut assets)?, &assets),
         Some("--benchmark") => {
             ensure!(args.next().is_none(), "{USAGE}");
-            benchmark::run(assets.load_scene(path)?, &assets)
+            benchmark::run(scenes::load(path, None, &mut assets)?, &assets)
         }
         Some("--scene") => {
             let scene = PathBuf::from(args.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?);
@@ -29,12 +29,13 @@ fn main() -> Result<()> {
                 }
                 _ => bail!("{USAGE}"),
             };
-            window::run(scenes::load(&scene, root.as_deref(), &mut assets)?, &assets)
+            let runtime = Input::Scene(scene).load_runtime(root.as_deref(), &mut assets)?;
+            window::run_runtime(runtime, &assets)
         }
         Some("--play") => {
             let path = PathBuf::from(args.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?);
             ensure!(args.next().is_none(), "{USAGE}");
-            window::run_runtime(room::load(&path, &mut assets)?, &assets)
+            window::run_runtime(Input::Room(path).load_runtime(None, &mut assets)?, &assets)
         }
         Some("--cook-scene") => {
             let path = args.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
@@ -44,7 +45,7 @@ fn main() -> Result<()> {
         }
         Some("--triangle") => {
             ensure!(args.next().is_none(), "{USAGE}");
-            window::run(scenes::triangle(&mut assets), &assets)
+            window::run_runtime(Input::Triangle.load_runtime(None, &mut assets)?, &assets)
         }
         Some("--headless") => headless::run_cli(args),
         Some("--help" | "-h") => {

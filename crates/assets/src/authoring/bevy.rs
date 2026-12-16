@@ -4,12 +4,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
-use astrae_assets::{
-    Assets, Transform,
-    authoring::{Document, Node, from_matrix, resolve_asset},
+use crate::{
+    Assets, DirectionalLight, Transform,
+    authoring::{Document, Node, aim_camera, aim_direction, decompose_pose, matrix, resolve_asset},
+    files::{destination, is_model},
 };
-use glam::{Mat4, Quat, Vec3};
+use anyhow::{Context, Result, ensure};
+use glam::{Quat, Vec3};
 use serde_json::Value;
 
 pub fn copy_scene(source: &Path, target: &Path) -> Result<(Document, Vec<String>)> {
@@ -88,8 +89,7 @@ fn project_scene(
             "повторяющийся или отсутствующий ID Bevy"
         );
     }
-    let mut copied = HashMap::<PathBuf, PathBuf>::new();
-    let mut sample = Assets::default();
+    let mut importer = ModelImporter::new(root, target);
     let mut camera_seen = false;
     let mut light_seen = false;
     for (i, entry) in entries.iter().enumerate() {
@@ -123,50 +123,13 @@ fn project_scene(
             if entry["parent"].is_string() && node.parent.is_none() {
                 warnings.push(format!("{name}: родитель отсутствует"));
             }
-            let camera = &entry["components"]["camera"];
-            if !camera.is_null() && !camera_seen && node.parent.is_none() {
-                camera_seen = set_camera(
-                    &mut scene,
-                    pose,
-                    &camera["projection"],
-                    &camera["lens"],
-                    &mut warnings,
-                );
-            } else if !camera.is_null() {
-                warnings.push(format!(
-                    "{name}: дополнительная или вложенная камера пропущена"
-                ));
+            ModernComponents {
+                scene: &mut scene,
+                warnings: &mut warnings,
+                camera_seen: &mut camera_seen,
+                light_seen: &mut light_seen,
             }
-            let light = &entry["components"]["light"];
-            if !light.is_null() {
-                if light["kind"] == "directional" && node.parent.is_none() && !light_seen {
-                    if let Some(transform) = parse_pose(pose) {
-                        let direction = astrae_assets::authoring::matrix(transform)
-                            .transform_vector3(-Vec3::Z)
-                            .normalize();
-                        let color =
-                            array(&light["color"], [1., 1., 1.]).map(|value| value.clamp(0., 1.));
-                        scene.light = astrae_assets::DirectionalLight {
-                            direction: direction.into(),
-                            color,
-                        };
-                        light_seen = true;
-                    }
-                } else {
-                    warnings.push(format!("{name}: источник света пропущен"));
-                }
-            }
-            if !entry["instance"].is_null() {
-                warnings.push(format!("{name}: ссылка на вложенную сцену пропущена"));
-            }
-            if let Some(components) = entry["components"].as_object() {
-                for key in components
-                    .keys()
-                    .filter(|key| *key != "camera" && *key != "light")
-                {
-                    warnings.push(format!("{name}: компонент {key} пропущен"));
-                }
-            }
+            .apply(entry, &name, pose, node.parent.is_none());
         }
         let Some(transform) = parse_pose(pose) else {
             warnings.push(format!(
@@ -178,46 +141,7 @@ fn project_scene(
         };
         node.transform = transform;
         if let Some(reference) = reference {
-            let result = (|| -> Result<PathBuf> {
-                let relative = Path::new(reference);
-                ensure!(
-                    crate::files::is_glb(relative),
-                    "Astrae импортирует индексированные GLB из одного меша"
-                );
-                let input = resolve_asset(root, relative)?;
-                let Some(target) = target else {
-                    return Ok(relative.to_owned());
-                };
-                if let Some(path) = copied.get(&input) {
-                    return Ok(path.clone());
-                }
-                sample.load_mesh(&input)?;
-                let leaf = relative.file_name().context("пустое имя ресурса")?;
-                let folder = target.join("imported");
-                fs::create_dir_all(&folder)?;
-                resolve_asset(target, Path::new("imported"))?;
-                let mut serial = 1;
-                let output = loop {
-                    let path = PathBuf::from("imported")
-                        .join(format!("{serial}-{}", leaf.to_string_lossy()));
-                    let output = crate::files::destination(target, &path)?;
-                    match fs::OpenOptions::new()
-                        .create_new(true)
-                        .write(true)
-                        .open(output)
-                    {
-                        Ok(mut file) => {
-                            std::io::copy(&mut fs::File::open(&input)?, &mut file)?;
-                            break path;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => serial += 1,
-                        Err(e) => return Err(e.into()),
-                    }
-                };
-                copied.insert(input, output.clone());
-                Ok(output)
-            })();
-            match result {
+            match importer.import(Path::new(reference)) {
                 Ok(path) => {
                     node.mesh = Some(path);
                     warnings.push(format!("{name}: применён одноцветный материал Astrae"));
@@ -238,6 +162,117 @@ fn project_scene(
     }
     scene.bytes()?;
     Ok((scene, warnings))
+}
+
+struct ModelImporter<'a> {
+    root: &'a Path,
+    target: Option<&'a Path>,
+    copied: HashMap<PathBuf, PathBuf>,
+    sample: Assets,
+}
+
+impl<'a> ModelImporter<'a> {
+    fn new(root: &'a Path, target: Option<&'a Path>) -> Self {
+        Self {
+            root,
+            target,
+            copied: HashMap::new(),
+            sample: Assets::default(),
+        }
+    }
+
+    fn import(&mut self, relative: &Path) -> Result<PathBuf> {
+        ensure!(is_model(relative), "Astrae импортирует модели GLB и FBX");
+        let input = resolve_asset(self.root, relative)?;
+        let Some(target) = self.target else {
+            return Ok(relative.to_owned());
+        };
+        if let Some(path) = self.copied.get(&input) {
+            return Ok(path.clone());
+        }
+        self.sample.load_mesh(&input)?;
+        let leaf = relative.file_name().context("пустое имя ресурса")?;
+        let folder = target.join("imported");
+        fs::create_dir_all(&folder)?;
+        resolve_asset(target, Path::new("imported"))?;
+        let mut serial = 1;
+        let output = loop {
+            let path =
+                PathBuf::from("imported").join(format!("{serial}-{}", leaf.to_string_lossy()));
+            let output = destination(target, &path)?;
+            match fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(output)
+            {
+                Ok(mut file) => {
+                    std::io::copy(&mut fs::File::open(&input)?, &mut file)?;
+                    break path;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => serial += 1,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        self.copied.insert(input, output.clone());
+        Ok(output)
+    }
+}
+
+struct ModernComponents<'a> {
+    scene: &'a mut Document,
+    warnings: &'a mut Vec<String>,
+    camera_seen: &'a mut bool,
+    light_seen: &'a mut bool,
+}
+
+impl ModernComponents<'_> {
+    fn apply(&mut self, entry: &Value, name: &str, pose: &Value, parented: bool) {
+        let camera = &entry["components"]["camera"];
+        if !camera.is_null() && !*self.camera_seen && parented {
+            *self.camera_seen = set_camera(
+                self.scene,
+                pose,
+                &camera["projection"],
+                &camera["lens"],
+                self.warnings,
+            );
+        } else if !camera.is_null() {
+            self.warnings.push(format!(
+                "{name}: дополнительная или вложенная камера пропущена"
+            ));
+        }
+        let light = &entry["components"]["light"];
+        if !light.is_null() {
+            if light["kind"] == "directional" && parented && !*self.light_seen {
+                if let Some(transform) = parse_pose(pose) {
+                    let direction = aim_direction(matrix(transform));
+                    let color =
+                        array(&light["color"], [1., 1., 1.]).map(|value| value.clamp(0., 1.));
+                    self.scene.light = DirectionalLight {
+                        direction: direction.into(),
+                        color,
+                    };
+                    *self.light_seen = true;
+                }
+            } else {
+                self.warnings
+                    .push(format!("{name}: источник света пропущен"));
+            }
+        }
+        if !entry["instance"].is_null() {
+            self.warnings
+                .push(format!("{name}: ссылка на вложенную сцену пропущена"));
+        }
+        if let Some(components) = entry["components"].as_object() {
+            for key in components
+                .keys()
+                .filter(|key| *key != "camera" && *key != "light")
+            {
+                self.warnings
+                    .push(format!("{name}: компонент {key} пропущен"));
+            }
+        }
+    }
 }
 
 fn array<const N: usize>(value: &Value, default: [f32; N]) -> [f32; N]
@@ -261,11 +296,9 @@ fn parse_pose(pose: &Value) -> Option<Transform> {
     {
         return None;
     }
-    Some(from_matrix(Mat4::from_scale_rotation_translation(
-        Vec3::splat(x),
-        rotation.normalize(),
-        translation,
-    )))
+    let scale = Vec3::new(x, y, z);
+    let (transform, _) = decompose_pose(translation, rotation, scale, true);
+    Some(transform)
 }
 
 fn set_camera(
@@ -283,12 +316,7 @@ fn set_camera(
         warnings.push("Не удалось перенести позу камеры".into());
         return false;
     };
-    let direction = astrae_assets::authoring::matrix(transform)
-        .transform_vector3(-Vec3::Z)
-        .normalize();
-    scene.camera.position = transform.translation;
-    scene.camera.yaw_degrees = direction.x.atan2(-direction.z).to_degrees();
-    scene.camera.pitch_degrees = direction.y.asin().to_degrees().clamp(-89., 89.);
+    aim_camera(&mut scene.camera, matrix(transform));
     if let Some(fov) = lens.as_f64() {
         scene.camera.fov_degrees = (fov as f32).clamp(2., 178.);
     }

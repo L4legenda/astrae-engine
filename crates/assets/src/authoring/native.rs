@@ -6,10 +6,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use bevy_scene_format::{self as format, Entity, ResolvedScene, Resource, Scene};
-use glam::{Quat, Vec3};
+use glam::Quat;
 
-use super::{Document, Node, resolve_asset};
-use crate::{Camera, DirectionalLight, Transform};
+use super::{
+    Document, Node, aim_camera, aim_direction, decompose_pose, path_string, resolve_asset_ref,
+};
+use crate::{Camera, DirectionalLight, Transform, registry};
 
 const CAMERA: &str = "astrae.camera.v1";
 const LIGHT: &str = "astrae.directional_light.v1";
@@ -24,17 +26,11 @@ pub struct Source {
 }
 
 pub fn is_source(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("scene"))
-        && !path
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(super::LEGACY_SUFFIX)
+    super::SceneFormat::of_path(path) == super::SceneFormat::Source
 }
 
 pub fn is_packed(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("sceneb"))
+    super::SceneFormat::of_path(path) == super::SceneFormat::Packed
 }
 
 pub fn asset_root(path: &Path) -> Result<&Path> {
@@ -64,8 +60,12 @@ pub fn read_source(path: &Path) -> Result<Scene> {
 
 pub fn legacy_json(path: &Path) -> Result<Option<serde_json::Value>> {
     let bytes = format::read_limited(path, format::MAX_SOURCE_BYTES)?;
+    legacy_json_from_slice(&bytes)
+}
+
+pub fn legacy_json_from_slice(bytes: &[u8]) -> Result<Option<serde_json::Value>> {
     let value: serde_json::Value =
-        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
+        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes))?;
     Ok(
         (value.get("format").is_none() && value["scene"].is_object() && value["models"].is_array())
             .then_some(value),
@@ -73,7 +73,9 @@ pub fn legacy_json(path: &Path) -> Result<Option<serde_json::Value>> {
 }
 
 pub fn cook(path: &Path, root: &Path) -> Result<Vec<u8>> {
-    let source = read_source(path)?;
+    let mut source = read_source(path)?;
+    let index = registry::index(root)?;
+    bind_scene_refs(&mut source, &index);
     Ok(format::compress(&format::cook(&resolve(&source, root)?)?)?)
 }
 
@@ -93,7 +95,9 @@ pub fn open(path: &Path, root: &Path) -> Result<Document> {
         let bytes = format::decompress(&bytes)?;
         return project(format::PackedScene::open(&bytes, None)?.unpack()?);
     }
-    let source = read_source(path)?;
+    let mut source = read_source(path)?;
+    let index = registry::index(root)?;
+    bind_scene_refs(&mut source, &index);
     let composite = source
         .entities
         .iter()
@@ -120,14 +124,31 @@ pub fn open(path: &Path, root: &Path) -> Result<Document> {
     Ok(document)
 }
 
+fn bind_scene_refs(scene: &mut Scene, index: &registry::Index) {
+    for resource in scene.resources.values_mut() {
+        if let Some(path) = &mut resource.path {
+            let original = path.clone();
+            let mut uid = resource.uid.take();
+            let mut resolved = original.clone();
+            index.read_ref(&mut resolved, &mut uid);
+            *path = resolved;
+            resource.uid = uid;
+        }
+    }
+}
+
 fn resolve(source: &Scene, root: &Path) -> Result<ResolvedScene> {
+    let index = registry::index(root)?;
     Ok(format::resolve(source, &mut |resource: &Resource| {
-        let result = (|| {
+        let result = (|| -> Result<Scene> {
             let relative = resource
                 .path
                 .as_deref()
                 .context("nested scene requires a path")?;
-            read_source(&resolve_asset(root, Path::new(relative))?)
+            let path = resolve_asset_ref(root, Path::new(relative), resource.uid.as_deref())?;
+            let mut scene = read_source(&path)?;
+            bind_scene_refs(&mut scene, &index);
+            Ok(scene)
         })();
         result.map_err(|error| format::Error(format!("{error:#}")))
     })?)
@@ -144,17 +165,20 @@ fn project(mut scene: ResolvedScene) -> Result<Document> {
         .collect();
     let mut document = Document::new(scene.name);
     for (index, entity) in scene.entities.iter().enumerate() {
-        let mesh = entity
+        let resource = entity
             .model
             .as_ref()
-            .and_then(|key| scene.resources.get(key))
+            .and_then(|key| scene.resources.get(key));
+        let mesh = resource
             .and_then(|resource| resource.path.as_deref())
             .map(PathBuf::from);
+        let mesh_uid = resource.and_then(|resource| resource.uid.clone());
         let mut node = Node::new(
             index as u64 + 1,
             entity.name.clone().unwrap_or_else(|| entity.id.clone()),
             mesh,
         );
+        node.mesh_uid = mesh_uid;
         node.parent = entity
             .parent
             .as_deref()
@@ -182,10 +206,7 @@ fn project(mut scene: ResolvedScene) -> Result<Document> {
         })
     {
         let pose = poses[&(index as u64 + 1)].0;
-        let aim = pose.transform_vector3(-Vec3::Z).normalize();
-        document.camera.position = pose.w_axis.truncate().into();
-        document.camera.yaw_degrees = aim.x.atan2(-aim.z).to_degrees();
-        document.camera.pitch_degrees = aim.y.asin().to_degrees().clamp(-89., 89.);
+        aim_camera(&mut document.camera, pose);
         if let Some(lens) = lens {
             document.camera.fov_degrees = (lens as f32).clamp(2., 178.);
         }
@@ -200,7 +221,7 @@ fn project(mut scene: ResolvedScene) -> Result<Document> {
         })
     {
         let pose = poses[&(index as u64 + 1)].0;
-        document.light.direction = pose.transform_vector3(-Vec3::Z).normalize().into();
+        document.light.direction = aim_direction(pose).into();
         if let Ok(color) = serde_json::from_value::<[f32; 3]>(light["color"].clone()) {
             document.light.color = color.map(|value| value.clamp(0., 1.));
         }
@@ -216,23 +237,14 @@ fn project(mut scene: ResolvedScene) -> Result<Document> {
 }
 
 fn project_transform(source: format::Transform) -> (Transform, Option<[f32; 3]>) {
-    let (x, y, z) = Quat::from_array(source.rotation)
-        .normalize()
-        .to_euler(glam::EulerRot::XYZ);
     let [sx, sy, sz] = source.scale;
     let uniform = sx > 0. && sx == sy && sx == sz;
-    (
-        Transform {
-            translation: source.translation,
-            rotation_degrees: [x, y, z].map(f32::to_degrees),
-            scale: if uniform { sx } else { 1. },
-        },
-        (!uniform).then_some(source.scale),
+    decompose_pose(
+        source.translation.into(),
+        Quat::from_array(source.rotation),
+        source.scale.into(),
+        uniform,
     )
-}
-
-fn path_string(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
 }
 
 pub fn remap_source(source: &mut Scene, remap: impl Fn(&Path) -> PathBuf) {
@@ -247,6 +259,103 @@ impl Source {
     pub fn remap(&mut self, remap: impl Fn(&Path) -> PathBuf) {
         remap_source(Arc::make_mut(&mut self.scene), remap);
     }
+}
+
+fn sync_settings(document: &Document, scene: &mut Scene) -> Result<()> {
+    if document
+        .native
+        .as_ref()
+        .is_none_or(|source| source.camera != document.camera)
+    {
+        scene
+            .settings
+            .insert(CAMERA.into(), serde_json::to_value(document.camera)?);
+    }
+    if document
+        .native
+        .as_ref()
+        .is_none_or(|source| source.light != document.light)
+    {
+        scene
+            .settings
+            .insert(LIGHT.into(), serde_json::to_value(document.light)?);
+    }
+    Ok(())
+}
+
+fn merge_node(
+    scene: &mut Scene,
+    mut entity: Entity,
+    node: &Node,
+    ids: &HashMap<u64, String>,
+) -> Result<Entity> {
+    if entity.name.is_some() || node.name != entity.id {
+        entity.name = Some(node.name.clone());
+    }
+    entity.parent = node.parent.map(|id| ids[&id].clone());
+    if project_transform(entity.transform) != (node.transform, node.axis_scale) {
+        let [x, y, z] = node.transform.rotation_degrees.map(f32::to_radians);
+        entity.transform = format::Transform {
+            translation: node.transform.translation,
+            rotation: Quat::from_euler(glam::EulerRot::XYZ, x, y, z).into(),
+            scale: node
+                .axis_scale
+                .unwrap_or([1.; 3])
+                .map(|axis| axis * node.transform.scale),
+        };
+    }
+    if let Some(mesh) = &node.mesh {
+        let path = path_string(mesh);
+        let current = entity
+            .model
+            .as_ref()
+            .and_then(|key| scene.resources.get(key))
+            .and_then(|resource| resource.path.as_deref());
+        if current != Some(path.as_str()) {
+            let key = scene
+                .resources
+                .iter()
+                .find(|(_, resource)| {
+                    resource.kind == "model"
+                        && resource.selector.is_none()
+                        && resource.path.as_ref() == Some(&path)
+                })
+                .map(|(key, _)| key.clone())
+                .unwrap_or_else(|| {
+                    let mut key = format!("model_{}", node.id);
+                    while scene.resources.contains_key(&key) {
+                        key.push('_');
+                    }
+                    scene
+                        .resources
+                        .insert(key.clone(), Resource::external("model", &path));
+                    key
+                });
+            entity.model = Some(key);
+        }
+        if let Some(resource) = entity
+            .model
+            .as_ref()
+            .and_then(|key| scene.resources.get_mut(key))
+        {
+            resource.path = Some(path);
+            if node.mesh_uid.is_some() {
+                resource.uid = node.mesh_uid.clone();
+            }
+        }
+    }
+    if entity.components.contains_key(DISPLAY) || !node.visible || node.color != Node::DEFAULT_COLOR
+    {
+        let mut display = entity
+            .components
+            .remove(DISPLAY)
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        display.insert("color".into(), serde_json::to_value(node.color)?);
+        display.insert("visible".into(), node.visible.into());
+        entity.components.insert(DISPLAY.into(), display.into());
+    }
+    Ok(entity)
 }
 
 // Native scenes load by (order, ID). Keep existing metadata for branches whose
@@ -282,24 +391,7 @@ pub fn save(document: &Document, new_file: bool) -> Result<(Vec<u8>, Source)> {
         scene.id = Scene::new(&document.name).id;
     }
     scene.name.clone_from(&document.name);
-    if document
-        .native
-        .as_ref()
-        .is_none_or(|source| source.camera != document.camera)
-    {
-        scene
-            .settings
-            .insert(CAMERA.into(), serde_json::to_value(document.camera)?);
-    }
-    if document
-        .native
-        .as_ref()
-        .is_none_or(|source| source.light != document.light)
-    {
-        scene
-            .settings
-            .insert(LIGHT.into(), serde_json::to_value(document.light)?);
-    }
+    sync_settings(document, &mut scene)?;
     let mut previous: HashMap<_, _> = std::mem::take(&mut scene.entities)
         .into_iter()
         .map(|entity| (entity.id.clone(), entity))
@@ -331,70 +423,13 @@ pub fn save(document: &Document, new_file: bool) -> Result<(Vec<u8>, Source)> {
     }
     for node in &document.nodes {
         let id = &ids[&node.id];
-        let mut entity = previous.remove(id).unwrap_or_else(|| {
+        let entity = previous.remove(id).unwrap_or_else(|| {
             let mut entity = Entity::new(id);
             entity.order = next_order;
             next_order = next_order.saturating_add(1);
             entity
         });
-        if entity.name.is_some() || node.name != entity.id {
-            entity.name = Some(node.name.clone());
-        }
-        entity.parent = node.parent.map(|id| ids[&id].clone());
-        if project_transform(entity.transform) != (node.transform, node.axis_scale) {
-            let [x, y, z] = node.transform.rotation_degrees.map(f32::to_radians);
-            entity.transform = format::Transform {
-                translation: node.transform.translation,
-                rotation: Quat::from_euler(glam::EulerRot::XYZ, x, y, z).into(),
-                scale: node
-                    .axis_scale
-                    .unwrap_or([1.; 3])
-                    .map(|axis| axis * node.transform.scale),
-            };
-        }
-        if let Some(mesh) = &node.mesh {
-            let path = path_string(mesh);
-            let existing = entity
-                .model
-                .as_ref()
-                .and_then(|key| scene.resources.get(key))
-                .and_then(|resource| resource.path.as_ref());
-            if existing != Some(&path) {
-                let key = scene
-                    .resources
-                    .iter()
-                    .find(|(_, resource)| {
-                        resource.kind == "model"
-                            && resource.selector.is_none()
-                            && resource.path.as_ref() == Some(&path)
-                    })
-                    .map(|(key, _)| key.clone())
-                    .unwrap_or_else(|| {
-                        let mut key = format!("model_{}", node.id);
-                        while scene.resources.contains_key(&key) {
-                            key.push('_');
-                        }
-                        scene
-                            .resources
-                            .insert(key.clone(), Resource::external("model", &path));
-                        key
-                    });
-                entity.model = Some(key);
-            }
-        }
-        if entity.components.contains_key(DISPLAY)
-            || !node.visible
-            || node.color != Node::DEFAULT_COLOR
-        {
-            let mut display = entity
-                .components
-                .remove(DISPLAY)
-                .and_then(|value| value.as_object().cloned())
-                .unwrap_or_default();
-            display.insert("color".into(), serde_json::to_value(node.color)?);
-            display.insert("visible".into(), node.visible.into());
-            entity.components.insert(DISPLAY.into(), display.into());
-        }
+        let entity = merge_node(&mut scene, entity, node, &ids)?;
         scene.entities.push(entity);
     }
     preserve_sibling_order(&mut scene.entities);

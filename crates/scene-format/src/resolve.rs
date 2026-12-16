@@ -1,4 +1,13 @@
-use crate::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    Entity, EntityPatch, Error, MAX_ENTITIES, MAX_INSTANCE_DEPTH, MAX_RESOURCES, Resource, Result,
+    Scene, ensure,
+    validation::{label, topological_order, validate_parts, validate_value},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Dependency {
@@ -79,7 +88,7 @@ impl ResolvedScene {
             "Invalid resolved scene identity",
         )?;
         for value in self.settings.values() {
-            crate::validate_value(value, &ids, &self.resources, true, 0)?;
+            validate_value(value, &ids, &self.resources, true, 0)?;
         }
         Ok(())
     }

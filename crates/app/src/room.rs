@@ -3,6 +3,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use astrae_assets::{
     Assets, Camera, DirectionalLight, Material, MaterialId, Mesh, Object, Scene, Transform, Vertex,
+    color_is_valid,
 };
 use astrae_ecs::{Commands, Entity, Stage, World};
 use glam::Vec3;
@@ -65,7 +66,7 @@ impl BoxSpec {
                 .size
                 .into_iter()
                 .all(|size| size.is_finite() && size > 0.0)
-            && valid_color(self.color)
+            && color_is_valid(self.color)
     }
 
     fn object(&self, assets: &mut Assets) -> Object {
@@ -101,7 +102,7 @@ impl Room {
             self.solids.iter().all(BoxSpec::valid)
                 && self.door.body.valid()
                 && self.button.body.valid()
-                && valid_color(self.button.on_color),
+                && color_is_valid(self.button.on_color),
             "invalid room box"
         );
         ensure!(
@@ -111,24 +112,8 @@ impl Room {
                 && self.door.speed > 0.0,
             "door lift and speed must be positive"
         );
-        ensure!(
-            self.camera.position.into_iter().all(f32::is_finite)
-                && self.camera.yaw_degrees.is_finite()
-                && self.camera.pitch_degrees.abs() <= 89.0
-                && (1.0..179.0).contains(&self.camera.fov_degrees)
-                && self.camera.near.is_finite()
-                && self.camera.near > 0.0
-                && self.camera.far.is_finite()
-                && self.camera.far > self.camera.near,
-            "invalid camera"
-        );
-        ensure!(
-            Vec3::from_array(self.light.direction)
-                .try_normalize()
-                .is_some()
-                && valid_color(self.light.color),
-            "invalid room light"
-        );
+        self.camera.validate()?;
+        self.light.validate()?;
         let eye = Vec3::from_array(self.camera.position);
         let body = player_bounds(eye);
         ensure!(
@@ -189,12 +174,6 @@ impl Room {
             .unwrap();
         Ok(runtime)
     }
-}
-
-fn valid_color(color: [f32; 3]) -> bool {
-    color
-        .into_iter()
-        .all(|channel| (0.0..=1.0).contains(&channel))
 }
 
 fn add_color(assets: &mut Assets, base_color: [f32; 3]) -> MaterialId {

@@ -1,0 +1,98 @@
+use std::{collections::HashMap, path::Path};
+
+use egui::{Rect, Sense, Ui, Vec2, pos2, vec2};
+
+use crate::{
+    components::{
+        button::Button,
+        icon,
+        surface::{Effect, Surface},
+        text::{self, TextWrap},
+    },
+    editor::Browser,
+    theme::{FOLDER as GOLD, Icon, TEXT},
+};
+
+use super::{Action, filename, menu};
+
+pub(super) fn folder_row(
+    ui: &mut Ui,
+    browser: &Browser,
+    children: &HashMap<&Path, Vec<&Path>>,
+    path: &Path,
+    depth: usize,
+    action: &mut Option<Action>,
+) {
+    let root = path.as_os_str().is_empty();
+    let open = root || browser.expanded.contains(path);
+    let indent = (3. + 14. * depth as f32).min(ui.available_width() * 0.45);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::hover());
+    let active = browser.folder == path;
+    let toggle = Rect::from_min_size(row.min + vec2(indent, 2.), vec2(19., 24.));
+    let item = Rect::from_min_max(pos2(toggle.right() + 2., row.top()), row.max);
+    if !root
+        && children.contains_key(path)
+        && ui
+            .put(
+                toggle,
+                Button::icon_only(
+                    if open { Icon::Down } else { Icon::Forward },
+                    if open {
+                        "Свернуть папку"
+                    } else {
+                        "Развернуть папку"
+                    },
+                )
+                .tint(TEXT)
+                .icon_size(12.)
+                .size([19., 24.]),
+            )
+            .clicked()
+    {
+        *action = Some(Action::Expand(path.to_owned()));
+    }
+    let response = ui.interact(item, ui.id().with(path), Sense::click());
+    Surface::new(4.)
+        .active(active)
+        .effect(Effect::Editor { strength: 1. })
+        .paint(ui, &response);
+    let icon_rect =
+        Rect::from_center_size(pos2(item.left() + 12., item.center().y), Vec2::splat(14.));
+    icon::paint_rect(
+        ui,
+        if open { Icon::Open } else { Icon::Folder },
+        GOLD,
+        icon_rect,
+    );
+    let name = if root {
+        "Ассеты".into()
+    } else {
+        filename(path)
+    };
+    text::paint(
+        ui,
+        Rect::from_min_max(item.min + vec2(26., 0.), item.max),
+        &name,
+        12.,
+        TEXT,
+        TextWrap::Lines(1),
+    );
+    if response.clicked() {
+        *action = Some(Action::Enter(path.to_owned()));
+    }
+    if !root {
+        menu(&response, &browser.folder, Some((path, true)), action);
+    }
+    if open && let Some(items) = children.get(path) {
+        for child in items {
+            folder_row(
+                ui,
+                browser,
+                children,
+                child,
+                depth + usize::from(!root),
+                action,
+            );
+        }
+    }
+}

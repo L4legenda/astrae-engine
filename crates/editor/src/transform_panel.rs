@@ -1,10 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
 use astrae_assets::authoring::Document;
-use egui::{Rect, RichText, Stroke, Ui, UiBuilder, pos2, vec2};
+use egui::{Rect, Stroke, Ui, UiBuilder, pos2, vec2};
 use glam::Vec3;
 
 use crate::{
+    components::{
+        button::Button,
+        fields::{NumberField, NumberStyle, Vector3Field, Vector3Style},
+        surface::{Effect, Surface},
+    },
     editor::Tab,
     selection::Target,
     theme,
@@ -101,7 +106,10 @@ impl TransformPanel {
                 Stroke::new(1.0_f32, theme::EDGE),
                 egui::StrokeKind::Inside,
             );
-            theme::control_surface(ui, &response, self.open, 4., 1.);
+            Surface::new(4.)
+                .active(self.open)
+                .effect(Effect::Editor { strength: 1. })
+                .paint(ui, &response);
             painter.text(
                 layout.tab.center(),
                 egui::Align2::CENTER_CENTER,
@@ -139,9 +147,12 @@ impl TransformPanel {
                         ui.strong("Трансформация");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let label = if *local { "Локально" } else { "Мир" };
-                            let button = ui.add_sized([68., 23.], egui::Button::new(label));
-                            if button
-                                .on_hover_text("Пространство координат инспектора и гизмо")
+                            if ui
+                                .add(
+                                    Button::action(label)
+                                        .size([68., 23.])
+                                        .tooltip("Пространство координат инспектора и гизмо"),
+                                )
                                 .clicked()
                             {
                                 *local = !*local;
@@ -158,54 +169,30 @@ impl TransformPanel {
                         if values.is_empty() {
                             continue;
                         }
-                        ui.label(label);
-                        ui.horizontal(|ui| {
-                            for axis in 0..3 {
-                                let mut value = values[0][axis];
-                                let mixed = values
-                                    .iter()
-                                    .any(|other| (other[axis] - value).abs() > 1e-5);
-                                let original = value;
-                                let color = theme::VIEW_AXES[axis];
-                                ui.label(RichText::new(["X", "Y", "Z"][axis]).color(color));
-                                let widget = egui::DragValue::new(&mut value)
-                                    .speed(speed)
-                                    .fixed_decimals(2)
-                                    .update_while_editing(false)
-                                    .custom_formatter(move |value, _| {
-                                        if mixed && (value - f64::from(original)).abs() < 1e-5 {
-                                            "—".to_owned()
-                                        } else {
-                                            format!("{value:.2}")
-                                        }
-                                    });
-                                let can_edit = !(pose.camera_selected
-                                    && property == Property::Rotation
-                                    && axis == 2);
-                                let edit = ui
-                                    .add_enabled_ui(can_edit, |ui| ui.add_sized([60., 22.], widget))
-                                    .inner;
-                                dragging |= edit.dragged();
-                                if edit.changed() {
-                                    updates.push((property, axis, value));
-                                }
+                        let edit = Vector3Field::new(label, values, speed)
+                            .style(Vector3Style::Transform)
+                            .enabled([
+                                true,
+                                true,
+                                !(pose.camera_selected && property == Property::Rotation),
+                            ])
+                            .show(ui);
+                        dragging |= edit.dragging;
+                        for (axis, value) in edit.values.into_iter().enumerate() {
+                            if let Some(value) = value {
+                                updates.push((property, axis, value));
                             }
-                        });
+                        }
                     }
                     if let Some(mut fov) = pose.fov {
-                        ui.horizontal(|ui| {
-                            ui.label("Обзор, °");
-                            let edit = ui.add(
-                                egui::DragValue::new(&mut fov)
-                                    .speed(0.2)
-                                    .range(2.0..=178.)
-                                    .update_while_editing(false),
-                            );
-                            dragging |= edit.dragged();
-                            if edit.changed() {
-                                updates.push((Property::Lens, 0, fov));
-                            }
-                        });
+                        let edit = NumberField::new("Обзор, °", &mut fov, 0.2)
+                            .range(2.0..=178.)
+                            .style(NumberStyle::Transform)
+                            .show(ui);
+                        dragging |= edit.dragged();
+                        if edit.changed() {
+                            updates.push((Property::Lens, 0, fov));
+                        }
                     }
                 });
             if !updates.is_empty() {

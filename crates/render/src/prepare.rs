@@ -65,16 +65,16 @@ pub struct FrameStats {
     pub draws: usize,
 }
 
-struct Frustum([Vec4; 6]);
+pub(crate) struct Frustum([Vec4; 6]);
 
 impl Frustum {
-    fn new(matrix: Mat4) -> Self {
+    pub(crate) fn new(matrix: Mat4) -> Self {
         let [x, y, z, w] = matrix.transpose().to_cols_array_2d().map(Vec4::from_array);
         // WebGPU clip depth runs from 0 to w. Expand slightly to keep grazing spheres.
         Self([w + x, w - x, w + y, w - y, z, w - z].map(|plane| plane / plane.truncate().length()))
     }
 
-    fn contains_sphere(&self, center: Vec3, radius: f32) -> bool {
+    pub(crate) fn contains_sphere(&self, center: Vec3, radius: f32) -> bool {
         self.0
             .iter()
             .all(|plane| plane.dot(center.extend(1.0)) >= -radius - 0.001)

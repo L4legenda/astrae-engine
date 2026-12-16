@@ -1,0 +1,275 @@
+use egui::{Frame, Rect, RichText, Sense, Stroke, Ui, vec2};
+use glam::Vec3;
+
+use crate::{
+    components::{
+        fields::{NumberField, Vector3Field},
+        icon,
+        text::{self, TextWrap},
+    },
+    editor::Tab,
+    selection::Target,
+    theme::{AMBER, EDGE, Icon, MUTED, PANEL, TEXT},
+};
+
+use super::outliner::{button_info, row_surface};
+
+pub(super) fn inspector_identity(tab: Option<&Tab>) -> (Icon, String, String, bool) {
+    let Some(tab) = tab else {
+        return (
+            Icon::Cursor,
+            "Сцена не открыта".into(),
+            "Откройте файл сцены внизу".into(),
+            false,
+        );
+    };
+    if tab.is_model {
+        return (
+            Icon::Box,
+            tab.document.name.clone(),
+            "Просмотр 3D-модели".into(),
+            false,
+        );
+    }
+    if let Some(node) = tab
+        .document
+        .nodes
+        .iter()
+        .find(|node| tab.selected_node() == Some(node.id))
+    {
+        let (icon, kind) = if node.mesh.is_some() {
+            (Icon::Box, "3D-модель")
+        } else {
+            (Icon::Folder, "Узел сцены")
+        };
+        return (icon, node.name.clone(), kind.into(), true);
+    }
+    match tab.selection.active() {
+        Some(Target::Camera) => (
+            Icon::Camera,
+            "Главная камера".into(),
+            "Камера сцены".into(),
+            true,
+        ),
+        Some(Target::Environment) => (Icon::Globe, "Окружение".into(), "Свет сцены".into(), false),
+        _ => (
+            Icon::Cursor,
+            "Выберите объект или камеру".into(),
+            "В 3D-виде или в дереве сцены".into(),
+            false,
+        ),
+    }
+}
+
+pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str) {
+    if tab.selection.active().is_none() {
+        return;
+    }
+    let before = tab.document.clone();
+    let mut found = false;
+    if let Some(index) = tab
+        .document
+        .nodes
+        .iter()
+        .position(|node| tab.selected_node() == Some(node.id))
+    {
+        found = node_properties(ui, tab, index, query);
+    } else if tab.selection.active() == Some(Target::Camera) {
+        found |= section(
+            ui,
+            "Преобразование",
+            "положение поворот наклон",
+            query,
+            |ui| {
+                let camera = &mut tab.document.camera;
+                row3(ui, "Положение", &mut camera.position, 0.05);
+                number(ui, "Поворот", &mut camera.yaw_degrees, 0.2, -360.0..=360.);
+                number(ui, "Наклон", &mut camera.pitch_degrees, 0.2, -89.0..=89.);
+            },
+        );
+        found |= section(
+            ui,
+            "Объектив",
+            "fov обзор проекция",
+            query,
+            |ui| {
+                number(
+                    ui,
+                    "Обзор, °",
+                    &mut tab.document.camera.fov_degrees,
+                    0.2,
+                    2.0..=178.,
+                );
+            },
+        );
+    } else if tab.selection.active() == Some(Target::Environment) {
+        found = section(
+            ui,
+            "Свет сцены",
+            "направление цвет",
+            query,
+            |ui| {
+                row3(ui, "Направление", &mut tab.document.light.direction, 0.01);
+                if Vec3::from_array(tab.document.light.direction).length_squared() < 1e-8 {
+                    tab.document.light.direction = before.light.direction;
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Цвет");
+                    edit_color(ui, &mut tab.document.light.color);
+                });
+            },
+        );
+    }
+    if !found && !query.is_empty() {
+        ui.label(RichText::new("Свойства не найдены").size(12.).color(MUTED));
+    }
+    tab.checkpoint(before);
+}
+
+fn node_properties(ui: &mut Ui, tab: &mut Tab, index: usize, query: &str) -> bool {
+    let id = tab.document.nodes[index].id;
+    let parents: Vec<_> = tab
+        .document
+        .nodes
+        .iter()
+        .filter(|node| node.id != id && node.mesh.is_none())
+        .map(|node| (node.id, node.name.clone()))
+        .collect();
+    let node = &mut tab.document.nodes[index];
+    let old_parent = node.parent;
+    let mut found = section(
+        ui,
+        "Объект",
+        "имя видимость родитель",
+        query,
+        |ui| {
+            ui.add(egui::TextEdit::singleline(&mut node.name).desired_width(f32::INFINITY));
+            ui.checkbox(&mut node.visible, "Виден");
+            let label = parents
+                .iter()
+                .find(|(id, _)| Some(*id) == node.parent)
+                .map(|(_, name)| name.as_str())
+                .unwrap_or("Корень");
+            egui::ComboBox::from_id_salt(("parent", id))
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut node.parent, None, "Корень");
+                    for (parent, name) in &parents {
+                        ui.selectable_value(&mut node.parent, Some(*parent), name);
+                    }
+                });
+        },
+    );
+    found |= section(
+        ui,
+        "Преобразование",
+        "положение вращение масштаб",
+        query,
+        |ui| {
+            row3(ui, "Положение", &mut node.transform.translation, 0.05);
+            row3(ui, "Вращение, °", &mut node.transform.rotation_degrees, 0.5);
+            number(
+                ui,
+                "Масштаб",
+                &mut node.transform.scale,
+                0.01,
+                0.001..=1000.,
+            );
+        },
+    );
+    if let Some(path) = node.mesh.as_ref() {
+        found |= section(ui, "Модель", "ресурс цвет", query, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(path.display().to_string())
+                        .size(11.)
+                        .color(MUTED),
+                )
+                .truncate(),
+            );
+            ui.horizontal(|ui| {
+                ui.label("Цвет");
+                edit_color(ui, &mut node.color);
+            });
+        });
+    }
+    if node.parent != old_parent && tab.document.world_poses().is_err() {
+        tab.document.nodes[index].parent = old_parent;
+        ui.label(RichText::new("Группа уже находится внутри объекта").color(AMBER));
+    }
+    found
+}
+
+fn section(
+    ui: &mut Ui,
+    name: &str,
+    keywords: &str,
+    query: &str,
+    fields: impl FnOnce(&mut Ui),
+) -> bool {
+    if !query.is_empty() && !name.to_lowercase().contains(query) && !keywords.contains(query) {
+        return false;
+    }
+    Frame::new()
+        .fill(PANEL)
+        .inner_margin(7)
+        .corner_radius(6.)
+        .stroke(Stroke::new(1.0_f32, EDGE))
+        .show(ui, |ui| {
+            let id = ui.id().with(name);
+            let mut open = ui
+                .ctx()
+                .data(|data| data.get_temp::<bool>(id))
+                .unwrap_or(true);
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 23.), Sense::click());
+            if response.clicked() {
+                open = !open;
+                ui.ctx().data_mut(|data| data.insert_temp(id, open));
+            }
+            let reveal = open || !query.is_empty();
+            row_surface(ui, &response, 4., None, false);
+            icon::paint(
+                ui,
+                if reveal { Icon::Down } else { Icon::Forward },
+                MUTED,
+                rect.left_center() + vec2(8., 0.),
+                11.,
+            );
+            text::paint(
+                ui,
+                Rect::from_min_max(rect.min + vec2(19., 0.), rect.max),
+                name,
+                13.,
+                TEXT,
+                TextWrap::SingleLine,
+            );
+            button_info(&response, name);
+            if reveal {
+                fields(ui);
+            }
+        });
+    true
+}
+
+fn edit_color(ui: &mut Ui, value: &mut [f32; 3]) {
+    let mut color = *value;
+    if ui.color_edit_button_rgb(&mut color).changed() {
+        *value = color;
+    }
+}
+
+fn number(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut f32,
+    speed: f32,
+    range: std::ops::RangeInclusive<f32>,
+) {
+    NumberField::new(name, value, speed).range(range).show(ui);
+}
+
+fn row3(ui: &mut Ui, label: &str, values: &mut [f32; 3], step: f32) {
+    let edit = Vector3Field::new(label, std::slice::from_ref(values), step).show(ui);
+    edit.apply(values);
+}

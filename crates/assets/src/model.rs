@@ -1,0 +1,1417 @@
+//! Full model import for games: GLB and FBX with PBR materials, textures,
+//! skeletons and skeletal animations. The older flat `Mesh`/`Material` API in
+//! `lib.rs` stays available for the editor and simple scenes.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Quat, Vec3};
+use serde::Deserialize;
+
+use crate::Assets;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModelId(pub usize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModelMeshId(pub usize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PbrMaterialId(pub usize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TextureId(pub usize);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct ModelVertex {
+    pub position: [f32; 3],
+    pub normal: [f32; 3],
+    pub uv: [f32; 2],
+    pub joints: [u16; 4],
+    pub weights: [f32; 4],
+    /// Optional per-vertex RGBA tint (white for ordinary imported models;
+    /// hologram marker geometry carries baked colors here).
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MorphTarget {
+    /// Vertex position displacements (mesh space).
+    pub positions: Vec<[f32; 3]>,
+    /// Vertex normal displacements (mesh space).
+    pub normals: Vec<[f32; 3]>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelMesh {
+    pub vertices: Vec<ModelVertex>,
+    pub indices: Vec<u32>,
+    /// Bounding sphere radius in mesh space.
+    pub radius: f32,
+    /// Morph targets (position/normal deltas) in mesh space.
+    pub morph_targets: Vec<MorphTarget>,
+    /// Default morph weights authored on the glTF mesh.
+    pub default_weights: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlphaMode {
+    Opaque,
+    Mask,
+    Blend,
+    Add,
+}
+
+#[derive(Clone, Debug)]
+pub struct PbrMaterial {
+    pub name: String,
+    /// Linear RGB(A), multiplied with the base colour texture.
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub base_color_texture: Option<TextureId>,
+    pub metallic_roughness_texture: Option<TextureId>,
+    pub emissive_texture: Option<TextureId>,
+    pub normal_texture: Option<TextureId>,
+    pub alpha_mode: AlphaMode,
+    pub double_sided: bool,
+    pub unlit: bool,
+    /// Optional vertex flutter: `[amplitude_m, frequency_hz]` (paper/cloth).
+    pub flutter: [f32; 2],
+}
+
+impl Default for PbrMaterial {
+    fn default() -> Self {
+        Self {
+            name: "default".to_owned(),
+            base_color: [0.8, 0.8, 0.8, 1.0],
+            metallic: 0.0,
+            roughness: 0.8,
+            emissive: [0.0; 3],
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            emissive_texture: None,
+            normal_texture: None,
+            alpha_mode: AlphaMode::Opaque,
+            double_sided: false,
+            unlit: false,
+            flutter: [0.0, 0.0],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Texture {
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+    /// Straight (non-premultiplied) RGBA8 pixels.
+    pub rgba: Vec<u8>,
+    pub srgb: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelPrimitive {
+    pub mesh: ModelMeshId,
+    pub material: PbrMaterialId,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelNode {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+    /// Extra mesh-space transform (FBX geometry nodes, skinning offsets).
+    pub mesh_transform: Mat4,
+    pub primitives: Vec<ModelPrimitive>,
+    pub skin: Option<usize>,
+    pub visible: bool,
+    /// Morph weights for this node (length = max morph targets of its meshes).
+    pub weights: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelSkin {
+    /// Node indices of the joints, in skin order.
+    pub joints: Vec<usize>,
+    pub inverse_bind: Vec<Mat4>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnimationInterpolation {
+    Linear,
+    Step,
+}
+
+#[derive(Clone, Debug)]
+pub enum AnimationValues {
+    Translations(Vec<Vec3>),
+    Rotations(Vec<Quat>),
+    Scales(Vec<Vec3>),
+    /// Morph target weights, one vector per keyframe.
+    Weights(Vec<Vec<f32>>),
+}
+
+#[derive(Clone, Debug)]
+pub struct AnimationChannel {
+    pub node: usize,
+    pub times: Vec<f32>,
+    pub values: AnimationValues,
+    pub interpolation: AnimationInterpolation,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelAnimation {
+    pub name: String,
+    pub channels: Vec<AnimationChannel>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NodePose {
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Model {
+    pub name: String,
+    pub nodes: Vec<ModelNode>,
+    pub skins: Vec<ModelSkin>,
+    pub animations: Vec<ModelAnimation>,
+}
+
+impl ModelNode {
+    pub fn local_matrix(&self, pose: &NodePose) -> Mat4 {
+        Mat4::from_scale_rotation_translation(pose.scale, pose.rotation, pose.translation)
+    }
+}
+
+impl Model {
+    pub fn rest_pose(&self) -> Vec<NodePose> {
+        self.nodes
+            .iter()
+            .map(|node| NodePose {
+                translation: node.translation,
+                rotation: node.rotation,
+                scale: node.scale,
+            })
+            .collect()
+    }
+
+    pub fn animation_duration(&self, animation: usize) -> f32 {
+        self.animations
+            .get(animation)
+            .map(|animation| {
+                animation
+                    .channels
+                    .iter()
+                    .filter_map(|channel| channel.times.last().copied())
+                    .fold(0.0f32, f32::max)
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// Default morph weights for every node (from node/mesh defaults).
+    pub fn rest_weights(&self) -> Vec<Vec<f32>> {
+        self.nodes.iter().map(|node| node.weights.clone()).collect()
+    }
+
+    /// Sample morph-target weight animations at `time` seconds. Channels that
+    /// are not weight animations are ignored; nodes without weights are left
+    /// untouched.
+    pub fn sample_weights(&self, animation: usize, time: f32, weights: &mut [Vec<f32>]) {
+        let Some(animation) = self.animations.get(animation) else {
+            return;
+        };
+        for channel in &animation.channels {
+            let AnimationValues::Weights(values) = &channel.values else {
+                continue;
+            };
+            let Some(target) = weights.get_mut(channel.node) else {
+                continue;
+            };
+            if values.is_empty() {
+                continue;
+            }
+            let (a, b, alpha) = sample_index(&channel.times, time);
+            let left = &values[a.min(values.len() - 1)];
+            let right = &values[b.min(values.len() - 1)];
+            target.resize(left.len(), 0.0);
+            for (index, weight) in target.iter_mut().enumerate() {
+                let l = left.get(index).copied().unwrap_or(0.0);
+                let r = right.get(index).copied().unwrap_or(l);
+                *weight = match channel.interpolation {
+                    AnimationInterpolation::Step => l,
+                    AnimationInterpolation::Linear => l + (r - l) * alpha,
+                };
+            }
+        }
+    }
+
+    /// Apply `animation` at `time` seconds onto `poses` (start from
+    /// [`Model::rest_pose`]). Out-of-range times clamp to the ends of the clip.
+    pub fn sample_animation(&self, animation: usize, time: f32, poses: &mut [NodePose]) {
+        let Some(animation) = self.animations.get(animation) else {
+            return;
+        };
+        for channel in &animation.channels {
+            let Some(pose) = poses.get_mut(channel.node) else {
+                continue;
+            };
+            match &channel.values {
+                AnimationValues::Translations(values) => {
+                    pose.translation =
+                        sample_vec3(&channel.times, values, channel.interpolation, time);
+                }
+                AnimationValues::Rotations(values) => {
+                    pose.rotation =
+                        sample_quat(&channel.times, values, channel.interpolation, time);
+                }
+                AnimationValues::Weights(_) => {}
+                AnimationValues::Scales(values) => {
+                    pose.scale = sample_vec3(&channel.times, values, channel.interpolation, time);
+                }
+            }
+        }
+    }
+
+    /// World-space transforms for every node at the given local poses.
+    pub fn world_matrices(&self, poses: &[NodePose]) -> Vec<Mat4> {
+        let count = self.nodes.len();
+        let mut result = vec![Mat4::IDENTITY; count];
+        let mut done = vec![false; count];
+        for start in 0..count {
+            if done[start] {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut current = Some(start);
+            while let Some(node) = current {
+                if done[node] {
+                    break;
+                }
+                chain.push(node);
+                current = self.nodes[node].parent;
+            }
+            for &node in chain.iter().rev() {
+                let local = self.nodes[node].local_matrix(&poses[node]);
+                result[node] = match self.nodes[node].parent {
+                    Some(parent) => result[parent] * local,
+                    None => local,
+                };
+                done[node] = true;
+            }
+        }
+        result
+    }
+
+    /// Skinning matrices for one skin: `joint_world * inverse_bind`.
+    pub fn joint_matrices(&self, skin: usize, world: &[Mat4]) -> Vec<Mat4> {
+        let Some(skin) = self.skins.get(skin) else {
+            return Vec::new();
+        };
+        skin.joints
+            .iter()
+            .enumerate()
+            .map(|(index, &joint)| {
+                let world = world.get(joint).copied().unwrap_or(Mat4::IDENTITY);
+                let bind = skin
+                    .inverse_bind
+                    .get(index)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                world * bind
+            })
+            .collect()
+    }
+}
+
+fn pick<T>(values: Vec<T>, cubic: bool) -> Vec<T> {
+    if cubic {
+        values.into_iter().skip(1).step_by(3).collect()
+    } else {
+        values
+    }
+}
+
+fn sample_index(times: &[f32], time: f32) -> (usize, usize, f32) {
+    if times.len() < 2 || time <= times[0] {
+        return (0, 0, 0.0);
+    }
+    let last = times.len() - 1;
+    if time >= times[last] {
+        return (last, last, 0.0);
+    }
+    let mut low = 0usize;
+    let mut high = last;
+    while high - low > 1 {
+        let middle = (low + high) / 2;
+        if times[middle] <= time {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    let span = times[high] - times[low];
+    let alpha = if span > 0.0 {
+        ((time - times[low]) / span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (low, high, alpha)
+}
+
+fn sample_vec3(
+    times: &[f32],
+    values: &[Vec3],
+    interpolation: AnimationInterpolation,
+    time: f32,
+) -> Vec3 {
+    if values.is_empty() {
+        return Vec3::ZERO;
+    }
+    let (a, b, alpha) = sample_index(times, time);
+    let left = values.get(a).copied().unwrap_or(Vec3::ZERO);
+    match interpolation {
+        AnimationInterpolation::Step => left,
+        AnimationInterpolation::Linear => {
+            let right = values.get(b).copied().unwrap_or(left);
+            left.lerp(right, alpha)
+        }
+    }
+}
+
+fn sample_quat(
+    times: &[f32],
+    values: &[Quat],
+    interpolation: AnimationInterpolation,
+    time: f32,
+) -> Quat {
+    if values.is_empty() {
+        return Quat::IDENTITY;
+    }
+    let (a, b, alpha) = sample_index(times, time);
+    let left = values.get(a).copied().unwrap_or(Quat::IDENTITY);
+    match interpolation {
+        AnimationInterpolation::Step => left,
+        AnimationInterpolation::Linear => {
+            let right = values.get(b).copied().unwrap_or(left);
+            left.normalize().slerp(right.normalize(), alpha)
+        }
+    }
+}
+
+/// Static scenes need geometry and material factors. The full player also
+/// loads texture pixels for PBR rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ModelPayload {
+    Geometry,
+    Textures,
+}
+
+impl Assets {
+    pub fn add_model_mesh(&mut self, mesh: ModelMesh) -> ModelMeshId {
+        let id = ModelMeshId(self.model_meshes.len());
+        self.model_meshes.push(mesh);
+        self.model_mesh_versions.push(0);
+        id
+    }
+
+    /// Replace a mesh in place (used for CPU-skinned, morphed or deformed
+    /// geometry) and bump its revision so the renderer re-uploads it.
+    pub fn replace_model_mesh(&mut self, id: ModelMeshId, mesh: ModelMesh) -> bool {
+        let Some(slot) = self.model_meshes.get_mut(id.0) else {
+            return false;
+        };
+        *slot = mesh;
+        if let Some(version) = self.model_mesh_versions.get_mut(id.0) {
+            *version = version.wrapping_add(1);
+        }
+        true
+    }
+
+    pub fn model_mesh_version(&self, id: ModelMeshId) -> u64 {
+        self.model_mesh_versions.get(id.0).copied().unwrap_or(0)
+    }
+
+    pub fn add_pbr_material(&mut self, material: PbrMaterial) -> PbrMaterialId {
+        let id = PbrMaterialId(self.pbr_materials.len());
+        self.pbr_materials.push(material);
+        id
+    }
+
+    pub fn add_texture(&mut self, texture: Texture) -> TextureId {
+        let id = TextureId(self.textures.len());
+        self.textures.push(texture);
+        id
+    }
+
+    pub fn model(&self, id: ModelId) -> &Model {
+        &self.models[id.0]
+    }
+
+    pub fn model_mesh(&self, id: ModelMeshId) -> &ModelMesh {
+        &self.model_meshes[id.0]
+    }
+
+    pub fn pbr_material(&self, id: PbrMaterialId) -> &PbrMaterial {
+        &self.pbr_materials[id.0]
+    }
+
+    pub fn texture(&self, id: TextureId) -> &Texture {
+        &self.textures[id.0]
+    }
+
+    pub fn model_ids(&self) -> std::ops::Range<usize> {
+        0..self.models.len()
+    }
+
+    pub fn model_mesh_ids(&self) -> std::ops::Range<usize> {
+        0..self.model_meshes.len()
+    }
+
+    pub fn pbr_material_ids(&self) -> std::ops::Range<usize> {
+        0..self.pbr_materials.len()
+    }
+
+    pub fn texture_ids(&self) -> std::ops::Range<usize> {
+        0..self.textures.len()
+    }
+
+    /// Load an image file as a texture. Repeated loads of the same path and
+    /// colour space share one texture.
+    pub fn load_texture_file(&mut self, path: &Path, srgb: bool) -> Result<TextureId> {
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("resolving texture {}", path.display()))?;
+        let key = (canonical.clone(), srgb);
+        if let Some(id) = self.texture_paths.get(&key) {
+            return Ok(*id);
+        }
+        let bytes = std::fs::read(&canonical)
+            .with_context(|| format!("reading texture {}", canonical.display()))?;
+        let image = image::load_from_memory(&bytes)
+            .with_context(|| format!("decoding texture {}", canonical.display()))?;
+        let rgba = image.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let id = self.add_texture(Texture {
+            label: canonical.display().to_string(),
+            width,
+            height,
+            rgba: rgba.into_raw(),
+            srgb,
+        });
+        self.texture_paths.insert(key, id);
+        Ok(id)
+    }
+
+    /// Load a model from a GLB or FBX file. Textures are resolved relative to
+    /// the model file; the clinic FBX palette is resolved from the project's
+    /// `assets` directory.
+    pub fn load_model(&mut self, path: &Path) -> Result<ModelId> {
+        let canonical = super::canonical_path(path)?;
+        self.load_canonical_model(&canonical, ModelPayload::Textures)
+    }
+
+    pub(crate) fn load_canonical_model(
+        &mut self,
+        canonical: &Path,
+        payload: ModelPayload,
+    ) -> Result<ModelId> {
+        let key = (canonical.to_owned(), payload);
+        if let Some(id) = self.model_paths.get(&key) {
+            return Ok(*id);
+        }
+        use crate::files::ModelFormat;
+        let format = ModelFormat::of_path(canonical)
+            .with_context(|| format!("unsupported model format: {}", canonical.display()))?;
+        let bytes = std::fs::read(canonical)
+            .with_context(|| format!("reading model {}", canonical.display()))?;
+        let name = canonical
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut model = match format {
+            ModelFormat::Glb => self.decode_glb(canonical, &bytes, payload)?,
+            ModelFormat::Fbx => self.decode_fbx(canonical, &bytes, payload)?,
+        };
+        model.name = name;
+        let id = ModelId(self.models.len());
+        self.models.push(model);
+        self.model_paths.insert(key, id);
+        Ok(id)
+    }
+
+    fn decode_glb(&mut self, path: &Path, bytes: &[u8], payload: ModelPayload) -> Result<Model> {
+        let sanitized = sanitize_glb(bytes);
+        let document =
+            gltf::Gltf::from_slice(sanitized.as_deref().unwrap_or(bytes)).context("parsing GLB")?;
+        let blob = document
+            .blob
+            .as_deref()
+            .context("expected a GLB binary chunk")?;
+        ensure!(
+            document.buffers().all(
+                |buffer| matches!(buffer.source(), gltf::buffer::Source::Bin)
+                    && buffer.length() <= blob.len()
+            ),
+            "expected embedded GLB geometry buffers"
+        );
+        let base = path.parent().unwrap_or(Path::new("."));
+        let mut texture_cache: HashMap<(usize, bool), TextureId> = HashMap::new();
+        let mut material_cache: HashMap<usize, PbrMaterialId> = HashMap::new();
+        let default_material = self.add_pbr_material(PbrMaterial::default());
+        for material in document.materials() {
+            let index = material.index().unwrap_or(0);
+            let id = self.glb_material(blob, base, &material, &mut texture_cache, payload);
+            material_cache.insert(index, id);
+        }
+
+        let mut parents: Vec<Option<usize>> = vec![None; document.nodes().count()];
+        for node in document.nodes() {
+            for child in node.children() {
+                ensure!(
+                    parents[child.index()].replace(node.index()).is_none(),
+                    "GLB node has multiple parents"
+                );
+            }
+        }
+        let reachable = |mut pending: Vec<gltf::Node<'_>>| {
+            let mut visited = vec![false; parents.len()];
+            while let Some(node) = pending.pop() {
+                if !std::mem::replace(&mut visited[node.index()], true) {
+                    pending.extend(node.children());
+                }
+            }
+            visited
+        };
+        let roots = document
+            .nodes()
+            .filter(|node| parents[node.index()].is_none())
+            .collect();
+        ensure!(
+            reachable(roots).iter().all(|visited| *visited),
+            "GLB node hierarchy contains a cycle"
+        );
+        let scene = (payload == ModelPayload::Geometry)
+            .then(|| {
+                document
+                    .default_scene()
+                    .or_else(|| document.scenes().next())
+            })
+            .flatten();
+        let visible = scene.map(|scene| reachable(scene.nodes().collect()));
+
+        let mut nodes = Vec::with_capacity(document.nodes().len());
+        for node in document.nodes() {
+            let (translation, rotation, scale) = node.transform().decomposed();
+            let mut primitives = Vec::new();
+            let mut mesh_weights: Vec<f32> = Vec::new();
+            if let Some(mesh) = node.mesh() {
+                if let Some(weights) = mesh.weights() {
+                    mesh_weights = weights.to_vec();
+                }
+                for primitive in mesh.primitives() {
+                    ensure!(
+                        primitive.mode() == gltf::mesh::Mode::Triangles,
+                        "GLB {}: unsupported primitive mode",
+                        path.display()
+                    );
+                    let reader = primitive.reader(|_| Some(blob));
+                    let Some(positions) = reader.read_positions() else {
+                        continue;
+                    };
+                    let positions: Vec<[f32; 3]> = positions.collect();
+                    let normals: Option<Vec<[f32; 3]>> =
+                        reader.read_normals().map(|normals| normals.collect());
+                    let uvs: Option<Vec<[f32; 2]>> = reader
+                        .read_tex_coords(0)
+                        .map(|uvs| uvs.into_f32().collect());
+                    let joints: Option<Vec<[u16; 4]>> = reader
+                        .read_joints(0)
+                        .map(|joints| joints.into_u16().collect());
+                    let weights: Option<Vec<[f32; 4]>> = reader
+                        .read_weights(0)
+                        .map(|weights| weights.into_f32().collect());
+                    let indices: Vec<u32> = reader
+                        .read_indices()
+                        .map(|indices| indices.into_u32().collect())
+                        .unwrap_or_else(|| (0..positions.len() as u32).collect());
+                    ensure!(
+                        !positions.is_empty()
+                            && positions.iter().all(|p| Vec3::from_array(*p).is_finite())
+                            && !indices.is_empty()
+                            && indices.len().is_multiple_of(3)
+                            && indices
+                                .iter()
+                                .all(|&index| (index as usize) < positions.len()),
+                        "GLB {}: invalid triangle geometry",
+                        path.display()
+                    );
+                    let mut vertices = Vec::with_capacity(positions.len());
+                    for (index, position) in positions.iter().enumerate() {
+                        let normal = normals
+                            .as_ref()
+                            .and_then(|normals| normals.get(index))
+                            .map(|normal| Vec3::from_array(*normal).normalize_or_zero())
+                            .filter(|normal| normal.length_squared() > 0.5)
+                            .unwrap_or(Vec3::Y);
+                        let uv = uvs
+                            .as_ref()
+                            .and_then(|uvs| uvs.get(index))
+                            .copied()
+                            .unwrap_or([0.0, 0.0]);
+                        let mut joint = joints
+                            .as_ref()
+                            .and_then(|joints| joints.get(index))
+                            .copied()
+                            .unwrap_or([0; 4]);
+                        let mut weight = weights
+                            .as_ref()
+                            .and_then(|weights| weights.get(index))
+                            .copied()
+                            .unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                        let sum: f32 = weight.iter().sum();
+                        if sum > 1e-6 {
+                            for value in &mut weight {
+                                *value /= sum;
+                            }
+                        } else {
+                            weight = [1.0, 0.0, 0.0, 0.0];
+                            joint = [0; 4];
+                        }
+                        vertices.push(ModelVertex {
+                            position: *position,
+                            normal: normal.to_array(),
+                            uv,
+                            joints: joint,
+                            weights: weight,
+                            color: [1.0, 1.0, 1.0, 1.0],
+                        });
+                    }
+                    if normals.is_none() {
+                        compute_normals(&mut vertices, &indices);
+                    }
+                    let morph_targets: Vec<MorphTarget> = primitive
+                        .reader(|_| Some(blob))
+                        .read_morph_targets()
+                        .map(|(positions, normals, _tangents)| {
+                            let positions: Vec<[f32; 3]> =
+                                positions.map(|values| values.collect()).unwrap_or_default();
+                            let normals: Vec<[f32; 3]> =
+                                normals.map(|values| values.collect()).unwrap_or_default();
+                            let normals = if normals.len() == positions.len() {
+                                normals
+                            } else {
+                                vec![[0.0; 3]; positions.len()]
+                            };
+                            MorphTarget { positions, normals }
+                        })
+                        .collect();
+                    let radius = vertices
+                        .iter()
+                        .map(|vertex| Vec3::from_array(vertex.position).length())
+                        .fold(0.0f32, f32::max);
+                    let default_weights = if mesh_weights.len() == morph_targets.len() {
+                        mesh_weights.clone()
+                    } else {
+                        vec![0.0; morph_targets.len()]
+                    };
+                    let mesh = self.add_model_mesh(ModelMesh {
+                        vertices,
+                        indices,
+                        radius,
+                        morph_targets,
+                        default_weights,
+                    });
+                    let material = primitive
+                        .material()
+                        .index()
+                        .and_then(|index| material_cache.get(&index).copied())
+                        .unwrap_or(default_material);
+                    primitives.push(ModelPrimitive { mesh, material });
+                }
+            }
+            let target_count = primitives
+                .iter()
+                .map(|primitive| self.model_mesh(primitive.mesh).morph_targets.len())
+                .max()
+                .unwrap_or(0);
+            let mut weights = if node
+                .weights()
+                .is_some_and(|node_weights| node_weights.len() == target_count && target_count > 0)
+            {
+                node.weights()
+                    .map(|values| values.to_vec())
+                    .unwrap_or_default()
+            } else if mesh_weights.len() == target_count {
+                mesh_weights.clone()
+            } else {
+                vec![0.0; target_count]
+            };
+            if weights.len() != target_count {
+                weights.resize(target_count, 0.0);
+            }
+            nodes.push(ModelNode {
+                name: node.name().unwrap_or_default().to_owned(),
+                parent: parents.get(node.index()).copied().flatten(),
+                translation: Vec3::from_array(translation),
+                rotation: Quat::from_array(rotation).normalize(),
+                scale: Vec3::from_array(scale),
+                mesh_transform: Mat4::IDENTITY,
+                primitives,
+                skin: node.skin().map(|skin| skin.index()),
+                visible: visible.as_ref().is_none_or(|nodes| nodes[node.index()]),
+                weights,
+            });
+        }
+
+        let mut skins = Vec::new();
+        for skin in document.skins() {
+            let joints: Vec<usize> = skin.joints().map(|node| node.index()).collect();
+            let reader = skin.reader(|_| Some(blob));
+            let inverse_bind: Vec<Mat4> = reader
+                .read_inverse_bind_matrices()
+                .map(|matrices| {
+                    matrices
+                        .map(|matrix| Mat4::from_cols_array_2d(&matrix))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec![Mat4::IDENTITY; joints.len()]);
+            skins.push(ModelSkin {
+                joints,
+                inverse_bind,
+            });
+        }
+
+        let mut animations = Vec::new();
+        for animation in document.animations() {
+            let mut channels = Vec::new();
+            for channel in animation.channels() {
+                let node = channel.target().node().index();
+                let reader = channel.reader(|_| Some(blob));
+                let Some(times) = reader.read_inputs() else {
+                    continue;
+                };
+                let times: Vec<f32> = times.collect();
+                let interpolation = match channel.sampler().interpolation() {
+                    gltf::animation::Interpolation::Linear => AnimationInterpolation::Linear,
+                    gltf::animation::Interpolation::Step => AnimationInterpolation::Step,
+                    gltf::animation::Interpolation::CubicSpline => AnimationInterpolation::Linear,
+                };
+                let cubic = channel.sampler().interpolation()
+                    == gltf::animation::Interpolation::CubicSpline;
+
+                let Some(outputs) = reader.read_outputs() else {
+                    continue;
+                };
+                let values = match outputs {
+                    gltf::animation::util::ReadOutputs::Translations(values) => {
+                        AnimationValues::Translations(pick(
+                            values.map(Vec3::from_array).collect(),
+                            cubic,
+                        ))
+                    }
+                    gltf::animation::util::ReadOutputs::Rotations(rotations) => {
+                        AnimationValues::Rotations(pick(
+                            rotations
+                                .into_f32()
+                                .map(|rotation| Quat::from_array(rotation).normalize())
+                                .collect(),
+                            cubic,
+                        ))
+                    }
+                    gltf::animation::util::ReadOutputs::Scales(values) => {
+                        AnimationValues::Scales(pick(values.map(Vec3::from_array).collect(), cubic))
+                    }
+                    gltf::animation::util::ReadOutputs::MorphTargetWeights(weights) => {
+                        let target_count =
+                            nodes.get(node).map(|node| node.weights.len()).unwrap_or(0);
+                        if target_count == 0 {
+                            continue;
+                        }
+                        let flat: Vec<f32> = weights.into_f32().collect();
+                        let values: Vec<Vec<f32>> = flat
+                            .chunks(target_count)
+                            .map(|chunk| chunk.to_vec())
+                            .collect();
+                        AnimationValues::Weights(values)
+                    }
+                };
+                channels.push(AnimationChannel {
+                    node,
+                    times,
+                    values,
+                    interpolation,
+                });
+            }
+            animations.push(ModelAnimation {
+                name: animation.name().unwrap_or_default().to_owned(),
+                channels,
+            });
+        }
+
+        Ok(Model {
+            name: String::new(),
+            nodes,
+            skins,
+            animations,
+        })
+    }
+
+    fn glb_material(
+        &mut self,
+        blob: &[u8],
+        base: &Path,
+        material: &gltf::Material<'_>,
+        texture_cache: &mut HashMap<(usize, bool), TextureId>,
+        payload: ModelPayload,
+    ) -> PbrMaterialId {
+        let pbr = material.pbr_metallic_roughness();
+        let base_factor = pbr.base_color_factor();
+        let mut base_color_texture = None;
+        let mut metallic_roughness_texture = None;
+        let mut emissive_texture = None;
+        let mut normal_texture = None;
+        if payload == ModelPayload::Textures {
+            if let Some(info) = pbr.base_color_texture() {
+                base_color_texture =
+                    self.glb_texture(blob, base, &info.texture(), true, texture_cache);
+            }
+            if let Some(info) = pbr.metallic_roughness_texture() {
+                metallic_roughness_texture =
+                    self.glb_texture(blob, base, &info.texture(), false, texture_cache);
+            }
+            if let Some(info) = material.emissive_texture() {
+                emissive_texture =
+                    self.glb_texture(blob, base, &info.texture(), true, texture_cache);
+            }
+            if let Some(info) = material.normal_texture() {
+                normal_texture =
+                    self.glb_texture(blob, base, &info.texture(), false, texture_cache);
+            }
+        }
+        let alpha_mode = match material.alpha_mode() {
+            gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+            gltf::material::AlphaMode::Mask => AlphaMode::Mask,
+            gltf::material::AlphaMode::Blend => AlphaMode::Blend,
+        };
+        let emissive_factor = material.emissive_factor();
+        let emissive_strength = material.emissive_strength().unwrap_or(1.0);
+        self.add_pbr_material(PbrMaterial {
+            name: material.name().unwrap_or_default().to_owned(),
+            base_color: base_factor,
+            metallic: pbr.metallic_factor(),
+            roughness: pbr.roughness_factor().clamp(0.04, 1.0),
+            emissive: Vec3::from_array(emissive_factor)
+                .to_array()
+                .map(|v| v * emissive_strength),
+            base_color_texture,
+            metallic_roughness_texture,
+            emissive_texture,
+            normal_texture,
+            alpha_mode,
+            double_sided: material.double_sided(),
+            unlit: material.unlit(),
+            flutter: [0.0, 0.0],
+        })
+    }
+
+    fn glb_texture(
+        &mut self,
+        blob: &[u8],
+        base: &Path,
+        texture: &gltf::Texture<'_>,
+        srgb: bool,
+        cache: &mut HashMap<(usize, bool), TextureId>,
+    ) -> Option<TextureId> {
+        let index = texture.index();
+        if let Some(id) = cache.get(&(index, srgb)) {
+            return Some(*id);
+        }
+        let image = texture.source();
+        let label = image
+            .name()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("texture {index}"));
+        let id = match image.source() {
+            gltf::image::Source::View { view, .. } => {
+                let buffer = view.buffer();
+                if !matches!(buffer.source(), gltf::buffer::Source::Bin) {
+                    return None;
+                }
+                let start = view.offset();
+                let end = start + view.length();
+                let bytes = blob.get(start..end)?;
+                let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+                let (width, height) = rgba.dimensions();
+                self.add_texture(Texture {
+                    label,
+                    width,
+                    height,
+                    rgba: rgba.into_raw(),
+                    srgb,
+                })
+            }
+            gltf::image::Source::Uri { uri, .. } => {
+                let relative = uri.replace("%20", " ");
+                let path = base.join(relative);
+                self.load_texture_file(&path, srgb).ok()?
+            }
+        };
+        cache.insert((index, srgb), id);
+        Some(id)
+    }
+
+    fn decode_fbx(&mut self, path: &Path, bytes: &[u8], payload: ModelPayload) -> Result<Model> {
+        let scene = ufbx::load_memory(
+            bytes,
+            ufbx::LoadOpts {
+                file_format: ufbx::FileFormat::Fbx,
+                geometry_transform_handling: ufbx::GeometryTransformHandling::HelperNodes,
+                inherit_mode_handling: ufbx::InheritModeHandling::HelperNodes,
+                space_conversion: ufbx::SpaceConversion::AdjustTransforms,
+                target_axes: ufbx::axes_right_handed_y_up(),
+                target_unit_meters: 1.0,
+                generate_missing_normals: true,
+                normalize_normals: true,
+                ignore_animation: true,
+                load_external_files: false,
+                use_blender_pbr_material: true,
+                node_depth_limit: 256,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("reading FBX {}: {}", path.display(), error.description)
+        })?;
+        let scene: &ufbx::Scene = &scene;
+        ensure!(
+            !scene.meshes.is_empty(),
+            "FBX {} has no polygon meshes",
+            path.display()
+        );
+
+        let root = asset_root(path);
+        let palette = if path.starts_with(root.join("models").join("clinic_rooms")) {
+            self.load_palette(&root, payload)?
+        } else {
+            None
+        };
+        let mut material_cache: HashMap<u32, PbrMaterialId> = HashMap::new();
+        let mut fallback: Option<PbrMaterialId> = None;
+        for material in &scene.materials {
+            let id = if let Some(palette) = &palette {
+                let name: &str = &material.element.name;
+                *palette.get(name).with_context(|| {
+                    format!(
+                        "FBX {} references clinic material {name:?} missing from materials.json",
+                        path.display()
+                    )
+                })?
+            } else {
+                material_cache
+                    .get(&material.element.typed_id)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        let pbr = &material.pbr;
+                        let base = if pbr.base_color.has_value {
+                            [
+                                pbr.base_color.value_vec4.x as f32,
+                                pbr.base_color.value_vec4.y as f32,
+                                pbr.base_color.value_vec4.z as f32,
+                                pbr.base_color.value_vec4.w as f32,
+                            ]
+                        } else {
+                            [0.65, 0.65, 0.65, 1.0]
+                        };
+                        let factor = if pbr.base_factor.has_value {
+                            pbr.base_factor.value_vec4.x as f32
+                        } else {
+                            1.0
+                        };
+                        self.add_pbr_material(PbrMaterial {
+                            name: material.element.name.to_string(),
+                            base_color: [
+                                base[0] * factor,
+                                base[1] * factor,
+                                base[2] * factor,
+                                base[3],
+                            ],
+                            metallic: if pbr.metalness.has_value {
+                                pbr.metalness.value_vec4.x as f32
+                            } else {
+                                0.0
+                            },
+                            roughness: if pbr.roughness.has_value {
+                                pbr.roughness.value_vec4.x as f32
+                            } else {
+                                0.65
+                            },
+                            emissive: if pbr.emission_color.has_value {
+                                let value = pbr.emission_color.value_vec4;
+                                [value.x as f32, value.y as f32, value.z as f32]
+                            } else {
+                                [0.0; 3]
+                            },
+                            double_sided: material.features.double_sided.enabled,
+                            unlit: material.features.unlit.enabled,
+                            ..Default::default()
+                        })
+                    })
+            };
+            material_cache.insert(material.element.typed_id, id);
+        }
+
+        let mut nodes = Vec::with_capacity(scene.nodes.len());
+        for node in &scene.nodes {
+            let mut primitives = Vec::new();
+            if let Some(mesh) = &node.mesh {
+                let material_for = |slot: usize| -> Option<u32> {
+                    node.materials
+                        .get(slot)
+                        .or_else(|| mesh.materials.get(slot))
+                        .map(|material| material.element.typed_id)
+                };
+                for part in &mesh.material_parts {
+                    let Some(part_mesh) = fbx_mesh_part(mesh, part)? else {
+                        continue;
+                    };
+                    let mesh_id = self.add_model_mesh(part_mesh);
+                    let material = material_for(part.index as usize)
+                        .and_then(|typed| material_cache.get(&typed).copied())
+                        .unwrap_or_else(|| {
+                            *fallback.get_or_insert_with(|| {
+                                self.add_pbr_material(PbrMaterial::default())
+                            })
+                        });
+                    primitives.push(ModelPrimitive {
+                        mesh: mesh_id,
+                        material,
+                    });
+                }
+            }
+            let t = node.local_transform;
+            nodes.push(ModelNode {
+                name: node.element.name.to_string(),
+                parent: node.parent.as_ref().and_then(|parent| {
+                    scene
+                        .nodes
+                        .iter()
+                        .position(|candidate| candidate.element.typed_id == parent.element.typed_id)
+                }),
+                translation: Vec3::new(
+                    t.translation.x as f32,
+                    t.translation.y as f32,
+                    t.translation.z as f32,
+                ),
+                rotation: Quat::from_xyzw(
+                    t.rotation.x as f32,
+                    t.rotation.y as f32,
+                    t.rotation.z as f32,
+                    t.rotation.w as f32,
+                )
+                .normalize(),
+                scale: Vec3::new(t.scale.x as f32, t.scale.y as f32, t.scale.z as f32),
+                mesh_transform: Mat4::IDENTITY,
+                primitives,
+                skin: None,
+                visible: node.visible || node.is_root,
+                weights: Vec::new(),
+            });
+        }
+        Ok(Model {
+            name: String::new(),
+            nodes,
+            skins: Vec::new(),
+            animations: Vec::new(),
+        })
+    }
+
+    fn load_palette(
+        &mut self,
+        root: &Path,
+        payload: ModelPayload,
+    ) -> Result<Option<HashMap<String, PbrMaterialId>>> {
+        let path = root
+            .join("models")
+            .join("clinic_rooms")
+            .join("materials.json");
+        let Ok(path) = path.canonicalize() else {
+            return Ok(None);
+        };
+        let key = (path.clone(), payload);
+        if let Some(palette) = self.palettes.get(&key) {
+            return Ok(Some(palette.clone()));
+        }
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("reading material palette {}", path.display()))?;
+        let entries: HashMap<String, PaletteMaterial> = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing material palette {}", path.display()))?;
+        let mut palette = HashMap::with_capacity(entries.len());
+        for (name, entry) in entries {
+            let mut texture = |name: Option<&str>, srgb: bool| -> Option<TextureId> {
+                let name = name.filter(|_| payload == ModelPayload::Textures)?;
+                self.load_texture_file(&root.join(name), srgb).ok()
+            };
+            let base_color_texture = texture(entry.base_color_texture.as_deref(), true);
+            let metallic_roughness_texture =
+                texture(entry.metallic_roughness_texture.as_deref(), false);
+            let emissive_texture = texture(entry.emissive_texture.as_deref(), true);
+            let material = self.add_pbr_material(PbrMaterial {
+                name: name.clone(),
+                base_color: entry.base_color,
+                metallic: entry.metallic,
+                roughness: entry.roughness.clamp(0.04, 1.0),
+                emissive: entry.emissive,
+                base_color_texture,
+                metallic_roughness_texture,
+                emissive_texture,
+                normal_texture: None,
+                alpha_mode: if entry.blend {
+                    AlphaMode::Blend
+                } else {
+                    AlphaMode::Opaque
+                },
+                double_sided: entry.double_sided,
+                unlit: entry.unlit,
+                flutter: [0.0, 0.0],
+            });
+            palette.insert(name, material);
+        }
+        self.palettes.insert(key, palette.clone());
+        Ok(Some(palette))
+    }
+}
+
+#[derive(Deserialize)]
+struct PaletteMaterial {
+    base_color: [f32; 4],
+    #[serde(default)]
+    metallic: f32,
+    #[serde(default = "one")]
+    roughness: f32,
+    #[serde(default)]
+    emissive: [f32; 3],
+    #[serde(default)]
+    unlit: bool,
+    #[serde(default)]
+    blend: bool,
+    #[serde(default)]
+    double_sided: bool,
+    #[serde(default)]
+    base_color_texture: Option<String>,
+    #[serde(default)]
+    metallic_roughness_texture: Option<String>,
+    #[serde(default)]
+    emissive_texture: Option<String>,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+fn asset_root(path: &Path) -> PathBuf {
+    path.ancestors()
+        .skip(1)
+        .find(|folder| {
+            folder
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("assets"))
+        })
+        .or_else(|| path.parent())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Remove vendor-specific vertex attributes (for example Godot's
+/// `_CLOTH_CLEARANCE`) that strict glTF readers reject. Standard attributes are
+/// kept untouched; `None` means the file did not need rewriting.
+fn sanitize_glb(bytes: &[u8]) -> Option<Vec<u8>> {
+    fn scrub(attributes: &mut serde_json::Map<String, serde_json::Value>, changed: &mut bool) {
+        attributes.retain(|key, _| {
+            let keep = matches!(key.as_str(), "POSITION" | "NORMAL" | "TANGENT")
+                || key.starts_with("TEXCOORD_")
+                || key.starts_with("COLOR_")
+                || key.starts_with("JOINTS_")
+                || key.starts_with("WEIGHTS_");
+            if !keep {
+                *changed = true;
+            }
+            keep
+        });
+    }
+    if bytes.len() < 20 || &bytes[0..4] != b"glTF" {
+        return None;
+    }
+    let json_length = u32::from_le_bytes(bytes[12..16].try_into().ok()?) as usize;
+    let json_type = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+    if json_type != 0x4E4F_534A || 20 + json_length > bytes.len() {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes[20..20 + json_length]).ok()?;
+    let mut changed = false;
+    for mesh in value.get_mut("meshes")?.as_array_mut()? {
+        let Some(primitives) = mesh.get_mut("primitives").and_then(|p| p.as_array_mut()) else {
+            continue;
+        };
+        for primitive in primitives {
+            if let Some(attributes) = primitive
+                .get_mut("attributes")
+                .and_then(|a| a.as_object_mut())
+            {
+                scrub(attributes, &mut changed);
+            }
+            if let Some(targets) = primitive.get_mut("targets").and_then(|t| t.as_array_mut()) {
+                for target in targets {
+                    if let Some(attributes) = target.as_object_mut() {
+                        scrub(attributes, &mut changed);
+                    }
+                }
+            }
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut json = serde_json::to_vec(&value).ok()?;
+    let padding = (4 - json.len() % 4) % 4;
+    json.extend(std::iter::repeat_n(b' ', padding));
+    let rest = &bytes[20 + json_length..];
+    let total = 12 + 8 + json.len() + rest.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&bytes[0..4]);
+    out.extend_from_slice(&bytes[4..8]);
+    out.extend_from_slice(&(total as u32).to_le_bytes());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+    out.extend_from_slice(&json);
+    out.extend_from_slice(rest);
+    Some(out)
+}
+
+fn compute_normals(vertices: &mut [ModelVertex], indices: &[u32]) {
+    let mut normals = vec![Vec3::ZERO; vertices.len()];
+    for triangle in indices.chunks_exact(3) {
+        let [a, b, c] = [
+            triangle[0] as usize,
+            triangle[1] as usize,
+            triangle[2] as usize,
+        ];
+        if a >= vertices.len() || b >= vertices.len() || c >= vertices.len() {
+            continue;
+        }
+        let pa = Vec3::from_array(vertices[a].position);
+        let pb = Vec3::from_array(vertices[b].position);
+        let pc = Vec3::from_array(vertices[c].position);
+        let normal = (pb - pa).cross(pc - pa);
+        normals[a] += normal;
+        normals[b] += normal;
+        normals[c] += normal;
+    }
+    for (vertex, normal) in vertices.iter_mut().zip(normals) {
+        let normal = normal.try_normalize().unwrap_or(Vec3::Y);
+        vertex.normal = normal.to_array();
+    }
+}
+
+fn fbx_vector(value: ufbx::Vec3) -> Vec3 {
+    Vec3::new(value.x as f32, value.y as f32, value.z as f32)
+}
+
+fn fbx_mesh_part(mesh: &ufbx::Mesh, part: &ufbx::MeshPart) -> Result<Option<ModelMesh>> {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut triangles = Vec::new();
+    let mut lookup: HashMap<[u32; 4], u32> = HashMap::new();
+    for &face_index in &part.face_indices {
+        let face_index = face_index as usize;
+        let Some(&face) = mesh.faces.get(face_index) else {
+            bail!("FBX: invalid face index");
+        };
+        if face.num_indices < 3 || mesh.face_hole.get(face_index) == Some(&true) {
+            continue;
+        }
+        let count = ufbx::triangulate_face_vec(&mut triangles, mesh, face) as usize * 3;
+        for &corner in &triangles[..count] {
+            let corner = corner as usize;
+            let key = [
+                mesh.vertex_position
+                    .indices
+                    .get(corner)
+                    .copied()
+                    .unwrap_or(u32::MAX),
+                mesh.vertex_normal
+                    .indices
+                    .get(corner)
+                    .copied()
+                    .unwrap_or(u32::MAX),
+                mesh.vertex_uv
+                    .indices
+                    .get(corner)
+                    .copied()
+                    .unwrap_or(u32::MAX),
+                u32::MAX,
+            ];
+            let index = if let Some(index) = lookup.get(&key) {
+                *index
+            } else {
+                let position = mesh
+                    .vertex_position
+                    .values
+                    .get(key[0] as usize)
+                    .map(|&value| fbx_vector(value))
+                    .context("FBX: invalid vertex index")?;
+                let normal = mesh
+                    .vertex_normal
+                    .values
+                    .get(key[1] as usize)
+                    .map(|&value| fbx_vector(value))
+                    .and_then(Vec3::try_normalize)
+                    .unwrap_or(Vec3::Y);
+                if !position.is_finite() || !normal.is_finite() {
+                    bail!("FBX: non-finite vertex data");
+                }
+                let uv = if mesh.vertex_uv.exists {
+                    mesh.vertex_uv
+                        .values
+                        .get(key[2] as usize)
+                        .map(|uv| [uv.x as f32, 1.0 - uv.y as f32])
+                        .unwrap_or([0.0, 0.0])
+                } else {
+                    [0.0, 0.0]
+                };
+                let index = vertices.len() as u32;
+                vertices.push(ModelVertex {
+                    position: position.to_array(),
+                    normal: normal.to_array(),
+                    uv,
+                    joints: [0; 4],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                });
+                lookup.insert(key, index);
+                index
+            };
+            indices.push(index);
+        }
+    }
+    if indices.is_empty() {
+        return Ok(None);
+    }
+    let radius = vertices
+        .iter()
+        .map(|vertex| Vec3::from_array(vertex.position).length())
+        .fold(0.0f32, f32::max);
+    Ok(Some(ModelMesh {
+        vertices,
+        indices,
+        radius,
+        morph_targets: Vec::new(),
+        default_weights: Vec::new(),
+    }))
+}

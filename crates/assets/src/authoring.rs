@@ -7,11 +7,40 @@ use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::{Assets, Camera, DirectionalLight, Material, Object, Scene, Transform};
+use crate::{Assets, Camera, DirectionalLight, Material, MeshId, Object, Scene, Transform};
 
+pub mod bevy;
 pub mod native;
 pub const SUFFIX: &str = ".scene";
 pub const LEGACY_SUFFIX: &str = ".astrae.scene";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneFormat {
+    Source,
+    Packed,
+    Legacy,
+    Flat,
+}
+
+impl SceneFormat {
+    pub fn of_path(path: &Path) -> Self {
+        match path.extension() {
+            Some(ext) if ext.eq_ignore_ascii_case("scene") => {
+                if path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(LEGACY_SUFFIX)
+                {
+                    Self::Legacy
+                } else {
+                    Self::Source
+                }
+            }
+            Some(ext) if ext.eq_ignore_ascii_case("sceneb") => Self::Packed,
+            _ => Self::Flat,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,6 +61,9 @@ pub struct Node {
     pub name: String,
     pub parent: Option<u64>,
     pub mesh: Option<PathBuf>,
+    /// Stable identity of the mesh asset, independent of its current path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_uid: Option<String>,
     pub color: [f32; 3],
     pub visible: bool,
     pub transform: Transform,
@@ -47,6 +79,7 @@ impl Node {
             id,
             name,
             mesh,
+            mesh_uid: None,
             parent: None,
             color: Self::DEFAULT_COLOR,
             visible: true,
@@ -57,6 +90,17 @@ impl Node {
                 scale: 1.,
             },
         }
+    }
+
+    /// Load the model using the same UID-first lookup in the player and editor.
+    pub fn load_mesh(&self, root: &Path, assets: &mut Assets) -> Result<Option<MeshId>> {
+        self.mesh
+            .as_ref()
+            .map(|path| {
+                let path = resolve_asset_ref(root, path, self.mesh_uid.as_deref())?;
+                assets.load_mesh(&path)
+            })
+            .transpose()
     }
 
     pub fn local_matrix(&self) -> Mat4 {
@@ -93,10 +137,33 @@ impl Document {
             return native::open(path, native::asset_root(path)?);
         }
         let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        let document: Self =
-            serde_json::from_slice(&data).with_context(|| format!("parsing {}", path.display()))?;
+        Self::from_slice(&data).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Decode a legacy `.astrae.scene` document from a snapshot of its bytes.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        let document: Self = serde_json::from_slice(bytes)?;
         document.validate()?;
         Ok(document)
+    }
+
+    /// Open any editable scene form: native source, packed scene, legacy
+    /// `.astrae.scene`, a Bevy legacy source or a flat `scene.json`.
+    /// Bevy legacy JSON left in a `.scene` file is projected on demand.
+    pub fn open(path: &Path, root: &Path) -> Result<Self> {
+        if native::is_source(path) || native::is_packed(path) {
+            match native::open(path, root) {
+                Err(error) if native::is_source(path) => {
+                    let legacy = native::legacy_json(path).ok().flatten().ok_or(error)?;
+                    Ok(bevy::project_legacy(&legacy, root)?.0)
+                }
+                result => result,
+            }
+        } else if crate::files::is_native_scene(path) {
+            Self::read(path)
+        } else {
+            Self::from_legacy(path, root)
+        }
     }
 
     /// Convert an original flat Astrae scene for editing as a separate document.
@@ -127,6 +194,9 @@ impl Document {
                 .to_string_lossy()
                 .into_owned();
             let mut node = Node::new(index as u64 + 1, name, Some(mesh.to_owned()));
+            node.mesh_uid = crate::registry::index(&root)
+                .ok()
+                .and_then(|index| index.uid(&path_string(mesh)).map(str::to_owned));
             node.color = material.base_color;
             node.transform = object.transform;
             document.nodes.push(node);
@@ -142,31 +212,14 @@ impl Document {
         Ok(bytes)
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate_fields(&self) -> Result<()> {
         ensure!(
             self.version == 1,
             "unsupported Astrae scene version {}",
             self.version
         );
-        let camera = self.camera;
-        ensure!(
-            camera.position.into_iter().all(f32::is_finite)
-                && camera.yaw_degrees.is_finite()
-                && camera.pitch_degrees.abs() <= 89.0
-                && (1.0..179.0).contains(&camera.fov_degrees)
-                && camera.near.is_finite()
-                && camera.near > 0.0
-                && camera.far.is_finite()
-                && camera.far > camera.near,
-            "invalid camera"
-        );
-        ensure!(
-            Vec3::from_array(self.light.direction)
-                .try_normalize()
-                .is_some()
-                && crate::color_is_valid(self.light.color),
-            "invalid directional light"
-        );
+        self.camera.validate()?;
+        self.light.validate()?;
         for node in &self.nodes {
             ensure!(
                 node.id != 0 && node.transform.is_valid() && crate::color_is_valid(node.color),
@@ -188,6 +241,11 @@ impl Document {
                 );
             }
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
         self.world_poses()?;
         Ok(())
     }
@@ -230,17 +288,39 @@ impl Document {
         Ok(poses)
     }
 
+    /// Resolve node mesh references against the project's asset manifest, updating
+    /// both the current path hint and the stable UID.
+    pub fn bind_assets(&mut self, root: &Path) -> Result<()> {
+        let index = crate::registry::index(root)?;
+        for node in &mut self.nodes {
+            let Some(mesh) = &mut node.mesh else {
+                continue;
+            };
+            let portability = path_string(mesh);
+            let mut uid = node.mesh_uid.take();
+            let mut path = portability.clone();
+            index.read_ref(&mut path, &mut uid);
+            if path != portability || mesh.to_string_lossy().contains('\\') {
+                *mesh = PathBuf::from(path);
+            }
+            node.mesh_uid = uid;
+        }
+        Ok(())
+    }
+
     pub fn load(&self, root: &Path, assets: &mut Assets) -> Result<Scene> {
-        self.validate()?;
+        self.validate_fields()?;
         let poses = self.world_poses()?;
         let mut colors = HashMap::new();
         let mut objects = Vec::new();
         for node in &self.nodes {
             let (matrix, visible) = poses[&node.id];
-            let Some(path) = node.mesh.as_ref().filter(|_| visible) else {
+            if !visible {
+                continue;
+            }
+            let Some(mesh) = node.load_mesh(root, assets)? else {
                 continue;
             };
-            let mesh = assets.load_mesh(&resolve_asset(root, path)?)?;
             let material = *colors
                 .entry(node.color.map(f32::to_bits))
                 .or_insert_with(|| {
@@ -270,17 +350,32 @@ pub fn relative_asset(path: &Path) -> bool {
 }
 
 pub fn resolve_asset(root: &Path, path: &Path) -> Result<PathBuf> {
+    resolve_asset_ref(root, path, None)
+}
+
+/// Like [`resolve_asset`], but prefers the scene's stored asset UID over the
+/// path hint when both are present.
+pub fn resolve_asset_ref(root: &Path, path: &Path, uid: Option<&str>) -> Result<PathBuf> {
     ensure!(relative_asset(path), "expected an asset-relative path");
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("resolving asset root {}", root.display()))?;
+    let portable = path.to_string_lossy().replace('\\', "/");
+    let resolved = crate::registry::index(&root)?.resolve(&portable, uid);
     let absolute = root
-        .join(path)
+        .join(&resolved)
         .canonicalize()
         .with_context(|| format!("locating {}", path.display()))?;
     ensure!(
-        absolute.starts_with(root.canonicalize()?),
+        absolute.starts_with(&root),
         "{} escapes the asset root",
         path.display()
     );
     Ok(absolute)
+}
+
+pub(crate) fn path_string(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 pub fn matrix(transform: Transform) -> Mat4 {
@@ -300,4 +395,36 @@ pub fn from_matrix(matrix: Mat4) -> Transform {
         rotation_degrees: [x, y, z].map(f32::to_degrees),
         scale: scale.x,
     }
+}
+
+/// Aim direction of a transform's local -Z axis.
+pub(crate) fn aim_direction(matrix: Mat4) -> Vec3 {
+    matrix.transform_vector3(-Vec3::Z).normalize()
+}
+
+/// Copy translation and -Z look direction from `matrix` into a camera.
+pub(crate) fn aim_camera(camera: &mut Camera, matrix: Mat4) {
+    let direction = aim_direction(matrix);
+    camera.position = matrix.w_axis.truncate().into();
+    camera.yaw_degrees = direction.x.atan2(-direction.z).to_degrees();
+    camera.pitch_degrees = direction.y.asin().to_degrees().clamp(-89., 89.);
+}
+
+/// Split a pose into the editor's uniform-scale transform plus optional
+/// per-axis scale. Callers decide whether non-uniform scale is supported.
+pub(crate) fn decompose_pose(
+    translation: Vec3,
+    rotation: Quat,
+    scale: Vec3,
+    uniform: bool,
+) -> (Transform, Option<[f32; 3]>) {
+    let (x, y, z) = rotation.normalize().to_euler(EulerRot::XYZ);
+    (
+        Transform {
+            translation: translation.into(),
+            rotation_degrees: [x, y, z].map(f32::to_degrees),
+            scale: if uniform { scale.x } else { 1. },
+        },
+        (!uniform).then_some(scale.into()),
+    )
 }

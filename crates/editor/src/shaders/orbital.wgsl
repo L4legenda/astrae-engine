@@ -37,13 +37,19 @@ fn accretion(position: vec3<f32>, view: vec3<f32>, time: f32, normal: vec3<f32>)
     let angle = atan2(disk_y, position.x);
     // Differential rotation shears the texture into filaments. Cartesian
     // angular coordinates keep the flow continuous across the polar seam.
-    let orbit = angle + time * 0.72 * pow(DISK_INNER / radius, 1.5);
+    let orbit = angle + time * 1.65 * pow(DISK_INNER / radius, 1.5);
     let polar = vec2<f32>(cos(orbit), sin(orbit));
     let eddies = turbulence(polar * (5.5 + radius * 2.8) + vec2<f32>(radius * 9.0));
     let threads = 0.5 + 0.5 * sin(radius * 94.0 + eddies * 6.0 + polar.x * 2.5);
     let waves = 0.5 + 0.5 * sin(radius * 36.0 + eddies * 3.0 - polar.y * 4.0);
-    let density = (0.43 + threads * threads * 0.23 + waves * 0.15)
-        * (0.48 + eddies * 1.05);
+    // Broad hot bands make the flow visible at the size of the illustration.
+    // The fine, differentially rotating filaments move through the bands.
+    let spiral = angle + time * 0.9 - 2.8 * log(radius / DISK_INNER);
+    let arm = pow(0.5 + 0.5 * cos(spiral * 2.0), 3.0);
+    let knot = 0.5 + 0.5 * cos(spiral * 3.0 + radius * 5.0);
+    let density = (0.35 + threads * threads * 0.23 + waves * 0.15)
+        * (0.52 + eddies * 0.8)
+        * (0.60 + arm * (0.85 + 0.45 * knot));
     let heat = pow(clamp((DISK_OUTER - radius) / (DISK_OUTER - DISK_INNER), 0.0, 1.0), 0.65);
 
     // The approaching side is brighter and slightly hotter than the receding

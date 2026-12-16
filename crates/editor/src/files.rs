@@ -1,12 +1,16 @@
 use std::{
-    collections::HashSet,
     fs,
-    io::Write,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
-use astrae_assets::authoring::{Document, LEGACY_SUFFIX, native, relative_asset, resolve_asset};
+use astrae_assets::{
+    authoring::{Document, SceneFormat, native},
+    files as project_files,
+};
+use bevy_scene_format::Revision;
+
+pub mod transfer;
 
 #[derive(Clone)]
 pub struct Entry {
@@ -17,34 +21,18 @@ pub struct Entry {
 
 pub fn scan(root: &Path) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
-    let mut stack = vec![PathBuf::new()];
-    let mut visited = HashSet::new();
-    while let Some(folder) = stack.pop() {
-        let directory = root.join(&folder).canonicalize()?;
-        if !visited.insert(directory.clone()) {
-            continue;
-        }
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            let ty = entry.file_type()?;
-            if !ty.is_dir() && !ty.is_file() {
-                continue;
-            }
-            let path = folder.join(entry.file_name());
-            entries.push(Entry {
-                path: path.clone(),
-                directory: ty.is_dir(),
-                bytes: if ty.is_file() {
-                    entry.metadata().map_or(0, |meta| meta.len())
-                } else {
-                    0
-                },
-            });
-            if ty.is_dir() && resolve_asset(root, &path).is_ok() {
-                stack.push(path);
-            }
-        }
-    }
+    project_files::visit_project_entries(root, usize::MAX, |path, entry, kind| {
+        entries.push(Entry {
+            path: path.to_owned(),
+            directory: kind.is_dir(),
+            bytes: if kind.is_file() {
+                entry.metadata().map_or(0, |metadata| metadata.len())
+            } else {
+                0
+            },
+        });
+        Ok(())
+    })?;
     entries.sort_by(|a, b| {
         b.directory
             .cmp(&a.directory)
@@ -54,28 +42,58 @@ pub fn scan(root: &Path) -> Result<Vec<Entry>> {
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("missing parent directory")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(path).map_err(|error| error.error)?;
+    bevy_scene_format::atomic_replace(path, bytes)?;
     Ok(())
 }
 
-pub fn destination(root: &Path, path: &Path) -> Result<PathBuf> {
-    ensure!(relative_asset(path), "укажите путь внутри assets");
-    let parent = path.parent().unwrap_or(Path::new(""));
-    let parent = if parent.as_os_str().is_empty() {
-        root.canonicalize()?
-    } else {
-        resolve_asset(root, parent)?
-    };
-    let name = path.file_name().context("отсутствует имя")?;
-    let destination = parent.join(name);
-    if destination.exists() {
-        resolve_asset(root, path)?;
+pub fn atomic_create(path: &Path, bytes: &[u8]) -> Result<()> {
+    bevy_scene_format::atomic_create(path, bytes).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!("файл уже существует")
+        } else {
+            error.into()
+        }
+    })?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SaveMode {
+    New,
+    Copy,
+    Replace,
+}
+
+pub fn save_scene(
+    root: &Path,
+    path: &Path,
+    document: &Document,
+    saved_source: Option<&native::Source>,
+    mode: SaveMode,
+    expected: Revision,
+) -> Result<(Option<native::Source>, Revision)> {
+    ensure!(
+        mode == SaveMode::Replace || !path.exists(),
+        "файл уже существует"
+    );
+    let mut snapshot = document.clone();
+    snapshot.bind_assets(root)?;
+    if snapshot.native.is_none() {
+        snapshot.native = saved_source.cloned();
     }
-    Ok(destination)
+    let (bytes, source) = if native::is_source(path) {
+        let (bytes, source) = native::save(&snapshot, mode == SaveMode::Copy)?;
+        (bytes, Some(source))
+    } else {
+        (snapshot.bytes()?, None)
+    };
+    let revision = if mode == SaveMode::Replace {
+        bevy_scene_format::atomic_write(path, &bytes, expected)?
+    } else {
+        atomic_create(path, &bytes)?;
+        Revision::of(&bytes)
+    };
+    Ok((source, revision))
 }
 
 pub fn mapped(path: &Path, old: &Path, new: &Path) -> PathBuf {
@@ -97,112 +115,127 @@ pub fn remap(doc: &mut Document, old: &Path, new: &Path) {
     }
 }
 
+#[cfg(test)]
 pub fn move_entry(root: &Path, old: &Path, new: &Path) -> Result<()> {
     move_entry_using(root, old, new, atomic_write)
 }
 
+struct PendingWrite {
+    path: PathBuf,
+    previous: Vec<u8>,
+    bytes: Vec<u8>,
+}
+
+fn validate_move(source: &Path, target: &Path, old: &Path, new: &Path) -> Result<()> {
+    ensure!(!target.exists(), "назначение уже существует");
+    ensure!(
+        !target.starts_with(source),
+        "нельзя переместить папку внутрь себя"
+    );
+    if source.is_file() {
+        ensure!(
+            !project_files::is_native_scene(old)
+                || (project_files::is_native_scene(new)
+                    && native::is_source(old) == native::is_source(new)
+                    && native::is_packed(old) == native::is_packed(new)),
+            "сохраните исходное расширение сцены"
+        );
+        ensure!(
+            !project_files::is_model(old)
+                || project_files::ModelFormat::of_path(old)
+                    == project_files::ModelFormat::of_path(new),
+            "сохраните исходное расширение модели"
+        );
+    }
+    Ok(())
+}
+
+fn reference_writes(root: &Path, old: &Path, new: &Path) -> Result<Vec<PendingWrite>> {
+    let mut writes = Vec::new();
+    for entry in scan(root)?.into_iter().filter(|entry| !entry.directory) {
+        let path = root.join(&entry.path);
+        let previous;
+        let change = if native::is_source(&entry.path) {
+            previous = bevy_scene_format::read_limited(&path, bevy_scene_format::MAX_SOURCE_BYTES)?;
+            rewrite_native_source(&previous, old, new)
+        } else if SceneFormat::of_path(&entry.path) == SceneFormat::Legacy {
+            previous = fs::read(&path)?;
+            rewrite_document(&previous, old, new)
+        } else if project_files::is_json(&entry.path) {
+            previous = fs::read(&path)?;
+            legacy_references(&previous, &entry.path, old, new)
+        } else {
+            continue;
+        }
+        .with_context(|| format!("Обновление ссылок в {}", path.display()))?;
+        if let Some(bytes) = change {
+            writes.push(PendingWrite {
+                path: root.join(mapped(&entry.path, old, new)),
+                previous,
+                bytes,
+            });
+        }
+    }
+    Ok(writes)
+}
+
+fn rewrite_native_source(bytes: &[u8], old: &Path, new: &Path) -> Result<Option<Vec<u8>>> {
+    match bevy_scene_format::Scene::from_slice(bytes) {
+        Ok(mut scene) => {
+            let original = scene.resources.clone();
+            native::remap_source(&mut scene, |path| mapped(path, old, new));
+            (scene.resources != original)
+                .then(|| scene.to_source())
+                .transpose()
+                .map_err(Into::into)
+        }
+        Err(error) => {
+            let mut scene = native::legacy_json_from_slice(bytes)
+                .ok()
+                .flatten()
+                .ok_or(error)?;
+            let mut changed = false;
+            for model in scene["models"]
+                .as_array_mut()
+                .context("legacy Bevy models")?
+            {
+                if let Some(asset) = model["asset"].as_str() {
+                    let mapped = mapped(Path::new(asset), old, new);
+                    if mapped != Path::new(asset) {
+                        model["asset"] = mapped.to_string_lossy().replace('\\', "/").into();
+                        changed = true;
+                    }
+                }
+            }
+            changed
+                .then(|| serde_json::to_vec_pretty(&scene))
+                .transpose()
+                .map_err(Into::into)
+        }
+    }
+}
+
+fn rewrite_document(bytes: &[u8], old: &Path, new: &Path) -> Result<Option<Vec<u8>>> {
+    let mut doc = Document::from_slice(bytes)?;
+    let previous = doc.clone();
+    remap(&mut doc, old, new);
+    (doc != previous).then(|| doc.bytes()).transpose()
+}
+
+#[cfg(test)]
 pub(crate) fn move_entry_using(
     root: &Path,
     old: &Path,
     new: &Path,
     write: impl Fn(&Path, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let source = resolve_asset(root, old)?;
-    let target = destination(root, new)?;
-    ensure!(!target.exists(), "назначение уже существует");
-    ensure!(
-        !target.starts_with(&source),
-        "нельзя переместить папку внутрь себя"
-    );
-    if source.is_file() {
-        ensure!(
-            !is_scene(old)
-                || (is_scene(new)
-                    && native::is_source(old) == native::is_source(new)
-                    && native::is_packed(old) == native::is_packed(new)),
-            "сохраните исходное расширение сцены"
-        );
-        ensure!(!is_glb(old) || is_glb(new), "сохраните расширение .glb");
-    }
-    let mut writes = Vec::new();
-    for entry in scan(root)?.into_iter().filter(|entry| !entry.directory) {
-        let path = root.join(&entry.path);
-        let change = if native::is_source(&entry.path) {
-            match native::read_source(&path) {
-                Ok(mut scene) => {
-                    let original = scene.resources.clone();
-                    native::remap_source(&mut scene, |path| mapped(path, old, new));
-                    (scene.resources != original)
-                        .then(|| scene.to_source())
-                        .transpose()?
-                }
-                Err(error) => {
-                    let mut scene = native::legacy_json(&path).ok().flatten().ok_or(error)?;
-                    let mut changed = false;
-                    for model in scene["models"]
-                        .as_array_mut()
-                        .context("legacy Bevy models")?
-                    {
-                        if let Some(asset) = model["asset"].as_str() {
-                            let path = mapped(Path::new(asset), old, new);
-                            if path != Path::new(asset) {
-                                model["asset"] = path.to_string_lossy().replace('\\', "/").into();
-                                changed = true;
-                            }
-                        }
-                    }
-                    changed
-                        .then(|| serde_json::to_vec_pretty(&scene))
-                        .transpose()?
-                }
-            }
-        } else if is_astrae_scene(&entry.path) {
-            let mut doc = Document::read(&path)?;
-            let previous = doc.clone();
-            remap(&mut doc, old, new);
-            (doc != previous).then(|| doc.bytes()).transpose()?
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-        {
-            legacy_references(root, &entry.path, old, new)?
-        } else {
-            None
-        };
-        if let Some(bytes) = change {
-            writes.push((
-                root.join(mapped(&entry.path, old, new)),
-                fs::read(&path)?,
-                bytes,
-            ));
-        }
-    }
-    fs::rename(&source, &target).context("перемещение ресурса")?;
-    for (index, (file, _, bytes)) in writes.iter().enumerate() {
-        if let Err(error) = write(file, bytes) {
-            let mut failures = Vec::new();
-            for (file, previous, _) in writes[..index].iter().rev() {
-                if let Err(restore) = atomic_write(file, previous) {
-                    failures.push(restore.to_string());
-                }
-            }
-            if let Err(restore) = fs::rename(&target, &source) {
-                failures.push(restore.to_string());
-            }
-            ensure!(
-                failures.is_empty(),
-                "ошибка записи {error:#}. Ошибки отката: {}",
-                failures.join(", ")
-            );
-            return Err(error).context("ссылки не записаны, перемещение отменено");
-        }
-    }
-    Ok(())
+    let lock = transfer::Lock::acquire(root)?;
+    lock.execute_using(old, new, |path, bytes, _| write(path, bytes))?;
+    lock.finish()
 }
 
-fn legacy_references(root: &Path, scene: &Path, old: &Path, new: &Path) -> Result<Option<Vec<u8>>> {
-    let data = fs::read(root.join(scene))?;
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&data) else {
+fn legacy_references(data: &[u8], scene: &Path, old: &Path, new: &Path) -> Result<Option<Vec<u8>>> {
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(data) else {
         return Ok(None);
     };
     if value["version"] != 1 || value.get("camera").is_none() || value.get("light").is_none() {
@@ -255,21 +288,4 @@ fn legacy_references(root: &Path, scene: &Path, old: &Path, new: &Path) -> Resul
         .then(|| serde_json::to_vec_pretty(&value))
         .transpose()
         .map_err(Into::into)
-}
-
-pub fn is_scene(path: &Path) -> bool {
-    is_astrae_scene(path) || native::is_source(path) || native::is_packed(path)
-}
-
-fn is_astrae_scene(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| {
-        name.to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(LEGACY_SUFFIX)
-    })
-}
-
-pub fn is_glb(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb"))
 }

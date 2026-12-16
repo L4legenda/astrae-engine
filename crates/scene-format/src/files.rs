@@ -1,7 +1,7 @@
 //! Same-directory atomic replacement and optimistic revisions. OS locks serialize
 //! cooperating writers; revision checks also catch external edits before commit.
 //! A non-cooperating writer can still race the final check/rename on some OSes.
-use crate::{Scene, content_digest};
+use crate::content_digest;
 use std::{
     fs,
     io::{self, Read, Write},
@@ -52,13 +52,14 @@ impl Drop for Staged {
     }
 }
 
-pub fn atomic_write(path: &Path, bytes: &[u8], expected: Revision) -> io::Result<Revision> {
-    let parent = path
-        .parent()
+fn parent_of(path: &Path) -> &Path {
+    path.parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let locks = parent.join(".bevy-editor/scene-locks");
+        .unwrap_or(Path::new("."))
+}
+
+fn acquire_lock(path: &Path, parent: &Path) -> io::Result<fs::File> {
+    let locks = parent.join(".astrae-engine/scene-locks");
     fs::create_dir_all(&locks)?;
     let lock_name = blake3::hash(
         path.file_name()
@@ -76,10 +77,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8], expected: Revision) -> io::Result
         .truncate(false)
         .open(locks.join(format!("{lock_name}.lock")))?;
     lock.try_lock().map_err(io::Error::from)?;
-    let changed = || io::Error::other("Scene changed on disk; reload before saving");
-    if Revision::read(path)? != expected {
-        return Err(changed());
-    }
+    Ok(lock)
+}
+
+fn staged_write(
+    path: &Path,
+    bytes: &[u8],
+    verify: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = parent_of(path);
     let stage = Staged(parent.join(format!(".scene-{}.tmp", uuid::Uuid::new_v4())));
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -97,33 +103,54 @@ pub fn atomic_write(path: &Path, bytes: &[u8], expected: Revision) -> io::Result
     }
     file.sync_all()?;
     drop(file);
-    if Revision::read(path)? != expected {
-        return Err(changed());
-    }
+    verify()?;
     fs::rename(&stage.0, path)?;
     #[cfg(unix)]
     fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+/// Atomically replace a file, rejecting a concurrent edit when its revision
+/// differs from `expected`.
+pub fn atomic_write(path: &Path, bytes: &[u8], expected: Revision) -> io::Result<Revision> {
+    let parent = parent_of(path);
+    fs::create_dir_all(parent)?;
+    let _lock = acquire_lock(path, parent)?;
+    let changed = || io::Error::other("Scene changed on disk; reload before saving");
+    if Revision::read(path)? != expected {
+        return Err(changed());
+    }
+    staged_write(path, bytes, || {
+        if Revision::read(path)? != expected {
+            return Err(changed());
+        }
+        Ok(())
+    })?;
     Ok(Revision::of(bytes))
 }
 
-pub struct SourceDocument {
-    pub scene: Scene,
-    pub revision: Revision,
-    path: PathBuf,
+/// Atomically replace a file without a revision precondition. Used for editor
+/// metadata and auxiliary files that keep their own consistency rules.
+pub fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = parent_of(path);
+    fs::create_dir_all(parent)?;
+    staged_write(path, bytes, || Ok(()))
 }
-impl SourceDocument {
-    pub fn open(path: impl AsRef<Path>) -> crate::Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let bytes = read_limited(&path, crate::MAX_SOURCE_BYTES)?;
-        Ok(Self {
-            scene: Scene::from_slice(&bytes)?,
-            revision: Revision::of(&bytes),
-            path,
-        })
+
+/// Atomically create a new file, failing if the destination already exists.
+pub fn atomic_create(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = parent_of(path);
+    fs::create_dir_all(parent)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
     }
-    pub fn save(&mut self) -> crate::Result<()> {
-        let bytes = self.scene.to_source()?;
-        self.revision = atomic_write(&self.path, &bytes, self.revision)?;
-        Ok(())
-    }
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
 }

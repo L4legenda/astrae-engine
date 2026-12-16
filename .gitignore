@@ -3,3 +3,6 @@
 /headless/
 __pycache__/
 *.pyc
+
+# Local editor state and asset stamp cache inside asset roots.
+**/.astrae-engine/

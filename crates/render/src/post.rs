@@ -1,0 +1,501 @@
+//! HDR post-processing chain for the PBR renderer.
+
+use bytemuck::{Pod, Zeroable};
+
+use super::gpu::Gpu;
+use super::pbr::Tonemap;
+
+pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PostUniform {
+    exposure_tonemap: [f32; 4],
+    grading: [f32; 4],
+    tint: [f32; 4],
+    effects: [f32; 4],
+    camera: [f32; 4],
+    size: [f32; 4],
+    view_projection: [[f32; 4]; 4],
+    inv_view_projection: [[f32; 4]; 4],
+}
+
+struct Targets {
+    size: [u32; 2],
+    _scene_texture: wgpu::Texture,
+    scene_view: wgpu::TextureView,
+    _bloom_texture: wgpu::Texture,
+    bloom_view: wgpu::TextureView,
+    _ao_texture: wgpu::Texture,
+    ao_view: wgpu::TextureView,
+}
+
+pub(crate) struct PostProcessor {
+    format: wgpu::TextureFormat,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    uniform_buffer: wgpu::Buffer,
+    extract_pipeline: wgpu::RenderPipeline,
+    ssao_pipeline: wgpu::RenderPipeline,
+    composite_pipeline: wgpu::RenderPipeline,
+    fallback_ao: wgpu::TextureView,
+    _fallback_black: wgpu::Texture,
+    fallback_black: wgpu::TextureView,
+    targets: Option<Targets>,
+}
+
+impl PostProcessor {
+    pub(crate) fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
+        let device = &gpu.device;
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("PBR post shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()),
+        });
+        let texture_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("PBR post layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture_entry(1),
+                texture_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                texture_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("PBR post pipeline layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = |label: &str, entry: &str, target: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let extract_pipeline = pipeline("PBR bloom extract", "fs_extract", HDR_FORMAT);
+        let ssao_pipeline = pipeline("PBR SSAO", "fs_ssao", AO_FORMAT);
+        let composite_pipeline = pipeline("PBR composite", "fs_composite", format);
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("PBR post uniform"),
+            size: size_of::<PostUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("PBR post sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let fallback = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("PBR post fallback AO"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: AO_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        fallback_ao_write(gpu, &fallback);
+        let fallback_ao = fallback.create_view(&Default::default());
+        let fallback_black = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("PBR post fallback black"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &fallback_black,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8; 8],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let fallback_black_view = fallback_black.create_view(&Default::default());
+        Self {
+            format,
+            layout,
+            sampler,
+            uniform_buffer,
+            extract_pipeline,
+            ssao_pipeline,
+            composite_pipeline,
+            fallback_ao,
+            _fallback_black: fallback_black,
+            fallback_black: fallback_black_view,
+            targets: None,
+        }
+    }
+
+    /// Ensure scene/bloom/AO targets exist for `size` (full-resolution pixels).
+    pub(crate) fn ensure(&mut self, gpu: &Gpu, size: [u32; 2]) {
+        let size = [size[0].max(1), size[1].max(1)];
+        if self
+            .targets
+            .as_ref()
+            .is_some_and(|targets| targets.size == size)
+        {
+            return;
+        }
+        let device = &gpu.device;
+        let scene = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("PBR scene HDR target"),
+            size: wgpu::Extent3d {
+                width: size[0],
+                height: size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let bloom_size = [(size[0] / 2).max(1), (size[1] / 2).max(1)];
+        let bloom = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("PBR bloom target"),
+            size: wgpu::Extent3d {
+                width: bloom_size[0],
+                height: bloom_size[1],
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let ao = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("PBR SSAO target"),
+            size: wgpu::Extent3d {
+                width: (size[0] / 2).max(1),
+                height: (size[1] / 2).max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: AO_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        self.targets = Some(Targets {
+            size,
+            scene_view: scene.create_view(&Default::default()),
+            _scene_texture: scene,
+            bloom_view: bloom.create_view(&Default::default()),
+            _bloom_texture: bloom,
+            ao_view: ao.create_view(&Default::default()),
+            _ao_texture: ao,
+        });
+    }
+
+    pub(crate) fn scene_view(&self) -> &wgpu::TextureView {
+        &self
+            .targets
+            .as_ref()
+            .expect("post targets must be ensured before rendering")
+            .scene_view
+    }
+
+    fn bind_group(
+        &self,
+        device: &wgpu::Device,
+        scene: &wgpu::TextureView,
+        bloom: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        ao: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("PBR post bind group"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(scene),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(bloom),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(ao),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        })
+    }
+
+    /// Run bloom extraction, SSAO and the final tonemap/composite pass into
+    /// `target` (the caller's final LDR target).
+    pub(crate) fn composite(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        frame: &super::pbr::PbrFrame<'_>,
+    ) {
+        let targets = self
+            .targets
+            .as_ref()
+            .expect("post targets must be ensured before compositing");
+        let size = targets.size;
+        let post = frame.post;
+        let exposure_tonemap = [
+            post.exposure.max(0.0),
+            match post.tonemap {
+                Tonemap::Aces => 0.0,
+                Tonemap::AgX => 1.0,
+                Tonemap::Linear => 2.0,
+            },
+            post.saturation.max(0.0),
+            post.contrast.max(0.0),
+        ];
+        let grading = [
+            post.gamma.max(1e-3),
+            post.bloom_intensity.max(0.0),
+            post.bloom_threshold,
+            post.bloom_softness.max(0.0),
+        ];
+        let tint = [
+            post.tint[0].max(0.0),
+            post.tint[1].max(0.0),
+            post.tint[2].max(0.0),
+            0.0,
+        ];
+        let effects = [
+            post.ao_strength.clamp(0.0, 1.0),
+            post.ao_radius.max(1e-4),
+            post.ao_bias.max(0.0),
+            frame.time,
+        ];
+        let uniform = PostUniform {
+            exposure_tonemap,
+            grading,
+            tint,
+            effects,
+            camera: [
+                frame.camera_position.x,
+                frame.camera_position.y,
+                frame.camera_position.z,
+                if post.fxaa { 1.0 } else { 0.0 },
+            ],
+            size: [
+                size[0] as f32,
+                size[1] as f32,
+                1.0 / size[0] as f32,
+                1.0 / size[1] as f32,
+            ],
+            view_projection: frame.view_projection.to_cols_array_2d(),
+            inv_view_projection: frame.view_projection.inverse().to_cols_array_2d(),
+        };
+        gpu.queue
+            .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+
+        let source_group = self.bind_group(
+            &gpu.device,
+            &targets.scene_view,
+            &self.fallback_black,
+            depth,
+            &self.fallback_ao,
+        );
+        let bloom = post.bloom_intensity > 0.001;
+        let ssao = effects[0] > 0.001;
+        if bloom {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("PBR bloom extract pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.bloom_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.extract_pipeline);
+            pass.set_bind_group(0, &source_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        if ssao {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("PBR SSAO pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.ao_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.ssao_pipeline);
+            pass.set_bind_group(0, &source_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let ao_view = if ssao {
+            &targets.ao_view
+        } else {
+            &self.fallback_ao
+        };
+        let composite_group = self.bind_group(
+            &gpu.device,
+            &targets.scene_view,
+            &targets.bloom_view,
+            depth,
+            ao_view,
+        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("PBR composite pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.composite_pipeline);
+        pass.set_bind_group(0, &composite_group, &[]);
+        pass.draw(0..3, 0..1);
+        let _ = self.format;
+    }
+}
+
+fn fallback_ao_write(gpu: &Gpu, texture: &wgpu::Texture) {
+    gpu.queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[255u8, 255, 255, 255],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+}

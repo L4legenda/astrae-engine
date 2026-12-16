@@ -7,6 +7,7 @@ pub mod game_loop;
 pub mod headless;
 pub mod room;
 pub mod runtime;
+mod scene_renderer;
 pub mod scenes;
 pub mod window;
 

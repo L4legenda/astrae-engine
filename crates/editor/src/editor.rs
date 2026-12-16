@@ -1,226 +1,32 @@
+mod browser;
+mod lifecycle;
+mod player;
+mod tab;
+
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
-    process::{Child, Command},
 };
 
 use anyhow::{Context, Result, ensure};
 use astrae_assets::{
     Assets,
-    authoring::{Document, Node, SUFFIX, native, resolve_asset},
+    authoring::{Document, Node, SUFFIX, bevy, native, resolve_asset},
+    files as project_files,
+    registry::{self, Scanner},
 };
+use bevy_scene_format::Revision;
 use glam::Vec3;
 
 use crate::{
-    files::{self, Entry},
-    import,
-    selection::{Selection, Target, branch_ids},
+    files::{self, SaveMode, transfer},
+    project_manager::Project,
+    project_manifest::Manifest,
 };
+use player::PreviewProcess;
 
-pub struct Tab {
-    pub id: u64,
-    pub document: Document,
-    pub path: Option<PathBuf>,
-    pub selection: Selection,
-    pub reveal_in_tree: Option<Target>,
-    pub folded: HashSet<u64>,
-    pub camera_visible: bool,
-    pub is_model: bool,
-    pub saved: Option<Document>,
-    pub undo: Vec<Document>,
-    pub redo: Vec<Document>,
-    next_id: u64,
-    projected: bool,
-    pub initial_camera: astrae_assets::Camera,
-}
-
-impl Tab {
-    pub fn dirty(&self) -> bool {
-        !self.is_model
-            && self.saved.as_ref().is_none_or(|saved| {
-                let current = &self.document;
-                // Undo keeps the source metadata for restoring opaque native entities.
-                // Saving can replace that metadata without changing the editable content.
-                current.version != saved.version
-                    || current.name != saved.name
-                    || current.camera != saved.camera
-                    || current.light != saved.light
-                    || current.nodes != saved.nodes
-            })
-    }
-    pub fn checkpoint(&mut self, before: Document) {
-        if self.document == before {
-            return;
-        }
-        if self.undo.len() == 100 {
-            self.undo.remove(0);
-        }
-        self.undo.push(before);
-        self.redo.clear();
-    }
-    pub fn undo(&mut self) {
-        if let Some(doc) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.document, doc));
-            self.selection.prune(&self.document);
-        }
-    }
-    pub fn redo(&mut self) {
-        if let Some(doc) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.document, doc));
-            self.selection.prune(&self.document);
-        }
-    }
-    pub fn insert(&mut self, name: String, mesh: Option<PathBuf>, position: Vec3) {
-        let before = self.document.clone();
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut node = Node::new(id, name, mesh);
-        node.transform.translation = position.into();
-        self.document.nodes.push(node);
-        self.selection.replace(Some(Target::Node(id)));
-        self.checkpoint(before);
-    }
-    pub fn select_in_viewport(
-        &mut self,
-        targets: impl IntoIterator<Item = Target>,
-        modifiers: egui::Modifiers,
-        click: bool,
-    ) {
-        self.selection.apply(targets, modifiers, click);
-        self.reveal_in_tree = self.selection.active();
-    }
-
-    pub fn selected_node(&self) -> Option<u64> {
-        match self.selection.active() {
-            Some(Target::Node(id)) => Some(id),
-            _ => None,
-        }
-    }
-
-    pub fn clone_selected(&mut self) {
-        let roots = self.selection.roots(&self.document);
-        if roots.is_empty() {
-            return;
-        }
-        let before = self.document.clone();
-        let branch = branch_ids(&before.nodes, roots.clone());
-        let mut replacements = HashMap::new();
-        for node in before.nodes.iter().filter(|node| branch.contains(&node.id)) {
-            replacements.insert(node.id, self.next_id);
-            self.next_id += 1;
-        }
-        self.document
-            .nodes
-            .extend(before.nodes.iter().filter_map(|original| {
-                let mut node = original.clone();
-                node.id = *replacements.get(&original.id)?;
-                if let Some(&parent) = node.parent.as_ref().and_then(|id| replacements.get(id)) {
-                    node.parent = Some(parent);
-                }
-                if roots.contains(&original.id) {
-                    node.name.push_str(" — копия");
-                }
-                Some(node)
-            }));
-        self.selection.remap(&replacements);
-        self.checkpoint(before);
-    }
-
-    pub fn delete_selected(&mut self) {
-        let roots = self.selection.roots(&self.document);
-        if roots.is_empty() {
-            return;
-        }
-        let before = self.document.clone();
-        let removed = branch_ids(&self.document.nodes, roots);
-        self.document
-            .nodes
-            .retain(|node| !removed.contains(&node.id));
-        self.selection.prune(&self.document);
-        self.folded.retain(|id| !removed.contains(id));
-        self.checkpoint(before);
-    }
-}
-
-pub struct Browser {
-    pub visible: bool,
-    pub folder: PathBuf,
-    back: Vec<PathBuf>,
-    forward: Vec<PathBuf>,
-    pub entries: Vec<Entry>,
-    pub query: String,
-    pub selected: Option<PathBuf>,
-    pub expanded: std::collections::HashSet<PathBuf>,
-    pub revision: u64,
-}
-
-impl Browser {
-    pub fn new(root: &Path) -> Result<Self> {
-        Ok(Self {
-            visible: false,
-            folder: PathBuf::new(),
-            back: Vec::new(),
-            forward: Vec::new(),
-            entries: files::scan(root)?,
-            query: String::new(),
-            selected: None,
-            expanded: std::collections::HashSet::new(),
-            revision: 0,
-        })
-    }
-    pub fn enter(&mut self, path: PathBuf) {
-        self.expanded.extend(
-            path.ancestors()
-                .skip(1)
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_owned),
-        );
-        if self.folder != path {
-            self.back.push(std::mem::replace(&mut self.folder, path));
-            self.forward.clear();
-            self.selected = None;
-        }
-    }
-    pub fn up(&mut self) {
-        if let Some(parent) = self.folder.parent() {
-            self.enter(parent.to_owned());
-        }
-    }
-    pub fn back(&mut self) {
-        if let Some(path) = self.back.pop() {
-            self.forward.push(std::mem::replace(&mut self.folder, path));
-            self.selected = None;
-        }
-    }
-    pub fn can_back(&self) -> bool {
-        !self.back.is_empty()
-    }
-    pub fn can_forward(&self) -> bool {
-        !self.forward.is_empty()
-    }
-    pub fn forward(&mut self) {
-        if let Some(path) = self.forward.pop() {
-            self.back.push(std::mem::replace(&mut self.folder, path));
-            self.selected = None;
-        }
-    }
-    pub fn remap(&mut self, old: &Path, new: &Path) {
-        self.folder = files::mapped(&self.folder, old, new);
-        for path in self
-            .back
-            .iter_mut()
-            .chain(&mut self.forward)
-            .chain(&mut self.selected)
-        {
-            *path = files::mapped(path, old, new);
-        }
-        self.expanded = self
-            .expanded
-            .drain()
-            .map(|path| files::mapped(&path, old, new))
-            .collect();
-    }
-}
+pub use browser::Browser;
+pub use tab::Tab;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseRequest {
@@ -271,6 +77,7 @@ pub enum Dialog {
 pub struct Editor {
     pub root: PathBuf,
     pub project: String,
+    manifest_path: PathBuf,
     pub tabs: Vec<Tab>,
     pub active: usize,
     model_return: Option<usize>,
@@ -282,24 +89,62 @@ pub struct Editor {
     pub exit: bool,
     pub assets_changed: bool,
     pub dragged_model: Option<PathBuf>,
-    pub play: Option<(Child, tempfile::TempDir)>,
-    pub player: PathBuf,
+    play: Option<PreviewProcess>,
+    player: PathBuf,
+    scanner: Scanner,
 }
 
 impl Editor {
-    pub fn new(project: &Path, player: PathBuf) -> Result<Self> {
-        let root = project
-            .join("assets")
-            .canonicalize()
-            .context("project must contain an assets directory")?;
-        let browser = Browser::new(&root)?;
+    #[cfg(test)]
+    pub fn new(path: &Path, player: PathBuf) -> Result<Self> {
+        Self::for_project(&Project::open(path)?, player)
+    }
+
+    pub fn for_project(project: &Project, player: PathBuf) -> Result<Self> {
+        let root = project.asset_root.clone();
+        let lock = transfer::Lock::acquire(&root)?;
+        let recovery = lock.recover()?;
+        let mut scanner = Scanner::new(&root)?;
+        let scan = match recovery.as_ref() {
+            Some(paths) => scan_transfer(&mut scanner, &paths.old, &paths.new),
+            None => scanner.run(None).map(drop),
+        };
+        let mut browser = Browser::new(&root)?;
+        let opened = (|| {
+            scan?;
+            let index = registry::index(&root)?;
+            Manifest::sync(
+                &project.manifest_path,
+                &root,
+                &browser.entries,
+                recovery
+                    .as_ref()
+                    .map(|paths| (paths.old.as_path(), paths.new.as_path())),
+                Some(&index),
+            )
+            .map(|manifest| manifest.available_catalog(Some(&index), &browser.entries))
+        })();
+        let opened = if recovery.is_some() {
+            let catalog = opened.context("Не удалось завершить восстановление переноса")?;
+            lock.finish()?;
+            Ok(catalog)
+        } else {
+            opened
+        };
+        let status = match opened {
+            Ok(catalog) => {
+                browser.catalog = catalog;
+                String::new()
+            }
+            Err(error) => {
+                browser.catalog = project.manifest.available_catalog(None, &browser.entries);
+                format!("Не удалось обновить сведения о ресурсах проекта: {error:#}")
+            }
+        };
         let mut editor = Self {
             root,
-            project: project
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
+            project: project.name.clone(),
+            manifest_path: project.manifest_path.clone(),
             tabs: Vec::new(),
             active: 0,
             model_return: None,
@@ -307,12 +152,13 @@ impl Editor {
             exit_queue: VecDeque::new(),
             browser,
             dialog: None,
-            status: String::new(),
+            status,
             exit: false,
             assets_changed: false,
             dragged_model: None,
             play: None,
             player,
+            scanner,
         };
         editor.create();
         Ok(editor)
@@ -343,7 +189,7 @@ impl Editor {
         } else {
             format!("Сцена {}", self.tabs.len() + 1)
         };
-        self.push(Document::new(name), None);
+        self.push(Document::new(name), None, None);
     }
 
     pub fn request_new_folder(&mut self) {
@@ -368,34 +214,15 @@ impl Editor {
         let path = self.browser.folder.join(format!("{name}{SUFFIX}"));
         self.prompt_save(self.tabs[self.active].id, path, None);
     }
-    fn push(&mut self, document: Document, path: Option<PathBuf>) {
-        let saved = path.as_ref().map(|_| document.clone());
+    fn push(&mut self, document: Document, path: Option<PathBuf>, revision: Option<Revision>) {
         self.active = self.tabs.len();
-        let next_id = document.nodes.iter().map(|node| node.id).max().unwrap_or(0) + 1;
-        let projected = path.as_deref().is_some_and(|path| {
-            native::is_packed(path) || (native::is_source(path) && document.native.is_none())
-        });
-        self.tabs.push(Tab {
-            id: self.next_tab,
-            initial_camera: document.camera,
-            document,
-            path,
-            selection: Selection::default(),
-            reveal_in_tree: None,
-            folded: HashSet::new(),
-            camera_visible: true,
-            is_model: false,
-            saved,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            next_id,
-            projected,
-        });
+        self.tabs
+            .push(Tab::new(self.next_tab, document, path, revision));
         self.next_tab += 1;
     }
 
     pub fn open(&mut self, path: PathBuf) -> Result<()> {
-        if files::is_glb(&path) {
+        if project_files::is_model(&path) {
             return self.open_model(path);
         }
         if let Some(index) = self
@@ -406,25 +233,20 @@ impl Editor {
             self.activate(index);
         } else {
             let absolute = resolve_asset(&self.root, &path)?;
-            if native::is_source(&path) || native::is_packed(&path) {
-                let document = match native::open(&absolute, &self.root) {
-                    Err(error) if native::is_source(&path) => {
-                        let legacy = native::legacy_json(&absolute).ok().flatten().ok_or(error)?;
-                        import::project_legacy(&legacy, &self.root)?.0
-                    }
-                    result => result?,
-                };
-                if document.native.is_none() {
-                    self.status =
-                        "Сцена открыта для просмотра. Правки можно сохранить в отдельный файл."
-                            .into();
-                }
-                self.push(document, Some(path));
-            } else if files::is_scene(&path) {
-                self.push(Document::read(&absolute)?, Some(path));
-            } else {
-                self.push(Document::from_legacy(&absolute, &self.root)?, None);
+            let native_path = native::is_source(&path) || native::is_packed(&path);
+            let mut document = Document::open(&absolute, &self.root)?;
+            document.bind_assets(&self.root)?;
+            if native_path && document.native.is_none() {
+                self.status =
+                    "Сцена открыта для просмотра. Правки можно сохранить в отдельный файл.".into();
             }
+            let tab_path = project_files::is_native_scene(&path).then_some(path);
+            let revision = if tab_path.is_some() {
+                Some(Revision::read(&absolute)?)
+            } else {
+                None
+            };
+            self.push(document, tab_path, revision);
         }
         Ok(())
     }
@@ -440,7 +262,7 @@ impl Editor {
         }
         let absolute = resolve_asset(&self.root, &path)?;
         let mut assets = Assets::default();
-        let mesh = assets.load_mesh(&absolute)?;
+        let (mesh, color) = assets.load_mesh_preview(&absolute)?;
         let bounds = assets
             .mesh(mesh)
             .vertices
@@ -459,14 +281,17 @@ impl Editor {
             .into_owned();
         let mut doc = Document::new(name.clone());
         let mut model = Node::new(1, name, Some(path.clone()));
-        model.color = [0.7, 0.7, 0.7];
+        model.color = color.map_or([0.7, 0.7, 0.7], |color| {
+            color.clamp(Vec3::ZERO, Vec3::ONE).to_array()
+        });
         model.transform.scale = 2. / diameter;
         model.transform.translation = (-center * model.transform.scale).into();
         doc.nodes.push(model);
         if self.active_scene().is_some() {
             self.model_return = Some(self.active);
         }
-        self.push(doc, Some(path));
+        self.push(doc, Some(path), None);
+        self.tabs[self.active].document.bind_assets(&self.root)?;
         self.tab().is_model = true;
         Ok(())
     }
@@ -476,7 +301,7 @@ impl Editor {
             self.active_scene().is_some(),
             "Откройте сцену для добавления модели"
         );
-        ensure!(files::is_glb(&path), "поддерживаются GLB");
+        ensure!(project_files::is_model(&path), "поддерживаются GLB и FBX");
         Assets::default().load_mesh(&resolve_asset(&self.root, &path)?)?;
         let name = path
             .file_stem()
@@ -484,6 +309,7 @@ impl Editor {
             .to_string_lossy()
             .into_owned();
         self.tab().insert(name, Some(path), point);
+        self.tabs[self.active].document.bind_assets(&self.root)?;
         Ok(())
     }
 
@@ -510,13 +336,13 @@ impl Editor {
     ) -> Result<()> {
         let tab = &self.tabs[index];
         ensure!(!tab.is_model, "Откройте сцену для сохранения");
-        if let Some(path) = tab.path.clone().filter(|_| !as_new && !tab.projected) {
+        if let Some(path) = tab.path.clone().filter(|_| !as_new && !tab.projected()) {
             self.complete_save(tab.id, path, after)?;
         } else {
             let path = tab
                 .path
                 .clone()
-                .filter(|_| !tab.projected)
+                .filter(|_| !tab.projected())
                 .unwrap_or_else(|| format!("{}{}", tab.document.name, SUFFIX).into());
             self.prompt_save(tab.id, path, after);
         }
@@ -548,167 +374,156 @@ impl Editor {
     }
 
     pub fn save(&mut self, index: usize, mut path: PathBuf) -> Result<()> {
+        let _lock = transfer::Lock::idle(&self.root)?;
         ensure!(!self.tabs[index].is_model, "Откройте сцену для сохранения");
         ensure!(
             !native::is_packed(&path),
             "бинарная сцена предназначена для чтения"
         );
-        if !files::is_scene(&path) {
+        if !project_files::is_native_scene(&path) {
             let name = path
                 .file_name()
                 .context("укажите имя сцены")?
                 .to_string_lossy();
             path.set_file_name(format!("{name}{SUFFIX}"));
         }
-        let target = files::destination(&self.root, &path)?;
+        let target = project_files::destination(&self.root, &path)?;
         let tab = &mut self.tabs[index];
+        let replaces = tab.path.as_ref() == Some(&path);
         ensure!(
-            !(tab.projected && tab.path.as_ref() == Some(&path)),
+            !(tab.projected() && replaces),
             "сохраните проекцию составной сцены в новый файл",
         );
-        ensure!(
-            !target.exists() || tab.path.as_ref() == Some(&path),
-            "файл уже существует"
-        );
-        if native::is_source(&path) {
-            let mut snapshot = tab.document.clone();
-            if snapshot.native.is_none() && !tab.projected {
-                snapshot.native = tab.saved.as_ref().and_then(|saved| saved.native.clone());
-            }
-            let new_file = tab.path.as_ref().is_some_and(|current| current != &path);
-            let (bytes, source) = native::save(&snapshot, new_file)?;
-            files::atomic_write(&target, &bytes)?;
-            tab.document.native = Some(source);
+        let mode = if replaces {
+            SaveMode::Replace
+        } else if tab.path.is_some() {
+            SaveMode::Copy
         } else {
-            files::atomic_write(&target, &tab.document.bytes()?)?;
-        }
-        tab.saved = Some(tab.document.clone());
-        tab.path = Some(path);
-        tab.projected = false;
-        self.refresh()?;
-        self.status.clear();
+            SaveMode::New
+        };
+        let expected = if replaces {
+            tab.revision.unwrap_or(Revision::read(&target)?)
+        } else {
+            Revision::Missing
+        };
+        let (source, revision) = files::save_scene(
+            &self.root,
+            &target,
+            &tab.document,
+            tab.saved_source(),
+            mode,
+            expected,
+        )?;
+        let scope = BTreeSet::from([path.clone()]);
+        tab.mark_saved(path, source, revision);
+        let scan = self.scanner.run(Some(&scope));
+        self.refresh_status("Сцена сохранена", scan.map(drop), None);
         Ok(())
     }
 
-    pub fn ask_close(&mut self, index: usize) {
-        if self.tabs[index].dirty() {
-            self.activate(index);
-            self.dialog = Some(Dialog::ConfirmClose {
-                request: CloseRequest::Tab(self.tabs[index].id),
-                focus: true,
-                error: None,
-            });
-        } else {
-            self.close(index);
-        }
-    }
-
-    pub fn request_exit(&mut self) {
-        if matches!(
-            self.dialog,
-            Some(Dialog::ConfirmClose { .. } | Dialog::Save { after: Some(_), .. })
-        ) {
-            return;
-        }
-        let active = self
-            .active_tab()
-            .filter(|tab| tab.dirty())
-            .map(|tab| tab.id);
-        self.exit_queue = active
-            .into_iter()
-            .chain(
-                self.tabs
-                    .iter()
-                    .filter(|tab| Some(tab.id) != active && tab.dirty())
-                    .map(|tab| tab.id),
-            )
-            .collect();
-        self.advance_exit();
-    }
-
-    pub fn cancel_close(&mut self) {
-        self.exit_queue.clear();
-    }
-
-    pub fn continue_close(&mut self, request: CloseRequest) {
-        match request {
-            CloseRequest::Tab(tab) => {
-                if let Some(index) = self.tab_index(tab) {
-                    self.close(index);
-                }
-            }
-            CloseRequest::Exit(_) => self.advance_exit(),
-        }
-    }
-
-    fn advance_exit(&mut self) {
-        while let Some(tab) = self.exit_queue.pop_front() {
-            if let Some(index) = self.tab_index(tab)
-                && self.tabs[index].dirty()
-            {
-                self.activate(index);
-                self.dialog = Some(Dialog::ConfirmClose {
-                    request: CloseRequest::Exit(tab),
-                    focus: true,
-                    error: None,
-                });
-                return;
-            }
-        }
-        self.exit = true;
-    }
-
-    pub fn close(&mut self, index: usize) {
-        let return_to_scene = index == self.active && self.tabs[index].is_model;
-        self.tabs.remove(index);
-        self.model_return = self.model_return.and_then(|previous| {
-            (previous != index).then(|| previous - usize::from(index < previous))
-        });
-        if self.tabs.is_empty() {
-            self.active = 0;
-            self.dragged_model = None;
-            self.status.clear();
-        } else {
-            self.active = (self.active - usize::from(index < self.active)).min(self.tabs.len() - 1);
-            if return_to_scene && let Some(previous) = self.model_return {
-                self.active = previous;
-            }
-        }
-    }
-
     pub fn refresh(&mut self) -> Result<()> {
+        let lock = transfer::Lock::acquire(&self.root)?;
+        if let Some(paths) = lock.recover()? {
+            scan_transfer(&mut self.scanner, &paths.old, &paths.new)?;
+            self.refresh_browser(Some((&paths.old, &paths.new)), true)?;
+            lock.finish()?;
+        } else {
+            self.scanner.run(None)?;
+            self.refresh_browser(None, true)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_browser(&mut self, moved: Option<(&Path, &Path)>, indexed: bool) -> Result<()> {
         self.browser.entries = files::scan(&self.root)?;
         self.browser.revision = self.browser.revision.wrapping_add(1);
         self.assets_changed = true;
+        let index = indexed.then(|| registry::index(&self.root)).transpose()?;
+        let manifest = Manifest::sync(
+            &self.manifest_path,
+            &self.root,
+            &self.browser.entries,
+            moved,
+            index.as_deref(),
+        )?;
+        self.project.clone_from(&manifest.title);
+        self.browser.catalog = manifest.available_catalog(index.as_deref(), &self.browser.entries);
         Ok(())
     }
 
     pub fn move_file(&mut self, old: &Path, new: &Path) -> Result<()> {
-        files::move_entry(&self.root, old, new)?;
+        let lock = transfer::Lock::acquire(&self.root)?;
+        lock.execute(old, new)?;
+        let scan = scan_transfer(&mut self.scanner, old, new);
         for tab in &mut self.tabs {
-            if let Some(path) = &mut tab.path {
-                *path = files::mapped(path, old, new);
-            }
-            files::remap(&mut tab.document, old, new);
-            for doc in tab
-                .saved
-                .iter_mut()
-                .chain(&mut tab.undo)
-                .chain(&mut tab.redo)
-            {
-                files::remap(doc, old, new);
-            }
+            tab.remap_assets(old, new);
+            tab.revision = tab
+                .path
+                .as_ref()
+                .and_then(|path| resolve_asset(&self.root, path).ok())
+                .and_then(|path| Revision::read(&path).ok());
         }
         self.browser.remap(old, new);
-        self.refresh()?;
+        self.assets_changed = true;
+        if let Err(error) = (|| {
+            scan?;
+            self.refresh_browser(Some((old, new)), true)?;
+            lock.finish()
+        })() {
+            self.status = format!(
+                "Файл перемещён. Обновите ресурсы или откройте проект заново, чтобы завершить перенос: {error:#}"
+            );
+            return Ok(());
+        }
         self.status = "Файл и ссылки обновлены".into();
         Ok(())
     }
 
+    fn refresh_after_change(&mut self, message: &str) {
+        let scan = self.scanner.run(None);
+        self.refresh_status(message, scan.map(drop), None);
+    }
+
+    fn refresh_status(&mut self, message: &str, scan: Result<()>, moved: Option<(&Path, &Path)>) {
+        self.assets_changed = true;
+        let browser = self.refresh_browser(moved, scan.is_ok());
+        let mut status = message.to_owned();
+        if let Err(error) = scan {
+            status.push_str(&format!(". Ошибка обновления реестра ресурсов: {error:#}"));
+        }
+        if let Err(error) = browser {
+            status.push_str(&format!(". Ошибка обновления файлов проекта: {error:#}"));
+        }
+        self.status = status;
+    }
+
+    pub fn create_folder(&mut self, name: &Path) -> Result<()> {
+        let _lock = transfer::Lock::idle(&self.root)?;
+        ensure!(
+            matches!(
+                name.components().next(),
+                Some(std::path::Component::Normal(_))
+            ) && name.file_name() == Some(name.as_os_str()),
+            "Укажите название одной папки"
+        );
+        let path = self.browser.folder.join(name);
+        let destination = project_files::destination(&self.root, &path)?;
+        std::fs::create_dir(destination).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                anyhow::anyhow!("Файл или папка с таким названием уже существует")
+            } else {
+                anyhow::anyhow!("Не удалось создать папку: {error}")
+            }
+        })?;
+        self.refresh_status("Папка создана", Ok(()), None);
+        Ok(())
+    }
+
     pub fn import(&mut self, source: &Path) -> Result<()> {
-        let (doc, mut warnings) = import::copy_scene(source, &self.root)?;
-        self.push(doc, None);
-        self.refresh()?;
+        let _lock = transfer::Lock::idle(&self.root)?;
+        let (doc, mut warnings) = bevy::copy_scene(source, &self.root)?;
+        self.push(doc, None, None);
+        self.refresh_after_change("Сцена импортирована");
         if warnings.is_empty() {
             warnings.push("Сцена импортирована".into());
         }
@@ -716,50 +531,42 @@ impl Editor {
         Ok(())
     }
 
+    pub fn playing(&self) -> bool {
+        self.play.is_some()
+    }
+
     pub fn toggle_play(&mut self) -> Result<()> {
-        if self.play.is_some() {
-            self.stop();
-        } else {
-            let (temporary, path) = self.preview_snapshot()?;
-            let child = Command::new(&self.player)
-                .arg("--scene")
-                .arg(path)
-                .arg("--asset-root")
-                .arg(&self.root)
-                .spawn()
-                .with_context(|| {
-                    format!(
-                        "соберите или укажите astrae.exe ({})",
-                        self.player.display()
-                    )
-                })?;
-            self.play = Some((child, temporary));
+        if self.play.take().is_none() {
+            let process = {
+                let tab = self.active_scene().context("Сцена не открыта")?;
+                let scene = self.play_scene_path(tab);
+                PreviewProcess::start(&self.player, &self.root, &tab.document, scene.as_deref())?
+            };
+            self.play = Some(process);
         }
         Ok(())
     }
 
-    pub(crate) fn preview_snapshot(&self) -> Result<(tempfile::TempDir, PathBuf)> {
-        let doc = &self.active_scene().context("Сцена не открыта")?.document;
-        let temporary = tempfile::tempdir()?;
-        let path = temporary.path().join("preview.astrae.scene");
-        doc.load(&self.root, &mut Assets::default())?;
-        files::atomic_write(&path, &doc.bytes()?)?;
-        Ok((temporary, path))
+    /// The saved scene is the best source of truth when the tab has no
+    /// unsaved changes; this keeps native scene data and avoids a temporary
+    /// snapshot. Dirty or unsaved new scenes still use the snapshot preview.
+    fn play_scene_path(&self, tab: &Tab) -> Option<PathBuf> {
+        if tab.dirty() {
+            return None;
+        }
+        let path = tab.path.as_ref()?;
+        let absolute = resolve_asset(&self.root, path).ok()?;
+        absolute.is_file().then_some(absolute)
     }
 
-    pub fn stop(&mut self) {
-        if let Some((mut process, _)) = self.play.take()
-            && process.try_wait().ok().flatten().is_none()
-        {
-            let _ = process.kill();
-            let _ = process.wait();
-        }
+    #[cfg(test)]
+    pub(crate) fn preview_snapshot(&self) -> Result<(tempfile::TempDir, PathBuf)> {
+        let tab = self.active_scene().context("Сцена не открыта")?;
+        player::snapshot(&self.root, &tab.document)
     }
 
     pub fn check_player(&mut self) {
-        if let Some((child, _)) = &mut self.play
-            && child.try_wait().ok().flatten().is_some()
-        {
+        if self.play.as_mut().is_some_and(PreviewProcess::exited) {
             self.play = None;
         }
     }
@@ -771,8 +578,51 @@ impl Editor {
     }
 }
 
-impl Drop for Editor {
-    fn drop(&mut self) {
-        self.stop();
+fn scan_transfer(scanner: &mut Scanner, old: &Path, new: &Path) -> Result<()> {
+    let hint = project_files::portable_asset_path(old).zip(project_files::portable_asset_path(new));
+    // Scenes outside the moved subtree can also have new hashes after remapping.
+    scanner.events(None, hint.as_slice())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_manifest_tracks_assets_and_scene_saves_bind_uids() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let assets = root.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/crate.glb");
+        std::fs::copy(source, assets.join("move.glb")).unwrap();
+
+        let mut editor = Editor::new(root, PathBuf::from("astrae")).unwrap();
+        assert!(assets.join(astrae_assets::registry::FILE).is_file());
+        let uid = astrae_assets::registry::index(&assets)
+            .unwrap()
+            .uid("move.glb")
+            .unwrap()
+            .to_owned();
+
+        editor.tabs[0]
+            .document
+            .nodes
+            .push(Node::new(1, "Crate".into(), Some("move.glb".into())));
+        editor.save(0, PathBuf::from("bound.scene")).unwrap();
+        let scene = native::read_source(&assets.join("bound.scene")).unwrap();
+        assert!(
+            scene
+                .resources
+                .values()
+                .any(|resource| resource.uid.as_deref() == Some(uid.as_str()))
+        );
+
+        editor
+            .move_file(Path::new("move.glb"), Path::new("moved.glb"))
+            .unwrap();
+        let index = astrae_assets::registry::index(&assets).unwrap();
+        assert_eq!(index.uid("moved.glb"), Some(uid.as_str()));
     }
 }

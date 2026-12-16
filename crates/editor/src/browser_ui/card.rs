@@ -1,0 +1,223 @@
+use std::path::Path;
+
+use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+
+use crate::{
+    components::{
+        icon,
+        text::{self, TextWrap},
+    },
+    editor::Browser,
+    effects::paint_button_fx,
+    files::Entry,
+    theme::{
+        ACTIVE, AMBER, BLUE, CARD, CARD_HEIGHT, CARD_PREVIEW as PREVIEW, EDGE, FOLDER as GOLD,
+        Icon, MUTED, OK as GREEN, TEXT, WELL,
+    },
+    thumbnails::{Kind, Thumbnails},
+};
+
+use super::{Action, file_size, filename, menu, stem};
+
+pub(super) fn card(
+    ui: &mut Ui,
+    thumbnails: &mut Thumbnails,
+    root: &Path,
+    browser: &Browser,
+    entry: &Entry,
+) -> egui::Response {
+    let model = !entry.directory && astrae_assets::files::is_model(&entry.path);
+    let (rect, _) = ui.allocate_exact_size(vec2(CARD, CARD_HEIGHT), Sense::hover());
+    let response = ui.interact(
+        rect,
+        ui.id().with(&entry.path),
+        if model {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        },
+    );
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter_at(rect);
+    let selected = browser.selected.as_ref() == Some(&entry.path);
+    let background = if selected {
+        ACTIVE
+    } else if response.hovered() {
+        Color32::from_rgb(40, 37, 47)
+    } else {
+        Color32::from_rgb(22, 22, 29)
+    };
+    painter.rect_filled(rect, 10., background);
+    let inner = Rect::from_min_size(rect.min + vec2(1., 1.), vec2(CARD - 2., PREVIEW));
+    let top_corners = egui::CornerRadius {
+        nw: 9,
+        ne: 9,
+        sw: 0,
+        se: 0,
+    };
+    let extension = entry
+        .path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_uppercase();
+    let catalog = browser.catalog_item(&entry.path);
+    let name = catalog.map_or_else(|| filename(&entry.path), |item| item.label.as_str().into());
+    let scene = !entry.directory && astrae_assets::files::is_scene_path(&entry.path);
+    let picture = !entry.directory && astrae_assets::files::is_image(&entry.path);
+    let (icon, accent, label, preview) = if entry.directory {
+        (Icon::Folder, MUTED, "Папка".into(), None)
+    } else if model {
+        (
+            Icon::Box,
+            BLUE,
+            format!(
+                "{extension} · {}",
+                catalog
+                    .filter(|item| !item.category.is_empty())
+                    .map_or_else(|| stem(&entry.path), |item| item.category.as_str().into())
+            ),
+            Some(Kind::Model),
+        )
+    } else if scene {
+        (
+            Icon::Layer,
+            AMBER,
+            format!("Сцена · {}", stem(&entry.path)),
+            Some(Kind::Scene),
+        )
+    } else if picture {
+        (
+            Icon::Picture,
+            GREEN,
+            format!("{extension} · {}", file_size(entry.bytes)),
+            Some(Kind::Image),
+        )
+    } else {
+        (
+            Icon::File,
+            MUTED,
+            format!(
+                "{} · {}",
+                if extension.is_empty() {
+                    "Файл"
+                } else {
+                    &extension
+                },
+                file_size(entry.bytes)
+            ),
+            None,
+        )
+    };
+    painter.rect_filled(inner, top_corners, WELL);
+    let thumb = preview.and_then(|kind| thumbnails.image(ui.ctx(), root, &entry.path, kind));
+    if let Some(thumb) = thumb {
+        let size = thumb.size_vec2();
+        let area = if picture {
+            let factor = (inner.width() / size.x).min(inner.height() / size.y);
+            Rect::from_center_size(inner.center(), size * factor)
+        } else {
+            inner
+        };
+        let rounded = if (area.size() - inner.size()).length_sq() < 0.01 {
+            top_corners
+        } else {
+            egui::CornerRadius::ZERO
+        };
+        egui::Image::new((thumb.id(), area.size()))
+            .corner_radius(rounded)
+            .paint_at(ui, area);
+    } else {
+        let size = if entry.directory { 57. } else { 47. };
+        icon::paint(
+            ui,
+            icon,
+            if entry.directory { GOLD } else { accent },
+            inner.center(),
+            size,
+        );
+        if matches!(icon, Icon::File) {
+            let ext = if extension.is_empty() {
+                "FILE".to_owned()
+            } else {
+                extension.chars().take(6).collect()
+            };
+            painter.text(
+                inner.center() + vec2(0., 8.),
+                Align2::CENTER_CENTER,
+                ext,
+                FontId::proportional(9.),
+                MUTED,
+            );
+        }
+    }
+    painter.hline(
+        inner.x_range(),
+        inner.bottom(),
+        Stroke::new(1.0_f32, accent.gamma_multiply(0.65)),
+    );
+    paint_button_fx(ui, &response, 0.75, 10.);
+    text::paint(
+        ui,
+        Rect::from_min_max(
+            pos2(rect.left() + 8., inner.bottom() + 7.),
+            pos2(rect.right() - 8., inner.bottom() + 38.),
+        ),
+        &name,
+        13.,
+        TEXT,
+        TextWrap::Lines(2),
+    );
+    text::paint(
+        ui,
+        Rect::from_min_max(
+            pos2(rect.left() + 8., inner.bottom() + 43.),
+            pos2(rect.right() - 8., rect.bottom() - 2.),
+        ),
+        &label,
+        11.,
+        accent,
+        TextWrap::Lines(1),
+    );
+    if selected || response.hovered() {
+        painter.rect_stroke(
+            rect,
+            10.,
+            Stroke::new(1.0_f32, if selected { GOLD } else { EDGE }),
+            StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+pub(super) fn card_action(
+    ui: &Ui,
+    response: egui::Response,
+    entry: &Entry,
+    action: &mut Option<Action>,
+) {
+    if !entry.directory
+        && astrae_assets::files::is_model(&entry.path)
+        && response.drag_started_by(egui::PointerButton::Primary)
+    {
+        *action = Some(Action::Drag(entry.path.clone()));
+    } else if response.double_clicked() {
+        *action = Some(if entry.directory {
+            Action::Enter(entry.path.clone())
+        } else {
+            Action::Open(entry.path.clone())
+        });
+    } else if response.clicked() {
+        *action = Some(Action::Choose(entry.path.clone()));
+    }
+    if ui.is_rect_visible(response.rect) {
+        menu(
+            &response,
+            entry.path.parent().unwrap_or(Path::new("")),
+            Some((&entry.path, entry.directory)),
+            action,
+        );
+    }
+}

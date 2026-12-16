@@ -1,0 +1,106 @@
+//! Window surface ownership shared by the game window and the editor.
+//! Covers sRGB format selection, resize configuration and swapchain recovery.
+
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use astrae_render::{Gpu, platform_instance};
+use wgpu::CurrentSurfaceTexture;
+
+pub mod window;
+use winit::window::Window;
+
+pub struct Frame {
+    pub texture: wgpu::SurfaceTexture,
+    pub suboptimal: bool,
+}
+
+pub struct WindowSurface {
+    window: Arc<Window>,
+    instance: wgpu::Instance,
+    surface: Option<wgpu::Surface<'static>>,
+    pub gpu: Gpu,
+    pub config: wgpu::SurfaceConfiguration,
+}
+
+impl WindowSurface {
+    /// Create the surface, GPU device and initial configuration for `window`.
+    pub fn new(window: Arc<Window>, prefer_srgb: bool) -> Result<Self> {
+        let instance = platform_instance();
+        let surface = instance.create_surface(window.clone())?;
+        let gpu = pollster::block_on(Gpu::new(&instance, Some(&surface), false))?;
+        let size = window.inner_size();
+        let mut config = surface
+            .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
+            .context("window surface configuration")?;
+        if prefer_srgb
+            && let Some(srgb) = surface
+                .get_capabilities(&gpu.adapter)
+                .formats
+                .into_iter()
+                .find(wgpu::TextureFormat::is_srgb)
+        {
+            config.format = srgb;
+        }
+        config.present_mode = wgpu::PresentMode::Fifo;
+        surface.configure(&gpu.device, &config);
+        Ok(Self {
+            window,
+            instance,
+            surface: Some(surface),
+            gpu,
+            config,
+        })
+    }
+
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 || (width, height) == (self.config.width, self.config.height) {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.reconfigure();
+    }
+
+    pub fn reconfigure(&mut self) {
+        self.surface().configure(&self.gpu.device, &self.config);
+    }
+
+    pub fn surface(&self) -> &wgpu::Surface<'static> {
+        self.surface
+            .as_ref()
+            .expect("surface is configured and owned by WindowSurface")
+    }
+
+    /// Acquire the next swapchain texture. Outdated/Lost surfaces are repaired
+    /// and return `None`; the caller simply retries on the next frame.
+    pub fn acquire(&mut self) -> Result<Option<Frame>> {
+        match self.surface().get_current_texture() {
+            CurrentSurfaceTexture::Success(texture) => Ok(Some(Frame {
+                texture,
+                suboptimal: false,
+            })),
+            CurrentSurfaceTexture::Suboptimal(texture) => Ok(Some(Frame {
+                texture,
+                suboptimal: true,
+            })),
+            CurrentSurfaceTexture::Outdated => {
+                self.reconfigure();
+                Ok(None)
+            }
+            CurrentSurfaceTexture::Lost => {
+                // Release the old swapchain before recreating the surface.
+                drop(self.surface.take());
+                let surface = self
+                    .instance
+                    .create_surface(self.window.clone())
+                    .context("recreating the lost window surface")?;
+                surface.configure(&self.gpu.device, &self.config);
+                self.surface = Some(surface);
+                Ok(None)
+            }
+            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => Ok(None),
+            CurrentSurfaceTexture::Validation => bail!("surface acquisition failed validation"),
+        }
+    }
+}

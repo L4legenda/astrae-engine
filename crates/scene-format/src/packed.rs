@@ -1,6 +1,15 @@
 //! Little-endian fixed-width tables + interned UTF-8 + lazy component blobs.
 //! No unsafe, transmute, native-layout structs or unchecked pointer arithmetic.
-use crate::*;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    Dependency, Entity, Error, MAX_ENTITIES, MAX_RESOURCES, ResolvedScene, Resource, Result,
+    Transform, VERSION, asset_path, ensure,
+    validation::{identifier, topological_order},
+};
 
 const MAGIC: &[u8; 8] = b"BSCN\r\n\x1a\n";
 const HEADER: usize = 128;

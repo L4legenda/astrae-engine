@@ -1,0 +1,160 @@
+use astrae_render::EditorShading;
+use egui::{Align, Color32, Frame, Layout, Rect, RichText, Ui, UiBuilder};
+
+use crate::{
+    components::{
+        icon,
+        surface::{Effect, Surface},
+        toggle::Toggle,
+    },
+    editor::Editor,
+    theme::{self, EDGE, Icon, MUTED, TEXT},
+    view::{Tool, View, shading_rect},
+};
+
+pub(super) fn shading_buttons(ui: &mut Ui, view: &mut View, outer: Rect) {
+    egui::Area::new(egui::Id::new("shading"))
+        .fixed_pos(shading_rect(outer).min)
+        .movable(false)
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(Color32::from_rgb(12, 13, 17))
+                .corner_radius(6.)
+                .stroke(egui::Stroke::new(1.0_f32, EDGE))
+                .inner_margin(2)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.;
+                        for (mode, icon, hint) in [
+                            (EditorShading::Wire, Icon::Globe, "Каркас"),
+                            (EditorShading::Solid, Icon::Solid, "Сплошной"),
+                            (EditorShading::Material, Icon::Material, "Материал"),
+                            (EditorShading::Lit, Icon::Rendered, "Свет сцены"),
+                        ] {
+                            if Toggle::shading(icon, view.shading == mode, hint).show(ui) {
+                                view.shading = mode;
+                            }
+                        }
+                    });
+                });
+        });
+}
+
+pub(super) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor, view: &mut View) {
+    let rect = Rect::from_min_size(
+        egui::pos2(ui.max_rect().left(), top),
+        egui::vec2(ui.available_width(), 37.),
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 12.;
+            let has_scene = editor.active_scene().is_some();
+            Frame::new()
+                .fill(Color32::from_rgb(26, 27, 34))
+                .stroke(egui::Stroke::new(1.0_f32, EDGE))
+                .corner_radius(7.)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if !has_scene {
+                            ui.disable();
+                        }
+                        ui.spacing_mut().item_spacing.x = 0.;
+                        for (index, (tool, icon, tip)) in [
+                            (Tool::Select, Icon::Cursor, "Выделение · Q"),
+                            (Tool::Move, Icon::Move, "Двигать · W"),
+                            (Tool::Rotate, Icon::Rotate, "Поворот · E"),
+                            (Tool::Scale, Icon::Scale, "Масштаб · R"),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            if index > 0 {
+                                let (border, _) = ui
+                                    .allocate_exact_size(egui::vec2(1., 29.), egui::Sense::hover());
+                                ui.painter().vline(
+                                    border.center().x,
+                                    border.y_range(),
+                                    egui::Stroke::new(1.0_f32, EDGE),
+                                );
+                            }
+                            if Toggle::tool(icon, view.tool == tool, tip).show(ui) {
+                                view.tool = tool;
+                            }
+                        }
+                    });
+                });
+            Frame::new()
+                .fill(theme::WELL)
+                .stroke(egui::Stroke::new(1.0_f32, EDGE))
+                .corner_radius(9.)
+                .inner_margin(3)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if !has_scene {
+                            ui.disable();
+                        }
+                        ui.spacing_mut().item_spacing.x = 2.;
+                        if Toggle::toolbar(Icon::Box, view.local_space, "Локальное пространство")
+                            .show(ui)
+                        {
+                            view.local_space = !view.local_space;
+                        }
+                        if Toggle::toolbar(
+                            Icon::Magnet,
+                            view.snap,
+                            "Привязка · 0,25 ед. / 15° / 0,1",
+                        )
+                        .show(ui)
+                        {
+                            view.snap = !view.snap;
+                        }
+                    });
+                });
+            if !has_scene && !editor.playing() {
+                ui.label(
+                    RichText::new("Откройте сцену в файловом менеджере")
+                        .size(12.)
+                        .color(MUTED),
+                );
+                return;
+            }
+            let (glyph, label) = if editor.playing() {
+                (Icon::Stop, "Остановить")
+            } else {
+                (Icon::Play, "Запустить")
+            };
+            let galley = ui.painter().layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(13.),
+                TEXT,
+            );
+            let (rect, play) = ui
+                .allocate_exact_size(egui::vec2(galley.size().x + 45., 29.), egui::Sense::click());
+            Surface::new(6.)
+                .effect(Effect::Editor { strength: 1. })
+                .paint(ui, &play);
+            icon::paint(
+                ui,
+                glyph,
+                Color32::from_rgb(115, 219, 102),
+                egui::pos2(rect.left() + 19., rect.center().y),
+                16.,
+            );
+            ui.painter_at(rect).galley(
+                egui::pos2(rect.left() + 34., rect.center().y - galley.size().y * 0.5),
+                galley,
+                TEXT,
+            );
+            play.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, play.enabled(), label)
+            });
+            if play.on_hover_text("F5").clicked() {
+                let result = editor.toggle_play();
+                editor.report(result);
+            }
+        },
+    );
+}

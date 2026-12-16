@@ -1,0 +1,322 @@
+use winit::window::{Window, WindowAttributes};
+
+/// Platform-specific window attributes for the borderless editor chrome.
+pub fn attributes(attributes: WindowAttributes) -> WindowAttributes {
+    #[cfg(target_os = "macos")]
+    {
+        macos::attributes(attributes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    attributes
+}
+
+pub fn round_corners(window: &Window) {
+    #[cfg(target_os = "macos")]
+    macos::round_corners(window);
+
+    #[cfg(target_os = "windows")]
+    windows::round_corners(window);
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = window;
+}
+
+/// Fit the window into the current screen work area. Returns whether it changed.
+pub fn fit(window: &Window, maximize: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::fit(window, maximize)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, maximize);
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use std::ffi::c_void;
+    use winit::{
+        platform::windows::WindowExtWindows,
+        raw_window_handle::{HasWindowHandle, RawWindowHandle},
+        window::Window,
+    };
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut c_void,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    pub fn round_corners(window: &Window) {
+        window.set_undecorated_shadow(true);
+        if let Ok(handle) = window.window_handle()
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+            const DWMWCP_ROUND: u32 = 2;
+            // SAFETY: Winit owns this HWND. DWM reads one u32 and can decline the
+            // preference on Windows versions that do not support rounded corners.
+            unsafe {
+                DwmSetWindowAttribute(
+                    handle.hwnd.get() as *mut c_void,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&DWMWCP_ROUND as *const u32).cast(),
+                    size_of::<u32>() as u32,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos::{Drag, ResizeDrag};
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use objc2_app_kit::{NSView, NSWindow};
+    use winit::{
+        dpi::{LogicalPosition, PhysicalPosition},
+        platform::macos::WindowAttributesExtMacOS,
+        raw_window_handle::{HasWindowHandle, RawWindowHandle},
+        window::{ResizeDirection, Window, WindowAttributes},
+    };
+
+    pub(super) fn attributes(attributes: WindowAttributes) -> WindowAttributes {
+        attributes.with_accepts_first_mouse(true)
+    }
+
+    pub(super) fn round_corners(window: &Window) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return;
+        };
+        // SAFETY: The live winit window owns this view, and this runs on the main thread.
+        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        // SAFETY: Metal has attached its rendering layer to this view.
+        let Some(layer) = (unsafe { view.layer() }) else {
+            return;
+        };
+        window.set_transparent(true);
+        layer.setOpaque(false);
+        layer.setCornerRadius(14.);
+        layer.setMasksToBounds(true);
+        if let Some(native_window) = view.window() {
+            native_window.setHasShadow(true);
+            // SAFETY: Refresh the shadow for the live native window on the main thread.
+            unsafe { native_window.invalidateShadow() };
+        }
+    }
+
+    pub(super) fn fit(window: &Window, maximize: bool) -> bool {
+        let Ok(handle) = window.window_handle() else {
+            return false;
+        };
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return false;
+        };
+        // SAFETY: The live winit window owns this view, and this runs on the main thread.
+        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        let Some(window) = view.window() else {
+            return false;
+        };
+        let Some(screen) = window.screen() else {
+            return false;
+        };
+        let visible = screen.visibleFrame();
+        let mut frame = window.frame();
+        if maximize {
+            frame = visible;
+        } else {
+            frame.size.width = frame.size.width.min(visible.size.width);
+            frame.size.height = frame.size.height.min(visible.size.height);
+            frame.origin.x = frame.origin.x.clamp(
+                visible.origin.x,
+                visible.origin.x + (visible.size.width - frame.size.width),
+            );
+            frame.origin.y = frame.origin.y.clamp(
+                visible.origin.y,
+                visible.origin.y + (visible.size.height - frame.size.height),
+            );
+        }
+        window.setFrame_display(frame, true);
+        true
+    }
+
+    fn with_native_window<T>(window: &Window, callback: impl FnOnce(&NSWindow) -> T) -> Option<T> {
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+            return None;
+        };
+        // SAFETY: The live winit window owns this view, and this runs on the main thread.
+        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+        view.window().map(|native| callback(&native))
+    }
+
+    /// Winit does not implement programmatic drag-resize on macOS. Track the
+    /// pointer in screen coordinates so moving the frame cannot feed back into
+    /// the mouse delta when its left or top edge is dragged.
+    pub struct ResizeDrag {
+        direction: ResizeDirection,
+        anchor: LogicalPosition<f64>,
+        event_origin: LogicalPosition<f64>,
+        origin: [f64; 2],
+        size: [f64; 2],
+        minimum: [f64; 2],
+    }
+
+    impl ResizeDrag {
+        pub fn begin(
+            window: &Window,
+            direction: ResizeDirection,
+            cursor: PhysicalPosition<f64>,
+        ) -> Option<Self> {
+            let scale = window.scale_factor();
+            let event_origin = window.outer_position().ok()?.to_logical::<f64>(scale);
+            let cursor = cursor.to_logical::<f64>(scale);
+            with_native_window(window, |native| {
+                let frame = native.frame();
+                // SAFETY: Window events and these AppKit calls run on the main thread.
+                let minimum = unsafe { native.contentMinSize() };
+                Self {
+                    direction,
+                    anchor: LogicalPosition::new(
+                        event_origin.x + cursor.x,
+                        event_origin.y + cursor.y,
+                    ),
+                    event_origin,
+                    origin: [frame.origin.x, frame.origin.y],
+                    size: [frame.size.width, frame.size.height],
+                    minimum: [minimum.width, minimum.height],
+                }
+            })
+        }
+
+        pub fn direction(&self) -> ResizeDirection {
+            self.direction
+        }
+
+        pub fn window_moved(&mut self, window: &Window, origin: PhysicalPosition<i32>) {
+            self.event_origin = origin.to_logical(window.scale_factor());
+        }
+
+        pub fn follow_pointer(&self, window: &Window, cursor: PhysicalPosition<f64>) {
+            use ResizeDirection::*;
+            let cursor = cursor.to_logical::<f64>(window.scale_factor());
+            let [left, bottom] = self.origin;
+            let [width, height] = self.size;
+            let dx = self.event_origin.x + cursor.x - self.anchor.x;
+            // AppKit frame coordinates increase upward.
+            let dy = self.anchor.y - (self.event_origin.y + cursor.y);
+            let (x, width) = resize_axis(
+                left,
+                width,
+                self.minimum[0],
+                dx,
+                matches!(self.direction, West | NorthWest | SouthWest),
+                matches!(self.direction, East | NorthEast | SouthEast),
+            );
+            let (y, height) = resize_axis(
+                bottom,
+                height,
+                self.minimum[1],
+                dy,
+                matches!(self.direction, South | SouthEast | SouthWest),
+                matches!(self.direction, North | NorthEast | NorthWest),
+            );
+            with_native_window(window, |native| {
+                let mut frame = native.frame();
+                if (
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
+                ) != (x, y, width, height)
+                {
+                    frame.origin.x = x;
+                    frame.origin.y = y;
+                    frame.size.width = width;
+                    frame.size.height = height;
+                    native.setFrame_display(frame, false);
+                }
+            });
+        }
+    }
+
+    fn resize_axis(
+        origin: f64,
+        length: f64,
+        min: f64,
+        delta: f64,
+        move_start: bool,
+        move_end: bool,
+    ) -> (f64, f64) {
+        if move_start {
+            let next_length = (length - delta).max(min);
+            (origin + (length - next_length), next_length)
+        } else if move_end {
+            (origin, (length + delta).max(min))
+        } else {
+            (origin, length)
+        }
+    }
+
+    pub struct Drag {
+        local_anchor: LogicalPosition<f64>,
+        event_origin: LogicalPosition<f64>,
+        requested_origin: LogicalPosition<f64>,
+    }
+
+    impl Drag {
+        pub fn begin(window: &Window, cursor: PhysicalPosition<f64>) -> Option<Self> {
+            let scale = window.scale_factor();
+            let origin = window.outer_position().ok()?.to_logical(scale);
+            Some(Self {
+                local_anchor: cursor.to_logical(scale),
+                event_origin: origin,
+                requested_origin: origin,
+            })
+        }
+
+        pub fn window_moved(&mut self, window: &Window, origin: PhysicalPosition<i32>) {
+            self.event_origin = origin.to_logical(window.scale_factor());
+        }
+
+        pub fn follow_pointer(&mut self, window: &Window, cursor: PhysicalPosition<f64>) {
+            // Cursor events queued before Moved still use the previous window origin.
+            let cursor = cursor.to_logical::<f64>(window.scale_factor());
+            let target = LogicalPosition::new(
+                self.event_origin.x + (cursor.x - self.local_anchor.x),
+                self.event_origin.y + (cursor.y - self.local_anchor.y),
+            );
+            if target != self.requested_origin {
+                self.requested_origin = target;
+                window.set_outer_position(target);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::resize_axis;
+
+        #[test]
+        fn dragging_an_edge_preserves_the_opposite_edge_at_minimum_size() {
+            assert_eq!(
+                resize_axis(20., 500., 300., 400., true, false),
+                (220., 300.)
+            );
+            assert_eq!(
+                resize_axis(20., 500., 300., -400., false, true),
+                (20., 300.)
+            );
+        }
+    }
+}

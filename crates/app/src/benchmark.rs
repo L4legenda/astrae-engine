@@ -3,7 +3,7 @@ use std::time::Instant;
 use anyhow::{Result, ensure};
 use astrae_assets::{Assets, Camera, Scene};
 use astrae_render::{
-    Capture, FrameStats, Gpu, RenderOptions, Renderer, Timestamps, vulkan_instance,
+    Capture, FrameStats, Gpu, RenderOptions, Renderer, Timestamps, platform_instance,
 };
 
 use crate::runtime::{CameraUpdate, Runtime};
@@ -106,7 +106,7 @@ pub fn run(scene: Scene, assets: &Assets) -> Result<()> {
         !scene.objects.is_empty(),
         "the benchmark scene must contain objects"
     );
-    let instance = vulkan_instance();
+    let instance = platform_instance();
     let gpu = pollster::block_on(Gpu::new(&instance, None, true))?;
     let adapter = gpu.adapter.get_info();
     println!(

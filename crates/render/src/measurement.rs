@@ -1,6 +1,6 @@
 use std::sync::mpsc::sync_channel;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 use crate::Gpu;
 
@@ -86,6 +86,27 @@ impl Capture {
     pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
     pub fn new(gpu: &Gpu, width: u32, height: u32) -> Self {
+        Self::try_new(gpu, width, height).expect("capture dimensions must fit the graphics device")
+    }
+
+    pub fn try_new(gpu: &Gpu, width: u32, height: u32) -> Result<Self> {
+        let limits = gpu.device.limits();
+        let max_dimension = limits.max_texture_dimension_2d;
+        ensure!(
+            (1..=max_dimension).contains(&width) && (1..=max_dimension).contains(&height),
+            "capture {width}x{height} exceeds the device's texture size range (1..={max_dimension})"
+        );
+        let alignment = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let pitch = (4 * u64::from(width)).div_ceil(alignment) * alignment;
+        let byte_count = pitch
+            .checked_mul(u64::from(height))
+            .context("capture size overflow")?;
+        ensure!(
+            byte_count <= limits.max_buffer_size,
+            "capture {width}x{height} requires {byte_count} readback bytes but the device limit is {}",
+            limits.max_buffer_size
+        );
+        let pitch = u32::try_from(pitch).context("capture row pitch exceeds u32")?;
         let size = wgpu::Extent3d {
             width,
             height,
@@ -102,16 +123,14 @@ impl Capture {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
-        let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-        let pitch = (4 * width).div_ceil(alignment) * alignment;
-        let readback = readback(gpu, "Color readback", u64::from(pitch) * u64::from(height));
-        Self {
+        let readback = readback(gpu, "Color readback", byte_count);
+        Ok(Self {
             texture,
             view,
             readback,
             size,
             pitch,
-        }
+        })
     }
 
     pub fn copy(&self, encoder: &mut wgpu::CommandEncoder) {

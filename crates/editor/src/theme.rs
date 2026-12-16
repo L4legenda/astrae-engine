@@ -1,6 +1,5 @@
-//! Visual tokens and shared controls from the Bevy Editor theme.
-use crate::effects::paint_button_fx;
-use egui::{Color32, Frame, Rect, Stroke, StrokeKind, Ui, Vec2};
+//! Visual tokens, frames and paint primitives from the Bevy Editor theme.
+use egui::{Color32, Frame, Rect, Stroke, Ui, Vec2};
 
 pub const TOP: f32 = 94.;
 pub const SIDE: f32 = 316.;
@@ -118,32 +117,6 @@ pub fn chrome(fill: Color32) -> Frame {
         .stroke(Stroke::new(1.0_f32, EDGE))
 }
 
-pub fn control_surface(
-    ui: &Ui,
-    response: &egui::Response,
-    active: bool,
-    radius: f32,
-    strength: f32,
-) {
-    let painter = ui.painter_at(response.rect);
-    if response.enabled() {
-        if response.is_pointer_button_down_on() || response.hovered() {
-            painter.rect_filled(response.rect, radius, HOVER);
-        } else if active {
-            painter.rect_filled(response.rect, radius, ACTIVE);
-        }
-        paint_button_fx(ui, response, strength, radius);
-        if keyboard_focused(ui, response) {
-            painter.rect_stroke(
-                response.rect,
-                radius,
-                Stroke::new(1.0_f32, FOCUS),
-                StrokeKind::Inside,
-            );
-        }
-    }
-}
-
 pub fn keyboard_focused(ui: &Ui, response: &egui::Response) -> bool {
     response.has_focus()
         && ui.ctx().data(|data| {
@@ -167,83 +140,6 @@ pub fn track_focus(ctx: &egui::Context) {
     }
 }
 
-pub fn label(ui: &Ui, rect: Rect, text: &str, size: f32, color: Color32) {
-    if !rect.is_positive() {
-        return;
-    }
-    let mut job = egui::text::LayoutJob::simple(
-        text.to_owned(),
-        egui::FontId::proportional(size),
-        color,
-        rect.width(),
-    );
-    job.wrap.max_rows = 1;
-    let galley = ui.painter().layout_job(job);
-    let point = egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5);
-    ui.painter_at(rect).galley(point, galley, color);
-}
-
-pub fn action(ui: &mut Ui, text: &str) -> bool {
-    let galley =
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), egui::FontId::proportional(13.), TEXT);
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(galley.size().x + 18., 29.), egui::Sense::click());
-    ui.painter().rect_filled(rect, 6., CHROME);
-    control_surface(ui, &response, false, 6., 1.);
-    ui.painter()
-        .galley(rect.center() - galley.size() * 0.5, galley, TEXT);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), text)
-    });
-    response.clicked()
-}
-
-pub fn context_menu(response: &egui::Response) -> egui::Popup<'_> {
-    egui::Popup::context_menu(response).frame(chrome(PANEL).inner_margin(6).corner_radius(8))
-}
-
-pub fn menu_item(ui: &mut Ui, icon: Icon, text: &str, shortcut: &str) -> bool {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(242., 34.), egui::Sense::click());
-    control_surface(ui, &response, false, 6., 1.);
-    image(icon, TEXT).paint_at(
-        ui,
-        Rect::from_center_size(
-            egui::pos2(rect.left() + 17., rect.center().y),
-            Vec2::splat(16.),
-        ),
-    );
-    let hint_width = if shortcut.is_empty() { 0. } else { 80. };
-    label(
-        ui,
-        Rect::from_min_max(
-            rect.min + egui::vec2(31., 0.),
-            rect.max - egui::vec2(9. + hint_width, 0.),
-        ),
-        text,
-        13.,
-        TEXT,
-    );
-    if !shortcut.is_empty() {
-        ui.painter_at(rect).text(
-            egui::pos2(rect.right() - 9., rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            shortcut,
-            egui::FontId::proportional(10.),
-            MUTED,
-        );
-    }
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), text)
-    });
-    if response.clicked() {
-        ui.close();
-        true
-    } else {
-        false
-    }
-}
-
 pub const LOGO: &[u8] = include_bytes!("../art/logo.rgba");
 
 #[derive(Clone, Copy)]
@@ -254,6 +150,7 @@ pub(super) enum Icon {
     File,
     Picture,
     Search,
+    Star,
     Camera,
     Globe,
     Solid,
@@ -292,6 +189,7 @@ pub(super) fn image(icon: Icon, color: Color32) -> egui::Image<'static> {
         Icon::Box => egui::include_image!("../art/box.svg"),
         Icon::File => egui::include_image!("../art/file.svg"),
         Icon::Picture => egui::include_image!("../art/image.svg"),
+        Icon::Star => egui::include_image!("../art/star.svg"),
         Icon::Search => egui::include_image!("../art/search.svg"),
         Icon::Camera => egui::include_image!("../art/camera.svg"),
         Icon::Globe => egui::include_image!("../art/globe.svg"),

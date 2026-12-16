@@ -7,6 +7,10 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 pub mod authoring;
+pub mod files;
+pub mod model;
+pub mod registry;
+mod static_mesh;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MeshId(usize);
@@ -35,15 +39,115 @@ pub struct Material {
     pub base_color: [f32; 3],
 }
 
+/// ID shifts produced when appending one [`Assets`] store into another.
+/// Add these to the IDs of the appended store's models/meshes/materials/textures.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AssetOffsets {
+    pub mesh: usize,
+    pub material: usize,
+    pub model_mesh: usize,
+    pub pbr_material: usize,
+    pub texture: usize,
+    pub model: usize,
+}
+
 #[derive(Default)]
 pub struct Assets {
     meshes: Vec<Mesh>,
     materials: Vec<Material>,
-    mesh_paths: HashMap<PathBuf, MeshId>,
+    mesh_paths: HashMap<PathBuf, (MeshId, Option<Vec3>)>,
     material_paths: HashMap<PathBuf, MaterialId>,
+    model_meshes: Vec<model::ModelMesh>,
+    model_mesh_versions: Vec<u64>,
+    pbr_materials: Vec<model::PbrMaterial>,
+    textures: Vec<model::Texture>,
+    models: Vec<model::Model>,
+    model_paths: HashMap<(PathBuf, model::ModelPayload), model::ModelId>,
+    texture_paths: HashMap<(PathBuf, bool), model::TextureId>,
+    palettes: HashMap<(PathBuf, model::ModelPayload), HashMap<String, model::PbrMaterialId>>,
 }
 
 impl Assets {
+    /// Append all assets from `other` into this store, remapping every
+    /// internal ID reference (model primitives, PBR material textures and
+    /// cached path tables). Existing assets keep their IDs; callers add the
+    /// returned offsets to any IDs that came from `other` (for example scene
+    /// mesh/material handles). Path entries that already exist in `self` keep
+    /// the existing ID to avoid duplicate loads.
+    pub fn append(&mut self, mut other: Assets) -> AssetOffsets {
+        use model::{ModelId, PbrMaterialId, TextureId};
+
+        let offsets = AssetOffsets {
+            mesh: self.meshes.len(),
+            material: self.materials.len(),
+            model_mesh: self.model_meshes.len(),
+            pbr_material: self.pbr_materials.len(),
+            texture: self.textures.len(),
+            model: self.models.len(),
+        };
+
+        for material in &mut other.pbr_materials {
+            for texture in [
+                &mut material.base_color_texture,
+                &mut material.metallic_roughness_texture,
+                &mut material.emissive_texture,
+                &mut material.normal_texture,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                texture.0 += offsets.texture;
+            }
+        }
+        for model in &mut other.models {
+            for node in &mut model.nodes {
+                for primitive in &mut node.primitives {
+                    primitive.mesh.0 += offsets.model_mesh;
+                    primitive.material.0 += offsets.pbr_material;
+                }
+            }
+        }
+
+        self.meshes.append(&mut other.meshes);
+        self.materials.append(&mut other.materials);
+        self.model_meshes.append(&mut other.model_meshes);
+        self.model_mesh_versions
+            .append(&mut other.model_mesh_versions);
+        self.pbr_materials.append(&mut other.pbr_materials);
+        self.textures.append(&mut other.textures);
+        self.models.append(&mut other.models);
+
+        for (path, (id, color)) in other.mesh_paths {
+            self.mesh_paths
+                .entry(path)
+                .or_insert((MeshId(id.0 + offsets.mesh), color));
+        }
+        for (path, id) in other.material_paths {
+            self.material_paths
+                .entry(path)
+                .or_insert(MaterialId(id.0 + offsets.material));
+        }
+        for (path, id) in other.model_paths {
+            self.model_paths
+                .entry(path)
+                .or_insert(ModelId(id.0 + offsets.model));
+        }
+        for (key, id) in other.texture_paths {
+            self.texture_paths
+                .entry(key)
+                .or_insert(TextureId(id.0 + offsets.texture));
+        }
+        for (path, palette) in other.palettes {
+            self.palettes.entry(path).or_insert_with(|| {
+                palette
+                    .into_iter()
+                    .map(|(name, id)| (name, PbrMaterialId(id.0 + offsets.pbr_material)))
+                    .collect()
+            });
+        }
+        offsets
+    }
+
     pub fn mesh(&self, id: MeshId) -> &Mesh {
         &self.meshes[id.0]
     }
@@ -65,16 +169,22 @@ impl Assets {
     }
 
     pub fn load_mesh(&mut self, path: &Path) -> Result<MeshId> {
+        self.load_mesh_preview(path).map(|(mesh, _)| mesh)
+    }
+
+    /// Load a static model mesh and the first visible primitive's base color.
+    pub fn load_mesh_preview(&mut self, path: &Path) -> Result<(MeshId, Option<Vec3>)> {
         let path = canonical_path(path)?;
-        if let Some(id) = self.mesh_paths.get(&path) {
-            return Ok(*id);
+        if let Some(preview) = self.mesh_paths.get(&path) {
+            return Ok(*preview);
         }
-        let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let mesh =
-            decode_mesh(&bytes).with_context(|| format!("loading mesh {}", path.display()))?;
-        let id = self.add_mesh(mesh);
-        self.mesh_paths.insert(path, id);
-        Ok(id)
+        let model = self.load_canonical_model(&path, model::ModelPayload::Geometry)?;
+        let mesh = self
+            .static_mesh(model)
+            .with_context(|| format!("loading mesh {}", path.display()))?;
+        let preview = (self.add_mesh(mesh), self.preview_color(model));
+        self.mesh_paths.insert(path, preview);
+        Ok(preview)
     }
 
     pub fn load_material(&mut self, path: &Path) -> Result<MaterialId> {
@@ -100,50 +210,38 @@ impl Assets {
     }
 
     pub fn load_scene(&mut self, path: &Path) -> Result<Scene> {
+        self.load_scene_from_root(path, path.parent().unwrap_or(Path::new(".")))
+    }
+
+    /// Load a flat scene with mesh and material paths based at `root`.
+    pub fn load_scene_from_root(&mut self, path: &Path, root: &Path) -> Result<Scene> {
         let document: SceneDocument = read_json(path)?;
-        self.resolve_scene(document, path)
+        self.resolve_scene(document, root)
             .with_context(|| format!("loading scene {}", path.display()))
     }
 
-    fn resolve_scene(&mut self, document: SceneDocument, path: &Path) -> Result<Scene> {
+    fn resolve_scene(&mut self, document: SceneDocument, root: &Path) -> Result<Scene> {
         ensure!(
             document.version == 1,
             "unsupported scene version {}",
             document.version
         );
-        let camera = document.camera;
-        ensure!(
-            camera.position.into_iter().all(f32::is_finite)
-                && camera.yaw_degrees.is_finite()
-                && camera.pitch_degrees.abs() <= 89.0
-                && (1.0..179.0).contains(&camera.fov_degrees)
-                && camera.near.is_finite()
-                && camera.near > 0.0
-                && camera.far.is_finite()
-                && camera.far > camera.near,
-            "invalid camera parameters"
-        );
-        let light = document.light;
-        let direction = Vec3::from_array(light.direction);
-        ensure!(
-            direction.try_normalize().is_some() && color_is_valid(light.color),
-            "invalid directional light"
-        );
-        let root = path.parent().unwrap_or_else(|| Path::new("."));
+        document.camera.validate()?;
+        document.light.validate()?;
         let mut objects = Vec::with_capacity(document.objects.len());
         for (index, object) in document.objects.into_iter().enumerate() {
             ensure!(
                 object.transform.is_valid(),
                 "object {index}: invalid transform"
             );
-            let mesh = self
-                .load_mesh(&root.join(&object.mesh))
-                .with_context(|| format!("object {index}, mesh {}", object.mesh.display()))?;
-            let material = self
-                .load_material(&root.join(&object.material))
-                .with_context(|| {
-                    format!("object {index}, material {}", object.material.display())
-                })?;
+            let mesh = (|| -> Result<MeshId> {
+                self.load_mesh(&resolve_scene_asset(root, &object.mesh)?)
+            })()
+            .with_context(|| format!("object {index}, mesh {}", object.mesh.display()))?;
+            let material = (|| -> Result<MaterialId> {
+                self.load_material(&resolve_scene_asset(root, &object.material)?)
+            })()
+            .with_context(|| format!("object {index}, material {}", object.material.display()))?;
             objects.push(Object {
                 model_override: None,
                 mesh,
@@ -152,8 +250,8 @@ impl Assets {
             });
         }
         Ok(Scene {
-            camera,
-            light,
+            camera: document.camera,
+            light: document.light,
             objects,
         })
     }
@@ -164,81 +262,28 @@ fn canonical_path(path: &Path) -> Result<PathBuf> {
         .with_context(|| format!("resolving {}", path.display()))
 }
 
+/// Flat scenes usually store asset-root-relative paths, but older documents may
+/// contain `..` components relative to the scene file. Use the manifest for the
+/// portable form and preserve the legacy filesystem join otherwise.
+fn resolve_scene_asset(root: &Path, path: &Path) -> Result<PathBuf> {
+    if authoring::relative_asset(path) {
+        authoring::resolve_asset(root, path)
+    } else {
+        root.join(path)
+            .canonicalize()
+            .with_context(|| format!("resolving {}", path.display()))
+    }
+}
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
-fn color_is_valid(color: [f32; 3]) -> bool {
+pub fn color_is_valid(color: [f32; 3]) -> bool {
     color
         .into_iter()
         .all(|channel| (0.0..=1.0).contains(&channel))
-}
-
-fn decode_mesh(bytes: &[u8]) -> Result<Mesh> {
-    let document = gltf::Gltf::from_slice(bytes)?;
-    let blob = document
-        .blob
-        .as_deref()
-        .context("expected a GLB binary chunk")?;
-    ensure!(
-        document.buffers().all(|buffer| {
-            matches!(buffer.source(), gltf::buffer::Source::Bin) && buffer.length() <= blob.len()
-        }),
-        "expected embedded GLB buffers"
-    );
-    let mut meshes = document.meshes();
-    let mesh = meshes.next().context("GLB contains no mesh")?;
-    ensure!(meshes.next().is_none(), "expected one mesh per GLB");
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    let mut radius = 0.0f32;
-    for primitive in mesh.primitives() {
-        ensure!(
-            primitive.mode() == gltf::mesh::Mode::Triangles,
-            "expected triangle primitives"
-        );
-        let reader = primitive.reader(|_| Some(blob));
-        let positions = reader.read_positions().context("missing POSITION")?;
-        let normals = reader.read_normals().context("missing NORMAL")?;
-        let vertex_count = positions.len();
-        ensure!(
-            vertex_count == normals.len() && vertex_count > 0,
-            "invalid vertex attributes"
-        );
-        let base = u32::try_from(vertices.len())?;
-        let end = base
-            .checked_add(u32::try_from(vertex_count)?)
-            .context("too many vertices")?;
-        for (position, normal) in positions.zip(normals) {
-            let distance = Vec3::from_array(position).length();
-            ensure!(
-                distance.is_finite() && Vec3::from_array(normal).try_normalize().is_some(),
-                "invalid position or normal"
-            );
-            radius = radius.max(distance);
-            vertices.push(Vertex { position, normal });
-        }
-        let primitive_indices = reader.read_indices().context("missing indices")?.into_u32();
-        let start = indices.len();
-        for index in primitive_indices {
-            let index = base.checked_add(index).context("index overflow")?;
-            ensure!(index < end, "index exceeds vertex count");
-            indices.push(index);
-        }
-        let count = indices.len() - start;
-        ensure!(
-            count > 0 && count.is_multiple_of(3),
-            "invalid triangle index count"
-        );
-    }
-    ensure!(!indices.is_empty(), "mesh contains no triangles");
-    u32::try_from(indices.len()).context("too many indices")?;
-    Ok(Mesh {
-        vertices,
-        indices,
-        radius,
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -277,12 +322,40 @@ pub struct Camera {
     pub far: f32,
 }
 
+impl Camera {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.position.into_iter().all(f32::is_finite)
+                && self.yaw_degrees.is_finite()
+                && self.pitch_degrees.abs() <= 89.0
+                && (1.0..179.0).contains(&self.fov_degrees)
+                && self.near.is_finite()
+                && self.near > 0.0
+                && self.far.is_finite()
+                && self.far > self.near,
+            "invalid camera parameters"
+        );
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectionalLight {
     /// World-space direction in which the light travels.
     pub direction: [f32; 3],
     pub color: [f32; 3],
+}
+
+impl DirectionalLight {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            Vec3::from_array(self.direction).try_normalize().is_some()
+                && color_is_valid(self.color),
+            "invalid directional light"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]

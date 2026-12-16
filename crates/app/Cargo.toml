@@ -9,6 +9,7 @@ anyhow.workspace = true
 astrae-assets.workspace = true
 astrae-ecs.workspace = true
 astrae-render.workspace = true
+astrae-platform.workspace = true
 glam.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 pollster = "0.4"

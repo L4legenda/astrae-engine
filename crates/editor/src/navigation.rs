@@ -1,12 +1,13 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, ops::Range};
 
 use astrae_assets::Camera;
 use egui::{
-    Color32, Event, FontId, MouseWheelUnit, Painter, PointerButton, Pos2, Rect, Stroke, Vec2, vec2,
+    Color32, Event, FontId, MouseWheelUnit, Painter, PointerButton, Pos2, Rect, Stroke, Vec2, pos2,
+    vec2,
 };
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use winit::{
-    event::WindowEvent,
+    event::{MouseButton, WindowEvent},
     keyboard::{KeyCode, PhysicalKey},
 };
 
@@ -24,21 +25,42 @@ const FREE_FOV: f32 = 58.;
 pub struct SceneInput {
     held: HashSet<KeyCode>,
     pressed: HashSet<KeyCode>,
-    pub motion: Vec2,
+    cursor: Option<winit::dpi::PhysicalPosition<f64>>,
+    right_down: bool,
+    motion: Vec2,
 }
 
 impl SceneInput {
     pub fn event(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::Focused(false) => *self = Self::default(),
+            WindowEvent::MouseInput {
+                button: MouseButton::Right,
+                state,
+                ..
+            } => {
+                self.right_down = state.is_pressed();
+                self.motion = Vec2::ZERO;
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(previous) = self.cursor.replace(*position)
+                    && self.right_down
+                {
+                    self.motion += vec2(
+                        (position.x - previous.x) as f32,
+                        (position.y - previous.y) as f32,
+                    );
+                }
+            }
+            WindowEvent::CursorLeft { .. } => self.cursor = None,
             WindowEvent::KeyboardInput {
                 event,
                 is_synthetic,
                 ..
-            } if let PhysicalKey::Code(key) = event.physical_key => {
+            } if !is_synthetic && let PhysicalKey::Code(key) = event.physical_key => {
                 if event.state.is_pressed() {
                     self.held.insert(key);
-                    if !event.repeat && !is_synthetic {
+                    if !event.repeat {
                         self.pressed.insert(key);
                     }
                 } else {
@@ -53,17 +75,13 @@ impl SceneInput {
         self.pressed.contains(&key)
     }
 
+    pub fn motion(&mut self, delta: Vec2) {
+        self.motion += delta;
+    }
+
     pub fn end_frame(&mut self) {
         self.motion = Vec2::ZERO;
         self.pressed.clear();
-    }
-
-    fn motion(&self, fallback: Vec2, pixels_per_point: f32) -> Vec2 {
-        if self.motion == Vec2::ZERO {
-            fallback * pixels_per_point
-        } else {
-            self.motion
-        }
     }
 }
 
@@ -77,6 +95,7 @@ pub struct Pointer {
     pub down: [bool; 3],
     pub delta: Vec2,
     pub wheel: f32,
+    pub right_press: Option<Pos2>,
     pub dt: f32,
 }
 
@@ -97,6 +116,15 @@ impl Pointer {
             released: BUTTONS.map(|button| input.pointer.button_released(button)),
             down: BUTTONS.map(|button| input.pointer.button_down(button)),
             delta: input.pointer.delta(),
+            right_press: input.events.iter().rev().find_map(|event| match event {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                } => Some(*pos),
+                _ => None,
+            }),
             wheel: input
                 .events
                 .iter()
@@ -285,39 +313,28 @@ fn axis_direction(axis: usize) -> Vec3 {
 pub enum Navigation {
     Fly,
     Pan,
-    Orbit,
     ModelOrbit,
 }
 
 impl Navigation {
-    pub fn start(pointer: &Pointer) -> Option<Self> {
-        if pointer.pressed[1] {
-            Some(Self::Fly)
-        } else if pointer.pressed[2] {
-            Some(Self::Pan)
-        } else if pointer.pressed[0] && pointer.modifiers.alt {
-            Some(Self::Orbit)
-        } else {
-            None
+    pub fn start(pointer: &Pointer, model: bool) -> Option<Self> {
+        if !pointer.down[1] || pointer.right_press.is_none() {
+            return None;
         }
+        Some(if model {
+            Self::ModelOrbit
+        } else if pointer.modifiers.alt {
+            Self::Pan
+        } else {
+            Self::Fly
+        })
     }
 
-    pub fn held(self, pointer: &Pointer) -> bool {
-        pointer.down[match self {
-            Self::Fly | Self::ModelOrbit => 1,
-            Self::Pan => 2,
-            Self::Orbit => 0,
-        }]
-    }
-
-    pub fn advance(
-        self,
-        camera: &mut CameraView,
-        pointer: &Pointer,
-        keys: &SceneInput,
-        pixels: f32,
-    ) -> bool {
-        let delta = keys.motion(pointer.delta, pixels);
+    pub fn advance(self, camera: &mut CameraView, pointer: &Pointer, keys: &SceneInput) -> bool {
+        if !keys.right_down {
+            return false;
+        }
+        let delta = keys.motion;
         if self == Self::Fly {
             return camera.fly(delta, keys, pointer.dt);
         }
@@ -325,7 +342,7 @@ impl Navigation {
             return false;
         }
         match self {
-            Self::Orbit | Self::ModelOrbit => camera.orbit(delta),
+            Self::ModelOrbit => camera.orbit(delta),
             Self::Pan => {
                 let (right, up) = camera.basis();
                 camera.pivot += (-right * delta.x + up * delta.y) * camera.distance * 0.0016;
@@ -508,5 +525,59 @@ impl Navigator {
                 );
             }
         }
+    }
+}
+
+pub(crate) fn from_clip(clip: Vec4, rect: Rect, depth: Range<f32>) -> Option<Pos2> {
+    if !clip.is_finite() || clip.w <= 0. || !depth.contains(&(clip.z / clip.w)) {
+        return None;
+    }
+    Some(pos2(
+        rect.left() + (0.5 + 0.5 * clip.x / clip.w) * rect.width(),
+        rect.top() + (0.5 - 0.5 * clip.y / clip.w) * rect.height(),
+    ))
+}
+
+pub fn project(matrix: Mat4, rect: Rect, point: Vec3) -> Option<Pos2> {
+    from_clip(matrix * point.extend(1.), rect, 0.0..1.00001)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::{
+        dpi::PhysicalPosition,
+        event::{DeviceId, ElementState},
+    };
+
+    #[test]
+    fn camera_motion_excludes_cursor_events_before_press_and_after_release() {
+        let mut input = SceneInput::default();
+        let move_cursor = |x| WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: PhysicalPosition::new(x, 100.),
+        };
+        let right_button = |state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button: MouseButton::Right,
+        };
+
+        input.event(&move_cursor(50.));
+        input.event(&move_cursor(150.));
+        input.event(&right_button(ElementState::Pressed));
+        assert_eq!(input.motion, Vec2::ZERO);
+        input.event(&move_cursor(155.));
+        assert_eq!(input.motion, vec2(5., 0.));
+
+        input.event(&right_button(ElementState::Released));
+        input.event(&move_cursor(260.));
+        assert_eq!(input.motion, Vec2::ZERO);
+
+        input.event(&right_button(ElementState::Pressed));
+        input.event(&WindowEvent::Focused(false));
+        input.event(&move_cursor(400.));
+        assert!(!input.right_down);
+        assert_eq!(input.motion, Vec2::ZERO);
     }
 }

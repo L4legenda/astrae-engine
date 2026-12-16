@@ -122,7 +122,10 @@ fn fragment(in: Fullscreen) -> @location(0) vec4<f32> {
     light = light + shooting_star(pixel, globals.yz, time, 0.0, seed + 3.0);
     light = light + shooting_star(pixel, globals.yz, time, 9.0, seed + 29.0);
 
-    let edge = min(min(pixel.x, globals.yz.x - pixel.x), min(pixel.y, globals.yz.y - pixel.y));
+    var edge = min(min(pixel.x, globals.yz.x - pixel.x), min(pixel.y, globals.yz.y - pixel.y));
+    if globals.w > 0.0 {
+        edge = -rounded_rect_distance(pixel - globals.yz * 0.5, globals.yz, globals.w);
+    }
     let edge_width = max(min(24.0, min(globals.yz.x, globals.yz.y) * 0.18), 1.0);
     let edge_fade = smoothstep(0.0, edge_width, edge);
     let peak = max(max(light.r, light.g), light.b);

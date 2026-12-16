@@ -6,12 +6,11 @@ use std::{
 
 use astrae_assets::{
     Assets, Mesh,
-    authoring::{Document, native, resolve_asset},
+    authoring::{Document, resolve_asset},
+    files as project_files,
 };
 use egui::{ColorImage, Context, TextureHandle};
 use glam::{Mat4, Vec2, Vec3};
-
-use crate::{files, import};
 
 const WIDTH: usize = 224;
 const HEIGHT: usize = 140;
@@ -160,17 +159,12 @@ fn thumbnail(root: &Path, relative: &Path, kind: Kind) -> Option<ColorImage> {
     }
     let mut assets = Assets::default();
     let drawables = if matches!(kind, Kind::Model) {
-        let mesh = assets.load_mesh(&path).ok()?;
-        let color = model_color(&path).unwrap_or(Vec3::new(0.56, 0.58, 0.66));
+        let (mesh, color) = assets.load_mesh_preview(&path).ok()?;
+        let color = color.unwrap_or(Vec3::new(0.56, 0.58, 0.66));
         vec![(mesh, Mat4::IDENTITY, color)]
     } else {
-        let doc = if native::is_source(&path) || native::is_packed(&path) {
-            native::open(&path, root).ok().or_else(|| {
-                let legacy = native::legacy_json(&path).ok()??;
-                Some(import::project_legacy(&legacy, root).ok()?.0)
-            })?
-        } else if files::is_scene(&path) {
-            Document::read(&path).ok()?
+        let doc = if project_files::is_native_scene(&path) {
+            Document::open(&path, root).ok()?
         } else {
             Document::from_legacy(&path, root).ok()?
         };
@@ -178,10 +172,7 @@ fn thumbnail(root: &Path, relative: &Path, kind: Kind) -> Option<ColorImage> {
         let mut drawables = Vec::new();
         for node in doc.nodes.iter().take(256) {
             let (matrix, visible) = poses[&node.id];
-            if let Some(relative) = node.mesh.as_ref().filter(|_| visible)
-                && let Ok(mesh_path) = resolve_asset(root, relative)
-                && let Ok(mesh) = assets.load_mesh(&mesh_path)
-            {
+            if visible && let Ok(Some(mesh)) = node.load_mesh(root, &mut assets) {
                 drawables.push((mesh, matrix, Vec3::from_array(node.color)));
             }
         }
@@ -194,13 +185,6 @@ fn thumbnail(root: &Path, relative: &Path, kind: Kind) -> Option<ColorImage> {
             .collect::<Vec<_>>(),
         matches!(kind, Kind::Scene),
     )
-}
-
-fn model_color(path: &Path) -> Option<Vec3> {
-    let file = gltf::Gltf::open(path).ok()?;
-    let material = file.meshes().next()?.primitives().next()?.material();
-    let [r, g, b, _] = material.pbr_metallic_roughness().base_color_factor();
-    Some(Vec3::new(r, g, b))
 }
 
 fn render(objects: &[(&Mesh, Mat4, Vec3)], scene: bool) -> Option<ColorImage> {
@@ -333,4 +317,23 @@ fn rasterize(
         }
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_fbx_geometry_in_the_model_thumbnail() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = Path::new("triangle.fbx");
+        std::fs::write(
+            directory.path().join(path),
+            include_bytes!("../../assets/tests/fixtures/triangle.fbx"),
+        )
+        .unwrap();
+        let image = thumbnail(directory.path(), path, Kind::Model).expect("FBX thumbnail");
+        assert_eq!(image.size, [WIDTH, HEIGHT]);
+        assert!(image.pixels.windows(2).any(|pair| pair[0] != pair[1]));
+    }
 }

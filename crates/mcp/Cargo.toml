@@ -7,5 +7,6 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 astrae.workspace = true
+astrae-assets.workspace = true
 serde = "1"
 serde_json = "1"

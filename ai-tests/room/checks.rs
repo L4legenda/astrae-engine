@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use astrae_assets::{Assets, Camera};
-use astrae_render::{Capture, Gpu, RenderOptions, Renderer, vulkan_instance};
+use astrae_render::{Capture, Gpu, RenderOptions, Renderer, platform_instance};
 use glam::Vec3;
 
 use crate::game_loop::{Controls, GameLoop};
@@ -149,10 +149,10 @@ fn door_does_not_close_through_player() {
 }
 
 #[test]
-#[ignore = "requires a Vulkan device"]
+#[ignore = "requires a graphics device"]
 fn gpu_mixed_pass_matches_one_buffer_and_renders_the_door_motion() {
     let (mut runtime, assets) = fixture();
-    let instance = vulkan_instance();
+    let instance = platform_instance();
     let gpu = pollster::block_on(Gpu::new(&instance, None, false)).unwrap();
     let capture = Capture::new(&gpu, 640, 360);
     let mut renderer = Renderer::new(&gpu, Capture::FORMAT, 640, 360);

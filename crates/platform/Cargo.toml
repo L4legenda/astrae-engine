@@ -1,0 +1,15 @@
+[package]
+name = "astrae-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+astrae-render.workspace = true
+pollster = "0.4"
+wgpu.workspace = true
+winit = "0.30"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.2.2", default-features = false, features = ["NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-quartz-core", "std"] }
