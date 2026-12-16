@@ -12,7 +12,9 @@ fn main() -> Result<()> {
     let mut assets = Assets::default();
     let path = Path::new("assets/scene.json");
     match command.as_deref().and_then(std::ffi::OsStr::to_str) {
-        None if command.is_none() => window::run(scenes::load(path, None, &mut assets)?, &assets),
+        None if command.is_none() => {
+            window::run(scenes::load(path, None, &mut assets)?, &mut assets)
+        }
         Some("--benchmark") => {
             ensure!(args.next().is_none(), "{USAGE}");
             benchmark::run(scenes::load(path, None, &mut assets)?, &assets)
@@ -30,12 +32,15 @@ fn main() -> Result<()> {
                 _ => bail!("{USAGE}"),
             };
             let runtime = Input::Scene(scene).load_runtime(root.as_deref(), &mut assets)?;
-            window::run_runtime(runtime, &assets)
+            window::run_runtime(runtime, &mut assets)
         }
         Some("--play") => {
             let path = PathBuf::from(args.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?);
             ensure!(args.next().is_none(), "{USAGE}");
-            window::run_runtime(Input::Room(path).load_runtime(None, &mut assets)?, &assets)
+            window::run_runtime(
+                Input::Room(path).load_runtime(None, &mut assets)?,
+                &mut assets,
+            )
         }
         Some("--cook-scene") => {
             let path = args.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
@@ -45,7 +50,10 @@ fn main() -> Result<()> {
         }
         Some("--triangle") => {
             ensure!(args.next().is_none(), "{USAGE}");
-            window::run_runtime(Input::Triangle.load_runtime(None, &mut assets)?, &assets)
+            window::run_runtime(
+                Input::Triangle.load_runtime(None, &mut assets)?,
+                &mut assets,
+            )
         }
         Some("--headless") => headless::run_cli(args),
         Some("--help" | "-h") => {

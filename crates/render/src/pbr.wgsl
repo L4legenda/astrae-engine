@@ -50,6 +50,7 @@ struct Material {
 @group(1) @binding(2) var base_color_texture: texture_2d<f32>;
 @group(1) @binding(3) var metallic_roughness_texture: texture_2d<f32>;
 @group(1) @binding(4) var emissive_texture: texture_2d<f32>;
+@group(1) @binding(5) var normal_texture: texture_2d<f32>;
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -107,7 +108,12 @@ fn vs_main(
         local_normal = (skin * vec4<f32>(normal, 0.0)).xyz;
     }
     var world = model * local_position;
-    var world_normal = (model * vec4<f32>(local_normal, 0.0)).xyz;
+    let a = model[0].xyz;
+    let b = model[1].xyz;
+    let c = model[2].xyz;
+    let cofactor = mat3x3<f32>(cross(b, c), cross(c, a), cross(a, b));
+    let orientation = select(1.0, -1.0, dot(a, cofactor[0]) < 0.0);
+    var world_normal = normalize(cofactor * local_normal * orientation);
     if (indent.w > 0.0 && indent_normal.w > 0.0) {
         // Exact per-vertex skin indentation ported from the original
         // `skin_indent.rs`: radial x axial falloff plus the displacement
@@ -325,6 +331,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
     if (material.flags.x > 0.5 && base.a < material.flags.y) {
         discard;
     }
+    let alpha = select(base.a * input.opacity, 1.0, material.emissive.w > 0.5);
     let mr = textureSample(metallic_roughness_texture, material_sampler, input.uv);
     let emissive_texture_value = textureSample(emissive_texture, material_sampler, input.uv).rgb;
     let emissive = material.emissive.rgb * emissive_texture_value;
@@ -333,7 +340,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         // colors; keep additive/blend inputs non-negative and alpha clamped.
         return vec4<f32>(
             max(base.rgb + emissive, vec3<f32>(0.0)),
-            clamp(base.a * input.opacity, 0.0, 1.0),
+            clamp(alpha, 0.0, 1.0),
         );
     }
     let v = normalize(camera.camera_position.xyz - input.world_position);
@@ -344,6 +351,20 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         n = select(geometric, -geometric, dot(geometric, v) < 0.0);
     } else if (!front && camera.viewport.z < 0.5) {
         n = -n;
+    }
+    if (material.metallic_roughness.w > 0.5) {
+        let dx = dpdx(input.world_position);
+        let dy = dpdy(input.world_position);
+        let uvx = dpdx(input.uv);
+        let uvy = dpdy(input.uv);
+        let tangent = cross(dy, n) * uvx.x + cross(n, dx) * uvy.x;
+        let bitangent = cross(dy, n) * uvx.y + cross(n, dx) * uvy.y;
+        let length_squared = max(dot(tangent, tangent), dot(bitangent, bitangent));
+        let sample = textureSample(normal_texture, material_sampler, input.uv).xyz * 2.0 - 1.0;
+        if (length_squared > 1e-12) {
+            let mapped = (tangent * sample.x + bitangent * sample.y) * inverseSqrt(length_squared) + n * sample.z;
+            n = mapped * inverseSqrt(max(dot(mapped, mapped), 1e-12));
+        }
     }
     let metallic = clamp(material.metallic_roughness.x * mr.b, 0.0, 1.0);
     let roughness = clamp(material.metallic_roughness.y * mr.g, 0.04, 1.0);
@@ -427,7 +448,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         let edge = glow.a * (0.05 + 0.65 * rim);
         color = mix(color, mint, edge) + glow.rgb * glow.a * rim * 0.20;
     }
-    return vec4<f32>(color, base.a * input.opacity);
+    return vec4<f32>(color, alpha);
 }
 
 

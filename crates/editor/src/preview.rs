@@ -2,7 +2,7 @@ mod scene;
 
 use anyhow::Result;
 use astrae_assets::{Camera, DirectionalLight};
-use astrae_render::{EditorShading, Frame, Gpu, Renderer};
+use astrae_render::{EditorShading, Frame, Gpu, Renderer, SceneMaterials};
 use egui::{Rect, TextureId};
 
 use crate::{
@@ -66,13 +66,16 @@ impl Preview {
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &PreviewScene,
+        scene: &mut PreviewScene,
         view: &View,
     ) -> Result<()> {
         self.viewport.encode(
             gpu,
             encoder,
-            scene,
+            &scene.assets,
+            &scene.frame,
+            scene.revision,
+            &mut scene.materials_main,
             ViewSettings {
                 camera: view.camera(),
                 aspect: aspect(view.rect),
@@ -93,7 +96,7 @@ impl Preview {
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &PreviewScene,
+        scene: &mut PreviewScene,
         camera: Camera,
         light: DirectionalLight,
     ) -> Result<()> {
@@ -107,7 +110,10 @@ impl Preview {
         image.target.encode(
             gpu,
             encoder,
-            scene,
+            &scene.assets,
+            &scene.frame,
+            scene.revision,
+            &mut scene.materials_camera,
             ViewSettings {
                 camera: CameraView::from_camera(camera, 3.),
                 aspect: ASPECT,
@@ -175,32 +181,53 @@ impl PreviewTarget {
         self.geometry_revision = None;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode(
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &PreviewScene,
+        assets: &astrae_assets::Assets,
+        source: &Frame,
+        revision: u64,
+        materials: &mut SceneMaterials,
         settings: ViewSettings,
     ) -> Result<()> {
-        if self.geometry_revision != Some(scene.revision) {
-            self.renderer
-                .upload_static(gpu, &scene.assets, &scene.frame)?;
-            self.geometry_revision = Some(scene.revision);
-        }
         let matrix = settings.camera.matrix(settings.aspect);
         let frame = Frame {
             view_projection: matrix,
-            light_direction: scene.frame.light_direction,
-            light_color: scene.frame.light_color,
+            light_direction: source.light_direction,
+            light_color: source.light_color,
             objects: Vec::new(),
         };
-        self.renderer.prepare_static(gpu, &frame)?;
-        if settings.shading == EditorShading::Wire {
+        if materials.active()
+            && matches!(
+                settings.shading,
+                EditorShading::Lit | EditorShading::Material
+            )
+        {
+            materials.encode(
+                gpu,
+                assets,
+                encoder,
+                &self.target,
+                self.size,
+                &frame,
+                FORMAT,
+                settings.camera.eye(),
+                wgpu::Color::TRANSPARENT,
+            )?;
+        } else {
+            if self.geometry_revision != Some(revision) {
+                self.renderer.upload_static(gpu, assets, source)?;
+                self.geometry_revision = Some(revision);
+            }
+            self.renderer.prepare_static(gpu, &frame)?;
+            if settings.shading == EditorShading::Wire {
+                self.renderer.prepare_wire_edges(gpu, assets, source);
+            }
             self.renderer
-                .prepare_wire_edges(gpu, &scene.assets, &scene.frame);
+                .encode_editor(encoder, &self.target, settings.shading);
         }
-        self.renderer
-            .encode_editor(encoder, &self.target, settings.shading);
         self.backdrop.encode(
             &gpu.queue,
             encoder,

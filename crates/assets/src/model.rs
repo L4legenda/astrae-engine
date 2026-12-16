@@ -62,7 +62,7 @@ pub enum AlphaMode {
     Add,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PbrMaterial {
     pub name: String,
     /// Linear RGB(A), multiplied with the base colour texture.
@@ -410,6 +410,7 @@ fn sample_quat(
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ModelPayload {
     Geometry,
+    SceneTextures,
     Textures,
 }
 
@@ -597,7 +598,7 @@ impl Assets {
             reachable(roots).iter().all(|visited| *visited),
             "GLB node hierarchy contains a cycle"
         );
-        let scene = (payload == ModelPayload::Geometry)
+        let scene = (payload != ModelPayload::Textures)
             .then(|| {
                 document
                     .default_scene()
@@ -877,7 +878,7 @@ impl Assets {
         let mut metallic_roughness_texture = None;
         let mut emissive_texture = None;
         let mut normal_texture = None;
-        if payload == ModelPayload::Textures {
+        if payload != ModelPayload::Geometry {
             if let Some(info) = pbr.base_color_texture() {
                 base_color_texture =
                     self.glb_texture(blob, base, &info.texture(), true, texture_cache);
@@ -1004,6 +1005,7 @@ impl Assets {
         };
         let mut material_cache: HashMap<u32, PbrMaterialId> = HashMap::new();
         let mut fallback: Option<PbrMaterialId> = None;
+        let mut texture_cache = HashMap::new();
         for material in &scene.materials {
             let id = if let Some(palette) = &palette {
                 let name: &str = &material.element.name;
@@ -1034,6 +1036,29 @@ impl Assets {
                         } else {
                             1.0
                         };
+                        let mut texture = |map: &ufbx::MaterialMap, srgb| {
+                            if payload == ModelPayload::Geometry || map.feature_disabled {
+                                return None;
+                            }
+                            let file = map.texture.as_deref()?;
+                            let file = if file.has_file {
+                                file
+                            } else {
+                                file.file_textures.get(0)?
+                            };
+                            let key = (file.element.typed_id, srgb);
+                            if let Some(id) = texture_cache.get(&key) {
+                                return Some(*id);
+                            }
+                            let id = self.fbx_texture(path, &root, file, srgb)?;
+                            texture_cache.insert(key, id);
+                            Some(id)
+                        };
+                        let base_color_texture = texture(&pbr.base_color, true)
+                            .or_else(|| texture(&material.fbx.diffuse_color, true));
+                        let emissive_texture = texture(&pbr.emission_color, true);
+                        let normal_texture = texture(&pbr.normal_map, false)
+                            .or_else(|| texture(&material.fbx.normal_map, false));
                         self.add_pbr_material(PbrMaterial {
                             name: material.element.name.to_string(),
                             base_color: [
@@ -1058,6 +1083,9 @@ impl Assets {
                             } else {
                                 [0.0; 3]
                             },
+                            base_color_texture,
+                            emissive_texture,
+                            normal_texture,
                             double_sided: material.features.double_sided.enabled,
                             unlit: material.features.unlit.enabled,
                             ..Default::default()
@@ -1132,6 +1160,40 @@ impl Assets {
         })
     }
 
+    fn fbx_texture(
+        &mut self,
+        model: &Path,
+        root: &Path,
+        file: &ufbx::Texture,
+        srgb: bool,
+    ) -> Option<TextureId> {
+        let bytes = if file.content.is_empty() {
+            file.video
+                .as_deref()
+                .map_or(&[][..], |video| &video.content)
+        } else {
+            &file.content
+        };
+        if !bytes.is_empty() {
+            let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            return Some(self.add_texture(Texture {
+                label: file.element.name.to_string(),
+                width,
+                height,
+                rgba: rgba.into_raw(),
+                srgb,
+            }));
+        }
+        let parent = model.parent()?;
+        let relative = file.relative_filename.replace('\\', "/");
+        let candidate = parent.join(relative).canonicalize().ok()?;
+        if !candidate.starts_with(root) || !candidate.is_file() {
+            return None;
+        }
+        self.load_texture_file(&candidate, srgb).ok()
+    }
+
     fn load_palette(
         &mut self,
         root: &Path,
@@ -1155,7 +1217,7 @@ impl Assets {
         let mut palette = HashMap::with_capacity(entries.len());
         for (name, entry) in entries {
             let mut texture = |name: Option<&str>, srgb: bool| -> Option<TextureId> {
-                let name = name.filter(|_| payload == ModelPayload::Textures)?;
+                let name = name.filter(|_| payload != ModelPayload::Geometry)?;
                 self.load_texture_file(&root.join(name), srgb).ok()
             };
             let base_color_texture = texture(entry.base_color_texture.as_deref(), true);

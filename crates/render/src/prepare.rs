@@ -24,7 +24,7 @@ pub(crate) struct DrawKey {
 
 pub struct RenderObject {
     key: DrawKey,
-    model: Mat4,
+    pub(crate) model: Mat4,
     radius: f32,
 }
 

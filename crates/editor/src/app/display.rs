@@ -197,14 +197,14 @@ impl Display {
             let mut encoder = self.surface.gpu.encoder();
             if let Some((editor, view)) = scene {
                 self.preview
-                    .encode(&self.surface.gpu, &mut encoder, &self.scene, view)?;
+                    .encode(&self.surface.gpu, &mut encoder, &mut self.scene, view)?;
                 if view.camera_card_visible
                     && let Some(tab) = editor.active_scene()
                 {
                     self.preview.encode_camera(
                         &self.surface.gpu,
                         &mut encoder,
-                        &self.scene,
+                        &mut self.scene,
                         tab.document.camera,
                         tab.document.light,
                     )?;

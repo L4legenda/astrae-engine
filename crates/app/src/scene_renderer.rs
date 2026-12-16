@@ -1,12 +1,14 @@
 use anyhow::Result;
 use astrae_assets::Assets;
-use astrae_render::{Gpu, Renderer};
+use astrae_render::{Gpu, Renderer, SceneMaterials};
 
 use crate::runtime::Runtime;
 
 /// Prepares the same game scene for a window surface or an offscreen target.
 pub(crate) struct SceneRenderer {
     renderer: Renderer,
+    materials: SceneMaterials,
+    format: wgpu::TextureFormat,
     size: [u32; 2],
     uploaded: bool,
 }
@@ -15,6 +17,8 @@ impl SceneRenderer {
     pub(crate) fn new(gpu: &Gpu, format: wgpu::TextureFormat, size: [u32; 2]) -> Self {
         Self {
             renderer: Renderer::new(gpu, format, size[0], size[1]),
+            materials: SceneMaterials::default(),
+            format,
             size,
             uploaded: false,
         }
@@ -32,11 +36,16 @@ impl SceneRenderer {
     pub(crate) fn upload_scene(
         &mut self,
         gpu: &Gpu,
-        assets: &Assets,
+        assets: &mut Assets,
         runtime: &mut Runtime,
     ) -> Result<()> {
         runtime.extract(self.aspect());
-        self.renderer.upload_static(gpu, assets, &runtime.frame)?;
+        if !runtime.playing() {
+            self.materials.prepare(assets, &runtime.frame);
+        }
+        if !self.materials.active() {
+            self.renderer.upload_static(gpu, assets, &runtime.frame)?;
+        }
         self.uploaded = true;
         Ok(())
     }
@@ -44,7 +53,7 @@ impl SceneRenderer {
     pub(crate) fn encode(
         &mut self,
         gpu: &Gpu,
-        assets: &Assets,
+        assets: &mut Assets,
         runtime: &mut Runtime,
         alpha: f32,
         target: &wgpu::TextureView,
@@ -62,8 +71,22 @@ impl SceneRenderer {
             self.renderer.encode_mixed(encoder, target);
         } else {
             runtime.extract_view(aspect);
-            self.renderer.prepare_static(gpu, &runtime.frame)?;
-            self.renderer.encode(encoder, target, None);
+            if self.materials.active() {
+                self.materials.encode(
+                    gpu,
+                    assets,
+                    encoder,
+                    target,
+                    self.size,
+                    &runtime.frame,
+                    self.format,
+                    runtime.camera().position.into(),
+                    wgpu::Color::BLACK,
+                )?;
+            } else {
+                self.renderer.prepare_static(gpu, &runtime.frame)?;
+                self.renderer.encode(encoder, target, None);
+            }
         }
         Ok(())
     }

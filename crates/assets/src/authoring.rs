@@ -98,7 +98,7 @@ impl Node {
             .as_ref()
             .map(|path| {
                 let path = resolve_asset_ref(root, path, self.mesh_uid.as_deref())?;
-                assets.load_mesh(&path)
+                assets.load_scene_mesh(&path)
             })
             .transpose()
     }

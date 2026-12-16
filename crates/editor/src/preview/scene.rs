@@ -5,7 +5,7 @@ use astrae_assets::{
     Assets, DirectionalLight, Material, MaterialId, MeshId,
     authoring::{Document, Node},
 };
-use astrae_render::{Frame, RenderObject};
+use astrae_render::{Frame, RenderObject, SceneMaterials};
 use egui::Rect;
 use glam::{Mat4, Vec3, Vec4};
 
@@ -26,6 +26,8 @@ struct RenderNode {
 pub struct PreviewScene {
     pub(super) assets: Assets,
     pub(super) frame: Frame,
+    pub(super) materials_main: SceneMaterials,
+    pub(super) materials_camera: SceneMaterials,
     pub(super) revision: u64,
     materials: HashMap<[u32; 3], MaterialId>,
     nodes: Vec<RenderNode>,
@@ -47,6 +49,8 @@ impl Default for PreviewScene {
                 objects: Vec::new(),
             },
             assets: Assets::default(),
+            materials_main: SceneMaterials::default(),
+            materials_camera: SceneMaterials::default(),
             materials: HashMap::new(),
             nodes: Vec::new(),
             node_meshes: HashMap::new(),
@@ -71,6 +75,8 @@ impl PreviewScene {
         let poses = doc.world_poses()?;
         if reload {
             self.assets = Assets::default();
+            self.materials_main = SceneMaterials::default();
+            self.materials_camera = SceneMaterials::default();
             self.materials.clear();
             self.bounds.clear();
         }
@@ -126,6 +132,8 @@ impl PreviewScene {
                 .objects
                 .push(RenderObject::new(mesh, material, model, radius));
         }
+        self.materials_main.prepare(&mut self.assets, &self.frame);
+        self.materials_camera.prepare(&mut self.assets, &self.frame);
         self.error = (!errors.is_empty()).then(|| errors.join("\n"));
         self.poses = poses;
         self.children = selection_outline::children(&doc.nodes);
