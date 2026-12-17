@@ -1290,6 +1290,60 @@ fn asset_root(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+pub fn references_external_texture(path: &Path, target: &Path) -> Result<bool> {
+    use crate::files::ModelFormat;
+    let Some(format) = ModelFormat::of_path(path) else {
+        return Ok(false);
+    };
+    let bytes = std::fs::read(path)?;
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let matches = |relative: &str| {
+        !relative.is_empty()
+            && parent
+                .join(relative)
+                .canonicalize()
+                .is_ok_and(|path| path == target)
+    };
+    match format {
+        ModelFormat::Glb => {
+            let sanitized = sanitize_glb(&bytes);
+            let model = gltf::Gltf::from_slice(sanitized.as_deref().unwrap_or(&bytes))?;
+            Ok(model.images().any(|image| {
+                if let gltf::image::Source::Uri { uri, .. } = image.source() {
+                    matches(&uri.replace("%20", " "))
+                } else {
+                    false
+                }
+            }))
+        }
+        ModelFormat::Fbx => {
+            let model = ufbx::load_memory(
+                &bytes,
+                ufbx::LoadOpts {
+                    file_format: ufbx::FileFormat::Fbx,
+                    ignore_geometry: true,
+                    ignore_animation: true,
+                    load_external_files: false,
+                    node_depth_limit: 256,
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| {
+                anyhow::anyhow!("reading FBX {}: {}", path.display(), error.description)
+            })?;
+            let model: &ufbx::Scene = &model;
+            Ok(model.textures.iter().any(|texture| {
+                texture.content.is_empty()
+                    && texture
+                        .video
+                        .as_deref()
+                        .is_none_or(|video| video.content.is_empty())
+                    && matches(&texture.relative_filename.replace('\\', "/"))
+            }))
+        }
+    }
+}
+
 /// Remove vendor-specific vertex attributes (for example Godot's
 /// `_CLOTH_CLEARANCE`) that strict glTF readers reject. Standard attributes are
 /// kept untouched; `None` means the file did not need rewriting.

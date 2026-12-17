@@ -10,6 +10,7 @@ use astrae_assets::{
 };
 use bevy_scene_format::Revision;
 
+pub mod operations;
 pub mod transfer;
 
 #[derive(Clone)]
@@ -83,6 +84,7 @@ pub fn save_scene(
     }
     let (bytes, source) = if native::is_source(path) {
         let (bytes, source) = native::save(&snapshot, mode == SaveMode::Copy)?;
+        source.validate_instances(root)?;
         (bytes, Some(source))
     } else {
         (snapshot.bytes()?, None)

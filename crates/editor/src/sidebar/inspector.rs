@@ -39,7 +39,9 @@ pub(super) fn inspector_identity(tab: Option<&Tab>) -> (Icon, String, String, bo
         .iter()
         .find(|node| tab.selected_node() == Some(node.id))
     {
-        let (icon, kind) = if let Some(light) = node.light {
+        let (icon, kind) = if node.camera.is_some() {
+            (Icon::Camera, "Камера сцены")
+        } else if let Some(light) = node.light {
             (Icon::Lightbulb, light_label(light.kind))
         } else if node.mesh.is_some() {
             (Icon::Box, "3D-модель")
@@ -286,6 +288,27 @@ fn node_properties(ui: &mut Ui, tab: &mut Tab, index: usize, query: &str) -> boo
                     number(ui, "Дальность, м", &mut light.range, 0.1, 0.01..=10_000.);
                 }
                 ui.checkbox(&mut light.shadows, "Отбрасывает тени");
+            },
+        );
+    }
+    if let Some(lens) = &mut node.camera {
+        found |= section(
+            ui,
+            "Объектив",
+            "fov обзор проекция отсечение",
+            query,
+            |ui| {
+                number(ui, "Обзор, °", &mut lens.fov_degrees, 0.2, 2. ..=178.);
+                let near_max = (lens.far - 0.001).max(0.001);
+                number(
+                    ui,
+                    "Ближняя граница",
+                    &mut lens.near,
+                    0.01,
+                    0.001..=near_max,
+                );
+                let far_min = (lens.near + 0.001).min(100_000.);
+                number(ui, "Дальняя граница", &mut lens.far, 1., far_min..=100_000.);
             },
         );
     }

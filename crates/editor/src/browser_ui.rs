@@ -55,6 +55,8 @@ enum Action {
     Drag(PathBuf),
     Move(PathBuf),
     DropIn(PathBuf, PathBuf),
+    Duplicate(PathBuf),
+    Delete(PathBuf),
     NewFolder,
     NewScene,
 }
@@ -104,6 +106,11 @@ impl Action {
                     editor.report(result);
                 }
             }
+            Self::Duplicate(path) => {
+                let result = editor.duplicate_file(&path);
+                editor.report(result);
+            }
+            Self::Delete(path) => editor.dialog = Some(Dialog::DeleteFile(path)),
             Self::NewFolder => editor.request_new_folder(),
             Self::NewScene => editor.request_new_scene_in_folder(),
         }
@@ -377,6 +384,14 @@ fn menu(
             if menu::item(ui, Icon::Pencil, "Переименовать / переместить…", "")
             {
                 *action = Some(Action::Move(path.to_owned()));
+            }
+            if !directory {
+                if menu::item(ui, Icon::Copy, "Дублировать", "") {
+                    *action = Some(Action::Duplicate(path.to_owned()));
+                }
+                if menu::item(ui, Icon::Close, "Удалить…", "") {
+                    *action = Some(Action::Delete(path.to_owned()));
+                }
             }
         }
         if menu::item(ui, Icon::Folder, "Создать папку", "Ctrl+Shift+N") {

@@ -2,7 +2,7 @@ use std::{collections::HashMap, path::Path};
 
 use anyhow::Result;
 use astrae_assets::{
-    Assets, DirectionalLight, Material, MaterialId, MeshId,
+    Assets, Camera, DirectionalLight, Material, MaterialId, MeshId,
     authoring::{Document, Node},
     lighting::{Environment, Lighting},
 };
@@ -26,8 +26,9 @@ struct RenderNode {
 /// CPU-side geometry and the indices used for viewport selection.
 pub struct PreviewScene {
     pub(super) assets: Assets,
-    pub(super) frame: Frame,
-    pub(super) lighting: Lighting,
+    pub(crate) frame: Frame,
+    pub(crate) lighting: Lighting,
+    pub cameras: Vec<(u64, Camera)>,
     pub(super) materials_main: SceneMaterials,
     pub(super) materials_camera: SceneMaterials,
     pub(super) revision: u64,
@@ -53,6 +54,7 @@ impl Default for PreviewScene {
             },
             assets: Assets::default(),
             lighting: Lighting::default(),
+            cameras: Vec::new(),
             materials_main: SceneMaterials::default(),
             materials_camera: SceneMaterials::default(),
             materials: HashMap::new(),
@@ -90,6 +92,7 @@ impl PreviewScene {
             self.bounds.clear();
         }
         self.nodes.clear();
+        self.cameras.clear();
         self.node_meshes.clear();
         self.frame.objects.clear();
         let mut errors = Vec::new();
@@ -97,6 +100,9 @@ impl PreviewScene {
             let (model, visible) = poses[&node.id];
             if !visible {
                 continue;
+            }
+            if let Some(lens) = node.camera {
+                self.cameras.push((node.id, lens.at(model)));
             }
             let mesh = match node.load_mesh(root, &mut self.assets) {
                 Ok(Some(mesh)) => mesh,

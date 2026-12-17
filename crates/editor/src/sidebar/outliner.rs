@@ -89,6 +89,7 @@ pub(super) enum TreeAction {
     ToggleCamera,
     Fold(u64),
     OpenModel(PathBuf),
+    OpenSource(PathBuf),
     Duplicate(u64),
     Delete(u64),
 }
@@ -113,6 +114,10 @@ impl TreeAction {
             }
             Self::OpenModel(path) => {
                 let result = editor.open_model(path);
+                editor.report(result);
+            }
+            Self::OpenSource(path) => {
+                let result = editor.open(path);
                 editor.report(result);
             }
             Self::Duplicate(id) => {
@@ -231,9 +236,23 @@ pub(super) fn node_row(
         }
     }
     let eye = Rect::from_min_size(rect.right_top() - vec2(30., 0.), vec2(30., ROW));
-    let label_end = eye.left() - if node.mesh.is_some() { 30. } else { 0. };
-    let icon = if node.light.is_some() {
+    let source = tab
+        .document
+        .native
+        .as_ref()
+        .and_then(|native| native.instance_path(node.id));
+    let label_end = eye.left()
+        - if node.mesh.is_some() || source.is_some() {
+            30.
+        } else {
+            0.
+        };
+    let icon = if node.camera.is_some() {
+        Icon::Camera
+    } else if node.light.is_some() {
         Icon::Lightbulb
+    } else if source.is_some() {
+        Icon::Layer
     } else if node.mesh.is_some() {
         Icon::Box
     } else if row.has_children && !folded {
@@ -294,7 +313,7 @@ pub(super) fn node_row(
     {
         return Some(action);
     }
-    if let Some(path) = node.mesh.as_ref() {
+    if let Some(path) = source.or(node.mesh.as_deref()) {
         let open = Rect::from_min_max(pos2(label_end, rect.top()), eye.left_bottom());
         if icon_button(
             ui,
@@ -302,11 +321,19 @@ pub(super) fn node_row(
             id.with("model"),
             Icon::OpenInTab,
             TEXT,
-            "Открыть 3D-модель во вкладке",
+            if source.is_some() {
+                "Открыть исходную сцену"
+            } else {
+                "Открыть 3D-модель во вкладке"
+            },
         )
         .clicked()
         {
-            return Some(TreeAction::OpenModel(path.clone()));
+            return Some(if source.is_some() {
+                TreeAction::OpenSource(path.to_owned())
+            } else {
+                TreeAction::OpenModel(path.to_owned())
+            });
         }
     }
     if !row.parent_visible {

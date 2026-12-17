@@ -154,9 +154,13 @@ impl Shell {
         dialogs::show(&ctx, editor);
     }
 
-    pub fn render_view<'a>(&'a self, editor: &Editor, scene_view: &'a View) -> &'a View {
+    pub fn render_view<'a>(
+        &'a mut self,
+        editor: &Editor,
+        scene_view: &'a mut View,
+    ) -> &'a mut View {
         if editor.active_tab().is_some_and(|tab| tab.is_model) && self.viewing_model.is_some() {
-            &self.model_view
+            &mut self.model_view
         } else {
             scene_view
         }

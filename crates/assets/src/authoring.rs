@@ -15,6 +15,39 @@ pub mod native;
 pub const SUFFIX: &str = ".scene";
 pub const LEGACY_SUFFIX: &str = ".astrae.scene";
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CameraLens {
+    pub fov_degrees: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+impl From<Camera> for CameraLens {
+    fn from(camera: Camera) -> Self {
+        Self {
+            fov_degrees: camera.fov_degrees,
+            near: camera.near,
+            far: camera.far,
+        }
+    }
+}
+
+impl CameraLens {
+    pub fn at(self, pose: Mat4) -> Camera {
+        let mut camera = Camera {
+            position: [0.; 3],
+            yaw_degrees: 0.,
+            pitch_degrees: 0.,
+            fov_degrees: self.fov_degrees,
+            near: self.near,
+            far: self.far,
+        };
+        aim_camera(&mut camera, pose);
+        camera
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SceneFormat {
     Source,
@@ -49,6 +82,8 @@ pub struct Document {
     pub version: u32,
     pub name: String,
     pub camera: Camera,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub play_camera: Option<u64>,
     pub light: DirectionalLight,
     #[serde(default)]
     pub environment: Environment,
@@ -71,6 +106,8 @@ pub struct Node {
     pub visible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub light: Option<SceneLight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraLens>,
     pub transform: Transform,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axis_scale: Option<[f32; 3]>,
@@ -89,6 +126,7 @@ impl Node {
             color: Self::DEFAULT_COLOR,
             visible: true,
             light: None,
+            camera: None,
             axis_scale: None,
             transform: Transform {
                 translation: [0.; 3],
@@ -135,6 +173,7 @@ impl Document {
             },
             nodes: Vec::new(),
             environment: Environment::default(),
+            play_camera: None,
             native: None,
         }
     }
@@ -226,11 +265,21 @@ impl Document {
             self.version
         );
         self.camera.validate()?;
+        ensure!(
+            self.play_camera.is_none_or(|id| self
+                .nodes
+                .iter()
+                .any(|node| node.id == id && node.camera.is_some())),
+            "missing launch camera"
+        );
         self.light.validate()?;
         self.environment.validate()?;
         for node in &self.nodes {
             if let Some(light) = node.light {
                 light.validate()?;
+            }
+            if let Some(lens) = node.camera {
+                lens.at(Mat4::IDENTITY).validate()?;
             }
             ensure!(
                 node.id != 0 && node.transform.is_valid() && crate::color_is_valid(node.color),
@@ -299,6 +348,43 @@ impl Document {
         Ok(poses)
     }
 
+    fn camera_parent_pose(&self, mut parent: Option<u64>) -> Option<Mat4> {
+        let mut pose = Mat4::IDENTITY;
+        let mut remaining = self.nodes.len();
+        while let Some(id) = parent {
+            remaining = remaining.checked_sub(1)?;
+            let node = self.nodes.iter().find(|node| node.id == id)?;
+            pose = node.local_matrix() * pose;
+            parent = node.parent;
+        }
+        Some(pose)
+    }
+
+    pub fn camera_for_node(&self, id: u64) -> Option<Camera> {
+        let node = self.nodes.iter().find(|node| node.id == id)?;
+        let lens = node.camera?;
+        Some(lens.at(self.camera_parent_pose(node.parent)? * node.local_matrix()))
+    }
+
+    pub fn set_node_camera_pose(&mut self, id: u64, camera: Camera) -> Option<()> {
+        let index = self.nodes.iter().position(|node| node.id == id)?;
+        self.nodes[index].camera?;
+        let inverse = self.camera_parent_pose(self.nodes[index].parent)?.inverse();
+        if !inverse.is_finite() {
+            return None;
+        }
+        let node = &mut self.nodes[index];
+        node.transform.translation = inverse.transform_point3(camera.position.into()).into();
+        let sign = node.axis_scale.map_or(1., |scale| scale[2].signum());
+        let forward = (inverse.transform_vector3(camera.forward()) * sign).normalize();
+        let yaw = forward.x.atan2(-forward.z);
+        let pitch = forward.y.asin();
+        let rotation = Quat::from_rotation_y(-yaw) * Quat::from_rotation_x(pitch);
+        let (x, y, z) = rotation.to_euler(EulerRot::XYZ);
+        node.transform.rotation_degrees = [x, y, z].map(f32::to_degrees);
+        Some(())
+    }
+
     /// Resolve node mesh references against the project's asset manifest, updating
     /// both the current path hint and the stable UID.
     pub fn bind_assets(&mut self, root: &Path) -> Result<()> {
@@ -354,8 +440,12 @@ impl Document {
         }
         let mut lighting = self.lighting(&poses);
         lighting.resolve_environment(root)?;
+        let camera = self
+            .play_camera
+            .and_then(|id| self.camera_for_node(id))
+            .unwrap_or(self.camera);
         Ok(Scene {
-            camera: self.camera,
+            camera,
             light: self.light,
             lighting,
             objects,

@@ -3,7 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use astrae_assets::authoring::{Document, Node, native};
+use astrae_assets::{
+    Camera,
+    authoring::{Document, Node, native},
+};
 use bevy_scene_format::Revision;
 use glam::Vec3;
 
@@ -119,9 +122,15 @@ impl Tab {
                 current.version != saved.version
                     || current.name != saved.name
                     || current.camera != saved.camera
+                    || current.play_camera != saved.play_camera
                     || current.light != saved.light
                     || current.environment != saved.environment
                     || current.nodes != saved.nodes
+                    || match (&current.native, &saved.native) {
+                        (Some(a), Some(b)) => !a.same_instance_overrides(b),
+                        (Some(source), None) | (None, Some(source)) => source.has_instances(),
+                        (None, None) => false,
+                    }
             })
     }
     pub fn checkpoint(&mut self, before: Document) {
@@ -148,7 +157,11 @@ impl Tab {
         }
     }
     pub fn insert(&mut self, name: String, mesh: Option<PathBuf>, position: Vec3) {
-        self.insert_node(name, mesh, position, None);
+        let mut node = Node::new(self.next_id, name, mesh);
+        node.transform.translation = position.into();
+        let before = self.document.clone();
+        self.insert_node(node);
+        self.checkpoint(before);
     }
 
     pub fn insert_light(
@@ -157,30 +170,50 @@ impl Tab {
         kind: astrae_assets::lighting::LightKind,
         position: Vec3,
     ) {
-        self.insert_node(
-            name,
-            None,
-            position,
-            Some(astrae_assets::lighting::SceneLight::new(kind)),
-        );
+        let mut node = Node::new(self.next_id, name, None);
+        node.transform.translation = position.into();
+        node.light = Some(astrae_assets::lighting::SceneLight::new(kind));
+        let before = self.document.clone();
+        self.insert_node(node);
+        self.checkpoint(before);
     }
 
-    fn insert_node(
-        &mut self,
-        name: String,
-        mesh: Option<PathBuf>,
-        position: Vec3,
-        light: Option<astrae_assets::lighting::SceneLight>,
-    ) {
-        let before = self.document.clone();
+    pub fn insert_camera(&mut self, camera: Camera) {
         let id = self.next_id;
-        self.next_id += 1;
-        let mut node = Node::new(id, name, mesh);
-        node.transform.translation = position.into();
-        node.light = light;
-        self.document.nodes.push(node);
-        self.selection.replace(Some(Target::Node(id)));
+        let mut node = Node::new(id, format!("Камера {id}"), None);
+        node.camera = Some(camera.into());
+        let before = self.document.clone();
+        self.insert_node(node);
+        self.document.set_node_camera_pose(id, camera);
         self.checkpoint(before);
+    }
+
+    fn insert_node(&mut self, node: Node) {
+        self.next_id += 1;
+        let target = Target::Node(node.id);
+        self.document.nodes.push(node);
+        self.selection.replace(Some(target));
+        self.reveal_in_tree = Some(target);
+    }
+
+    pub fn selected_camera(&self) -> Option<(Target, Camera)> {
+        let target = self.selection.active()?;
+        let camera = match target {
+            Target::Camera => self.document.camera,
+            Target::Node(id) => self.document.camera_for_node(id)?,
+            Target::Environment => return None,
+        };
+        Some((target, camera))
+    }
+
+    pub fn write_camera(&mut self, target: Target, camera: Camera) {
+        match target {
+            Target::Camera => self.document.camera = camera,
+            Target::Node(id) => {
+                self.document.set_node_camera_pose(id, camera);
+            }
+            Target::Environment => {}
+        }
     }
     pub(super) fn replace_scene(&mut self, document: Document, selected: u64) {
         let before = std::mem::replace(&mut self.document, document);
@@ -198,6 +231,30 @@ impl Tab {
         self.selection.prune(&self.document);
         self.reveal_in_tree = self.selection.active();
         self.checkpoint(before);
+    }
+
+    pub(super) fn refresh_instances(&mut self, root: &Path) -> anyhow::Result<()> {
+        let Some(document) = native::refresh_instances(&self.document, root)? else {
+            return Ok(());
+        };
+        let saved = if self.dirty() {
+            self.saved
+                .as_ref()
+                .map(|saved| native::refresh_instances(saved, root))
+                .transpose()?
+                .flatten()
+        } else {
+            Some(document.clone())
+        };
+        if let Some(saved) = saved {
+            self.saved = Some(saved);
+        }
+        self.next_id = self
+            .next_id
+            .max(document.nodes.iter().map(|node| node.id).max().unwrap_or(0) + 1);
+        self.selection.prune(&document);
+        self.document = document;
+        Ok(())
     }
     pub fn select_in_viewport(
         &mut self,
@@ -255,6 +312,13 @@ impl Tab {
         self.document
             .nodes
             .retain(|node| !removed.contains(&node.id));
+        if self
+            .document
+            .play_camera
+            .is_some_and(|id| removed.contains(&id))
+        {
+            self.document.play_camera = None;
+        }
         self.selection.prune(&self.document);
         self.folded.retain(|id| !removed.contains(id));
         self.checkpoint(before);

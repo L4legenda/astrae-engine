@@ -26,16 +26,20 @@ pub struct SceneMaterials {
 
 impl SceneMaterials {
     pub fn prepare(&mut self, assets: &mut Assets, frame: &Frame, lighting: &Lighting) {
-        self.objects.clear();
         if !lighting.needs_pbr()
             && !frame
                 .objects
                 .iter()
                 .any(|object| assets.scene_model(object.key().mesh).is_some())
         {
+            self.objects.clear();
             return;
         }
+        self.prepare_all(assets, frame);
+    }
 
+    pub fn prepare_all(&mut self, assets: &mut Assets, frame: &Frame) {
+        self.objects.clear();
         for object in &frame.objects {
             let key = object.key();
             if let Some(id) = assets.scene_model(key.mesh) {
@@ -107,6 +111,12 @@ impl SceneMaterials {
 
     pub fn active(&self) -> bool {
         !self.objects.is_empty()
+    }
+
+    pub fn translate(&mut self, offset: Vec3) {
+        for (object, _) in &mut self.objects {
+            object.transform.w_axis += offset.extend(0.);
+        }
     }
 
     pub fn environment_error(&self) -> Option<&str> {

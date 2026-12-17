@@ -362,6 +362,12 @@ pub struct Camera {
 }
 
 impl Camera {
+    pub fn forward(&self) -> Vec3 {
+        let (sin_yaw, cos_yaw) = self.yaw_degrees.to_radians().sin_cos();
+        let (sin_pitch, cos_pitch) = self.pitch_degrees.to_radians().sin_cos();
+        Vec3::new(sin_yaw * cos_pitch, sin_pitch, -cos_yaw * cos_pitch)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.position.into_iter().all(f32::is_finite)

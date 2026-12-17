@@ -27,6 +27,7 @@ pub enum Tool {
 
 struct Pilot {
     tab: u64,
+    target: Target,
     camera: CameraView,
     before: Option<Document>,
 }
@@ -40,7 +41,9 @@ pub struct View {
     pub snap: bool,
     free: CameraView,
     viewed_tab: Option<u64>,
-    placement_preview: Option<placement::PlacementPreview>,
+    pub(crate) placement_preview: Option<placement::PlacementPreview>,
+    placement_job: Option<placement::PlacementJob>,
+    placement_drops: std::collections::VecDeque<(Vec3, placement::PlacementJob)>,
     pilot: Option<Pilot>,
     toggle_pilot_next_frame: bool,
     navigation: Option<Navigation>,
@@ -64,6 +67,8 @@ impl Default for View {
             free: CameraView::default(),
             viewed_tab: None,
             placement_preview: None,
+            placement_job: None,
+            placement_drops: Default::default(),
             pilot: None,
             toggle_pilot_next_frame: false,
             navigation: None,
@@ -110,6 +115,8 @@ impl View {
     pub fn clear_interaction(&mut self, editor: &mut Editor) {
         self.toggle_pilot_next_frame = false;
         self.placement_preview = None;
+        self.placement_job = None;
+        self.placement_drops.clear();
         self.finish_editing(editor);
         self.stop_pilot(editor);
         self.camera_card_visible = false;
@@ -157,15 +164,14 @@ impl View {
     pub fn toggle_pilot(&mut self, editor: &mut Editor) {
         if self.piloting() {
             self.stop_pilot(editor);
-        } else if editor
-            .active_scene()
-            .is_some_and(|tab| tab.selection.active() == Some(Target::Camera))
+        } else if let Some((target, camera)) = editor.active_scene().and_then(Tab::selected_camera)
         {
             self.cancel_gesture(editor);
             let tab = editor.tab();
             self.pilot = Some(Pilot {
                 tab: tab.id,
-                camera: CameraView::from_camera(tab.document.camera, 3.),
+                target,
+                camera: CameraView::from_camera(camera, 3.),
                 before: None,
             });
         }
@@ -184,8 +190,12 @@ impl View {
 
     pub fn camera_from_view(&mut self, editor: &mut Editor) {
         let tab = editor.tab();
+        let Some((target, mut camera)) = tab.selected_camera() else {
+            return;
+        };
         let before = tab.document.clone();
-        self.free.write_pose(&mut tab.document.camera);
+        self.free.write_pose(&mut camera);
+        tab.write_camera(target, camera);
         tab.checkpoint(before);
     }
 
@@ -204,10 +214,14 @@ impl View {
     }
 
     fn track_camera(&mut self, editor: &mut Editor) {
-        if let Some(pilot) = &mut self.pilot {
+        if let Some(pilot) = &mut self.pilot
+            && let Some((target, mut camera)) = editor.active_scene().and_then(Tab::selected_camera)
+            && target == pilot.target
+        {
             let tab = editor.tab();
             pilot.before.get_or_insert_with(|| tab.document.clone());
-            pilot.camera.write_pose(&mut tab.document.camera);
+            pilot.camera.write_pose(&mut camera);
+            tab.write_camera(target, camera);
         }
     }
 }
@@ -276,6 +290,7 @@ mod tests {
                         scene: &scene,
                         viewport: None,
                         camera: None,
+                        placement: None,
                     },
                     None,
                     &keys,

@@ -273,6 +273,90 @@ fn nested_scene_saves_overrides_and_survives_file_moves() {
 }
 
 #[test]
+fn nested_order_is_saved_and_instance_reset_restores_the_source() {
+    use astrae_assets::authoring::native;
+    use bevy_scene_format::{Entity, Scene};
+
+    let (dir, root) = project();
+    let mut child = Scene::new("Child");
+    child.entities.extend([Entity::new("a"), Entity::new("b")]);
+    fs::write(root.join("Child.scene"), child.to_source().unwrap()).unwrap();
+    let mut editor = Editor::new(dir.path(), "astrae.exe".into()).unwrap();
+    editor.create();
+    editor
+        .add_scene_instance(Path::new("Child.scene"), glam::Vec3::ZERO)
+        .unwrap();
+    let mount = editor.tab().selected_node().unwrap();
+    let (a, b) = {
+        let nodes = &editor.tab().document.nodes;
+        (
+            nodes.iter().find(|node| node.name == "a").unwrap().id,
+            nodes.iter().find(|node| node.name == "b").unwrap().id,
+        )
+    };
+    crate::tree_order::place(editor.tab(), b, crate::tree_order::Drop::Before(a)).unwrap();
+    editor.save(editor.active, "Parent.scene".into()).unwrap();
+    let path = root.join("Parent.scene");
+    let visible_children = |document: &astrae_assets::authoring::Document| {
+        document
+            .nodes
+            .iter()
+            .filter(|node| node.parent.is_some())
+            .map(|node| node.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        visible_children(&native::open(&path, &root).unwrap()),
+        ["b", "a"]
+    );
+    editor.reset_scene_override(mount).unwrap();
+    editor.save(editor.active, "Parent.scene".into()).unwrap();
+    assert_eq!(
+        visible_children(&native::open(&path, &root).unwrap()),
+        ["a", "b"]
+    );
+}
+
+#[test]
+fn saving_a_linked_scene_refreshes_open_instances_and_keeps_local_edits() {
+    use bevy_scene_format::{Entity, Scene};
+    let (dir, root) = project();
+    let mut child = Scene::new("Child");
+    child.entities.push(Entity::new("shape"));
+    fs::write(root.join("Child.scene"), child.to_source().unwrap()).unwrap();
+    let mut editor = Editor::new(dir.path(), "astrae.exe".into()).unwrap();
+    editor.create();
+    editor
+        .add_scene_instance(Path::new("Child.scene"), glam::Vec3::ZERO)
+        .unwrap();
+    let parent = editor.active;
+    editor.save(parent, "Parent.scene".into()).unwrap();
+    let inherited = editor
+        .tab()
+        .document
+        .nodes
+        .iter_mut()
+        .find(|node| node.name == "shape")
+        .unwrap();
+    inherited.visible = false;
+    let id = inherited.id;
+
+    editor.open("Child.scene".into()).unwrap();
+    editor.tab().document.nodes[0].transform.translation = [2., 1., 0.];
+    editor.save(editor.active, "Child.scene".into()).unwrap();
+    let tab = &editor.tabs[parent];
+    let inherited = tab
+        .document
+        .nodes
+        .iter()
+        .find(|node| node.id == id)
+        .unwrap();
+    assert_eq!(inherited.transform.translation, [2., 1., 0.]);
+    assert!(!inherited.visible);
+    assert!(tab.dirty());
+}
+
+#[test]
 fn scene_lighting_survives_native_save_and_player_loading() {
     use astrae_assets::authoring::Document;
     use astrae_assets::lighting::LightKind;

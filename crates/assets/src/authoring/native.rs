@@ -11,7 +11,8 @@ use bevy_scene_format::{
 use glam::Quat;
 
 use super::{
-    Document, Node, aim_camera, aim_direction, decompose_pose, path_string, resolve_asset_ref,
+    CameraLens, Document, Node, aim_camera, aim_direction, decompose_pose, path_string,
+    resolve_asset_ref,
 };
 use crate::{
     Camera, DirectionalLight, Transform,
@@ -20,6 +21,8 @@ use crate::{
 };
 
 const CAMERA: &str = "astrae.camera.v1";
+const CAMERA_LENS: &str = "astrae.camera_lens.v1";
+const PLAY_CAMERA: &str = "astrae.play_camera.v1";
 const LIGHT: &str = "astrae.directional_light.v1";
 const DISPLAY: &str = "astrae.display.v1";
 const SCENE_LIGHT: &str = "astrae.light.v1";
@@ -30,6 +33,8 @@ pub struct Source {
     scene: Arc<Scene>,
     ids: Arc<HashMap<u64, String>>,
     inherited: Arc<HashMap<u64, Node>>,
+    links: Arc<HashMap<u64, PathBuf>>,
+    sibling_order: Arc<HashMap<Option<u64>, Vec<u64>>>,
     camera: Camera,
     light: DirectionalLight,
 }
@@ -65,6 +70,42 @@ pub fn asset_root(path: &Path) -> Result<&Path> {
 pub fn read_source(path: &Path) -> Result<Scene> {
     let bytes = format::read_limited(path, format::MAX_SOURCE_BYTES)?;
     Scene::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))
+}
+
+pub fn external_references(path: &Path) -> Result<Vec<(String, Option<String>)>> {
+    let (resources, settings) = if is_packed(path) {
+        let bytes = format::read_limited(path, 512 << 20)?;
+        let bytes = format::decompress(&bytes)?;
+        let resolved = format::PackedScene::open(&bytes, None)?.unpack()?;
+        (resolved.resources, resolved.settings)
+    } else {
+        let bytes = format::read_limited(path, format::MAX_SOURCE_BYTES)?;
+        match Scene::from_slice(&bytes) {
+            Ok(scene) => (scene.resources, scene.settings),
+            Err(error) => {
+                let Some(legacy) = legacy_json_from_slice(&bytes).ok().flatten() else {
+                    return Err(error.into());
+                };
+                return Ok(legacy["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|model| model["asset"].as_str().map(|path| (path.to_owned(), None)))
+                    .collect());
+            }
+        }
+    };
+    let mut result: Vec<_> = resources
+        .into_values()
+        .filter_map(|resource| Some((resource.path?, resource.uid)))
+        .collect();
+    if let Some(environment) = settings.get(ENVIRONMENT) {
+        let env: Environment = serde_json::from_value(environment.clone())?;
+        if let Some(map) = env.map {
+            result.push((path_string(&map), env.map_uid));
+        }
+    }
+    Ok(result)
 }
 
 pub fn legacy_json(path: &Path) -> Result<Option<serde_json::Value>> {
@@ -138,6 +179,7 @@ fn project_source(source: Scene, root: &Path, old: Option<&Source>) -> Result<Do
         })
         .collect();
     let mut document = project(resolved)?;
+    document.play_camera = document.play_camera.map(|id| handles[id as usize - 1]);
     for node in &mut document.nodes {
         node.id = handles[node.id as usize - 1];
         node.parent = node.parent.map(|id| handles[id as usize - 1]);
@@ -147,16 +189,37 @@ fn project_source(source: Scene, root: &Path, old: Option<&Source>) -> Result<Do
 }
 
 fn source_snapshot(scene: Scene, ids: HashMap<u64, String>, document: &Document) -> Source {
-    let inherited = document
+    let resources: HashMap<_, _> = scene
+        .entities
+        .iter()
+        .filter_map(|entity| {
+            let instance = entity.instance.as_ref()?;
+            let path = scene.resources.get(&instance.resource)?.path.as_deref()?;
+            Some((entity.id.as_str(), PathBuf::from(path)))
+        })
+        .collect();
+    let links = ids
+        .iter()
+        .filter_map(|(&id, key)| Some((id, resources.get(key.as_str())?.clone())))
+        .collect();
+    let inherited: HashMap<_, _> = document
         .nodes
         .iter()
         .filter(|node| ids[&node.id].contains('/'))
         .map(|node| (node.id, node.clone()))
         .collect();
+    let mut sibling_order = HashMap::<_, Vec<_>>::new();
+    if !inherited.is_empty() {
+        for node in &document.nodes {
+            sibling_order.entry(node.parent).or_default().push(node.id);
+        }
+    }
     Source {
         scene: Arc::new(scene),
         ids: Arc::new(ids),
         inherited: Arc::new(inherited),
+        links: Arc::new(links),
+        sibling_order: Arc::new(sibling_order),
         camera: document.camera,
         light: document.light,
     }
@@ -245,6 +308,11 @@ fn project(scene: ResolvedScene) -> Result<Document> {
         } else if let Some(light) = entity.components.get("light") {
             node.light = import_light(light);
         }
+        node.camera = if let Some(lens) = entity.components.get(CAMERA_LENS) {
+            serde_json::from_value(lens.clone())?
+        } else {
+            entity.components.get("camera").and_then(import_camera)
+        };
         document.nodes.push(node);
     }
     let poses = document.world_poses()?;
@@ -282,6 +350,20 @@ fn project(scene: ResolvedScene) -> Result<Document> {
     if let Some(camera) = scene.settings.get(CAMERA) {
         document.camera = serde_json::from_value::<Camera>(camera.clone())?;
     }
+    document.play_camera = if let Some(value) = scene.settings.get(PLAY_CAMERA) {
+        value
+            .as_str()
+            .and_then(|id| ids.get(id).copied())
+            .filter(|&id| document.nodes[id as usize - 1].camera.is_some())
+    } else if !scene.settings.contains_key(CAMERA) {
+        document
+            .nodes
+            .iter()
+            .find(|node| node.camera.is_some())
+            .map(|node| node.id)
+    } else {
+        None
+    };
     if let Some(light) = scene.settings.get(LIGHT) {
         document.light = serde_json::from_value::<DirectionalLight>(light.clone())?;
     }
@@ -301,6 +383,17 @@ fn project_transform(source: format::Transform) -> (Transform, Option<[f32; 3]>)
         source.scale.into(),
         uniform,
     )
+}
+
+fn import_camera(value: &serde_json::Value) -> Option<CameraLens> {
+    if value["projection"].as_str().unwrap_or("perspective") != "perspective" {
+        return None;
+    }
+    Some(CameraLens {
+        fov_degrees: (value["lens"].as_f64().unwrap_or(55.) as f32).clamp(2., 178.),
+        near: 0.1,
+        far: 500.,
+    })
 }
 
 fn import_light(value: &serde_json::Value) -> Option<SceneLight> {
@@ -353,8 +446,62 @@ pub fn remap_source(source: &mut Scene, remap: impl Fn(&Path) -> PathBuf) -> boo
 }
 
 impl Source {
+    pub fn has_instances(&self) -> bool {
+        !self.links.is_empty()
+    }
+
+    pub fn same_instance_overrides(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.scene, &other.scene) {
+            return true;
+        }
+        if self.links != other.links {
+            return false;
+        }
+        fn instances(scene: &Scene) -> HashMap<&str, &Instance> {
+            scene
+                .entities
+                .iter()
+                .filter_map(|entity| {
+                    entity
+                        .instance
+                        .as_ref()
+                        .map(|instance| (entity.id.as_str(), instance))
+                })
+                .collect()
+        }
+        instances(&self.scene) == instances(&other.scene)
+    }
+
+    pub fn instance_path(&self, id: u64) -> Option<&Path> {
+        self.links.get(&id).map(PathBuf::as_path)
+    }
+
+    pub fn validate_instances(&self, root: &Path) -> Result<()> {
+        if self
+            .scene
+            .entities
+            .iter()
+            .any(|entity| entity.instance.is_some())
+        {
+            resolve(&self.scene, root)?;
+        }
+        Ok(())
+    }
+
+    pub fn has_reference(&self, mut matches: impl FnMut(&str, Option<&str>) -> bool) -> bool {
+        self.scene.resources.values().any(|resource| {
+            resource
+                .path
+                .as_deref()
+                .is_some_and(|path| matches(path, resource.uid.as_deref()))
+        })
+    }
+
     pub fn remap(&mut self, remap: impl Fn(&Path) -> PathBuf) {
         remap_source(Arc::make_mut(&mut self.scene), &remap);
+        for path in Arc::make_mut(&mut self.links).values_mut() {
+            *path = remap(path);
+        }
         for node in Arc::make_mut(&mut self.inherited).values_mut() {
             if let Some(mesh) = &mut node.mesh {
                 *mesh = remap(mesh);
@@ -442,22 +589,42 @@ pub fn instantiate(
 
 pub fn reset_override(document: &Document, root: &Path, id: u64) -> Result<Document> {
     let (_, mut source) = save(document, false)?;
-    let (mount, path) = source
+    let key = source
         .ids
         .get(&id)
-        .and_then(|id| id.split_once('/'))
         .context("Узел не принадлежит вложенной сцене")?;
+    let (mount, path) = key
+        .split_once('/')
+        .map_or((key.as_str(), None), |(mount, path)| (mount, Some(path)));
     let scene = Arc::make_mut(&mut source.scene);
-    if let Some(instance) = scene
+    let instance = scene
         .entities
         .iter_mut()
         .find(|entity| entity.id == mount)
         .and_then(|entity| entity.instance.as_mut())
-    {
+        .context("Узел не принадлежит вложенной сцене")?;
+    if let Some(path) = path {
         instance.overrides.remove(path);
+    } else {
+        instance.overrides.clear();
     }
     let scene = scene.clone();
     project_source(scene, root, Some(&source))
+}
+
+pub fn refresh_instances(document: &Document, root: &Path) -> Result<Option<Document>> {
+    if document
+        .native
+        .as_ref()
+        .is_none_or(|source| source.links.is_empty())
+    {
+        return Ok(None);
+    }
+    let (_, source) = save(document, false)?;
+    let mut scene = (*source.scene).clone();
+    let index = registry::index(root)?;
+    bind_scene_refs(&mut scene, &index);
+    project_source(scene, root, Some(&source)).map(Some)
 }
 
 fn authored_transform(node: &Node) -> format::Transform {
@@ -570,6 +737,12 @@ fn merge_node(
             .components
             .insert(SCENE_LIGHT.into(), serde_json::to_value(node.light)?);
     }
+    let imported_camera = entity.components.get("camera").and_then(import_camera);
+    if entity.components.contains_key(CAMERA_LENS) || node.camera != imported_camera {
+        entity
+            .components
+            .insert(CAMERA_LENS.into(), serde_json::to_value(node.camera)?);
+    }
     Ok(entity)
 }
 
@@ -667,8 +840,62 @@ fn sync_inherited(
             );
             patch.remove_components.retain(|kind| kind != SCENE_LIGHT);
         }
+        if node.camera != old.camera {
+            patch
+                .components
+                .insert(CAMERA_LENS.into(), serde_json::to_value(node.camera)?);
+            patch.remove_components.retain(|kind| kind != CAMERA_LENS);
+        }
     }
     Ok(())
+}
+
+fn sync_instance_order(document: &Document, scene: &mut Scene, ids: &HashMap<u64, String>) {
+    let Some(source) = &document.native else {
+        return;
+    };
+    if source.inherited.is_empty() {
+        return;
+    }
+    let mut siblings = HashMap::<_, Vec<_>>::new();
+    for node in &document.nodes {
+        siblings.entry(node.parent).or_default().push(node.id);
+    }
+    let indices: HashMap<_, _> = scene
+        .entities
+        .iter()
+        .enumerate()
+        .map(|(index, entity)| (entity.id.clone(), index))
+        .collect();
+    for (parent, nodes) in siblings {
+        if !nodes.iter().any(|id| source.is_inherited(*id)) {
+            continue;
+        }
+        let present: HashSet<_> = nodes.iter().copied().collect();
+        let baseline = source
+            .sibling_order
+            .get(&parent)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|id| present.contains(id));
+        if baseline.eq(nodes.iter().copied()) {
+            continue;
+        }
+        for (rank, id) in nodes.into_iter().enumerate() {
+            let key = &ids[&id];
+            if let Some((mount, path)) = key.split_once('/') {
+                if let Some(instance) = indices
+                    .get(mount)
+                    .and_then(|&index| scene.entities[index].instance.as_mut())
+                {
+                    instance.overrides.entry(path.into()).or_default().order = Some(rank as i32);
+                }
+            } else if let Some(&index) = indices.get(key) {
+                scene.entities[index].order = rank as i32;
+            }
+        }
+    }
 }
 
 pub fn save(document: &Document, new_file: bool) -> Result<(Vec<u8>, Source)> {
@@ -711,6 +938,14 @@ pub fn save(document: &Document, new_file: bool) -> Result<(Vec<u8>, Source)> {
         };
         ids.insert(node.id, id);
     }
+    if document.nodes.iter().any(|node| node.camera.is_some())
+        || scene.settings.contains_key(PLAY_CAMERA)
+    {
+        scene.settings.insert(
+            PLAY_CAMERA.into(),
+            serde_json::to_value(document.play_camera.map(|id| &ids[&id]))?,
+        );
+    }
     for node in &document.nodes {
         let id = &ids[&node.id];
         if id.contains('/') {
@@ -731,6 +966,7 @@ pub fn save(document: &Document, new_file: bool) -> Result<(Vec<u8>, Source)> {
     }
     sync_inherited(document, &mut scene, &ids)?;
     preserve_sibling_order(&mut scene.entities);
+    sync_instance_order(document, &mut scene, &ids);
     let bytes = scene.to_source()?;
     Ok((bytes, source_snapshot(scene, ids, document)))
 }
