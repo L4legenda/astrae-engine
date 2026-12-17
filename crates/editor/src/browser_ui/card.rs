@@ -25,6 +25,7 @@ pub(super) fn card(
     root: &Path,
     browser: &Browser,
     entry: &Entry,
+    hidden: bool,
 ) -> egui::Response {
     let model = !entry.directory && astrae_assets::files::is_model(&entry.path);
     let (rect, _) = ui.allocate_exact_size(vec2(CARD, CARD_HEIGHT), Sense::hover());
@@ -38,6 +39,9 @@ pub(super) fn card(
         },
     );
     if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    if hidden {
         return response;
     }
     let painter = ui.painter_at(rect);

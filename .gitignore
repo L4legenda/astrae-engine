@@ -1,8 +1,20 @@
+# Local Cargo overrides and build output.
+/.cargo/config.toml
 /target/
+
+# Generated captures.
 /screenshots/
 /headless/
+
+# Python bytecode.
 __pycache__/
 *.pyc
 
-# Local editor state and asset stamp cache inside asset roots.
+# Local editor state and unfinished scene writes.
 **/.astrae-engine/
+.scene-*.tmp
+
+# Operating system metadata.
+.DS_Store
+Thumbs.db
+[Dd]esktop.ini

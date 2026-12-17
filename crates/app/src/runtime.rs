@@ -1,5 +1,5 @@
 use astrae_assets::authoring::matrix as transform_matrix;
-use astrae_assets::{Assets, Camera, DirectionalLight, MaterialId, MeshId, Scene};
+use astrae_assets::{Assets, Camera, DirectionalLight, MaterialId, MeshId, PbrScene, Scene};
 use astrae_ecs::{Commands, Entity, Stage, World};
 use astrae_render::{Frame, RenderObject};
 use glam::{Mat4, Vec3};
@@ -48,10 +48,13 @@ pub struct Runtime {
     simulation: Option<RoomSimulation>,
     pub frame: Frame,
     pub moving: Vec<RenderObject>,
+    pbr: Option<PbrScene>,
+    eye: Vec3,
 }
 
 impl Runtime {
     pub fn new(scene: Scene, assets: &Assets) -> Self {
+        let scene_pbr = scene.pbr;
         let mut world = World::default();
         let camera = world.spawn();
         world.insert(camera, scene.camera).unwrap();
@@ -96,6 +99,8 @@ impl Runtime {
                 objects: Vec::with_capacity(count),
             },
             moving: Vec::new(),
+            pbr: scene_pbr,
+            eye: Vec3::ZERO,
         }
     }
 
@@ -135,6 +140,16 @@ impl Runtime {
 
     pub(crate) fn playing(&self) -> bool {
         self.simulation.is_some()
+    }
+
+    /// Textured level content, present for native scenes with material-bearing
+    /// models. Rooms and flat legacy scenes keep flat-colour rendering.
+    pub(crate) fn pbr(&self) -> Option<&PbrScene> {
+        self.pbr.as_ref()
+    }
+
+    pub(crate) fn eye(&self) -> Vec3 {
+        self.eye
     }
 
     pub(crate) fn camera(&self) -> Camera {
@@ -222,6 +237,7 @@ impl Runtime {
             camera.far,
         );
         self.frame.view_projection = projection * view;
+        self.eye = eye;
         let light = self.world.get::<DirectionalLight>(self.light).unwrap();
         self.frame.light_direction = Vec3::from(light.direction).normalize();
         self.frame.light_color = light.color.into();

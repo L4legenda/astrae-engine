@@ -3,7 +3,11 @@ use std::{collections::HashMap, path::Path};
 use anyhow::Result;
 use astrae_assets::{
     Assets, DirectionalLight, Material, MaterialId, MeshId,
-    authoring::{Document, Node},
+    authoring::{
+        Document, Node,
+        native::{NativeEnvironment, NativeLight},
+    },
+    model::{ModelMeshId, PbrMaterialId},
 };
 use astrae_render::{Frame, RenderObject};
 use egui::Rect;
@@ -22,6 +26,14 @@ struct RenderNode {
     mesh: MeshId,
 }
 
+/// One PBR primitive ready for the textured preview renderer.
+pub(super) struct PbrRenderNode {
+    pub(super) mesh: ModelMeshId,
+    pub(super) material: PbrMaterialId,
+    pub(super) model: Mat4,
+    pub(super) joints: Option<Vec<Mat4>>,
+}
+
 /// CPU-side geometry and the indices used for viewport selection.
 pub struct PreviewScene {
     pub(super) assets: Assets,
@@ -35,6 +47,11 @@ pub struct PreviewScene {
     pub error: Option<String>,
     last: Option<Vec<Node>>,
     bounds: HashMap<MeshId, (Vec3, Vec3)>,
+    pub(super) pbr_nodes: Vec<PbrRenderNode>,
+    pub(super) pbr_lights: Vec<NativeLight>,
+    pub(super) pbr_environment: Option<NativeEnvironment>,
+    pub(super) probe_path: Option<std::path::PathBuf>,
+    pub(super) pbr_doc_light: DirectionalLight,
 }
 
 impl Default for PreviewScene {
@@ -55,6 +72,14 @@ impl Default for PreviewScene {
             error: None,
             last: None,
             bounds: HashMap::new(),
+            pbr_nodes: Vec::new(),
+            pbr_lights: Vec::new(),
+            pbr_environment: None,
+            probe_path: None,
+            pbr_doc_light: DirectionalLight {
+                direction: [0.4, -0.75, -0.55],
+                color: [1.0, 0.94, 0.84],
+            },
             revision: 0,
         }
     }
@@ -77,20 +102,78 @@ impl PreviewScene {
         self.nodes.clear();
         self.node_meshes.clear();
         self.frame.objects.clear();
+        self.pbr_nodes.clear();
+        self.pbr_lights = doc.native_lights();
+        self.pbr_environment = doc.native_environment();
+        self.pbr_doc_light = doc.light;
+        self.probe_path =
+            Some(root.join("lighting/office_probe.ktx2")).filter(|path| path.is_file());
         let mut errors = Vec::new();
         for node in &doc.nodes {
             let (model, visible) = poses[&node.id];
             if !visible {
                 continue;
             }
-            let mesh = match node.load_mesh(root, &mut self.assets) {
-                Ok(Some(mesh)) => mesh,
-                Ok(None) => continue,
+            let resolved = match &node.mesh {
+                Some(path) => {
+                    match crate::preview::scene::resolve_mesh(root, path, node.mesh_uid.as_deref())
+                    {
+                        Ok(path) => Some(path),
+                        Err(error) => {
+                            errors.push(format!("{}: {error:#}", node.name));
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
+            let Some(resolved) = resolved else {
+                continue;
+            };
+            let mesh = match self.assets.load_mesh(&resolved) {
+                Ok(mesh) => mesh,
                 Err(error) => {
                     errors.push(format!("{}: {error:#}", node.name));
                     continue;
                 }
             };
+            // Textured PBR model for the material/lit preview path.
+            if let Ok(model_id) = self.assets.load_model(&resolved) {
+                let pbr_model = self.assets.model(model_id);
+                let rest = pbr_model.rest_pose();
+                let node_matrices = pbr_model.world_matrices(&rest);
+                let joint_sets: Vec<Vec<Mat4>> = (0..pbr_model.skins.len())
+                    .map(|skin| pbr_model.joint_matrices(skin, &node_matrices))
+                    .collect();
+                let mut added = Vec::new();
+                for (model_node, node_matrix) in pbr_model.nodes.iter().zip(&node_matrices) {
+                    if !model_node.visible || model_node.primitives.is_empty() {
+                        continue;
+                    }
+                    if let Some(skin) = model_node.skin {
+                        let joints = joint_sets.get(skin).cloned();
+                        for primitive in &model_node.primitives {
+                            added.push(PbrRenderNode {
+                                mesh: primitive.mesh,
+                                material: primitive.material,
+                                model,
+                                joints: joints.clone(),
+                            });
+                        }
+                    } else {
+                        let transform = model * node_matrix * model_node.mesh_transform;
+                        for primitive in &model_node.primitives {
+                            added.push(PbrRenderNode {
+                                mesh: primitive.mesh,
+                                material: primitive.material,
+                                model: transform,
+                                joints: None,
+                            });
+                        }
+                    }
+                }
+                self.pbr_nodes.extend(added);
+            }
             self.bounds.entry(mesh).or_insert_with(|| {
                 self.assets.mesh(mesh).vertices.iter().fold(
                     (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
@@ -257,6 +340,10 @@ fn edges() -> impl Iterator<Item = (usize, usize)> {
     })
 }
 
+fn resolve_mesh(root: &Path, path: &Path, uid: Option<&str>) -> Result<std::path::PathBuf> {
+    astrae_assets::authoring::resolve_asset_ref(root, path, uid)
+}
+
 fn projected_bounds(matrix: Mat4, rect: Rect, bounds: (Vec3, Vec3)) -> Option<Rect> {
     let clip = corners(bounds).map(|point| matrix * point.extend(1.));
     let mut result = Rect::NOTHING;
@@ -311,5 +398,10 @@ mod tests {
         let preview_mesh = preview.assets.mesh(preview.nodes[0].mesh);
         assert_eq!(preview_mesh.indices, runtime_mesh.indices);
         assert_eq!(preview_mesh.vertices.len(), runtime_mesh.vertices.len());
+        assert!(
+            !preview.pbr_nodes.is_empty(),
+            "the textured preview path also loads PBR primitives"
+        );
+        assert!(!preview.pbr_nodes.iter().all(|node| node.joints.is_some()));
     }
 }

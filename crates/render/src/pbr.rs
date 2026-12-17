@@ -119,6 +119,10 @@ pub struct PostProcess {
     pub ao_bias: f32,
     /// FXAA edge smoothing in the composite pass.
     pub fxaa: bool,
+    /// Composite over existing target content (alpha = scene coverage) instead
+    /// of replacing it. Used by the editor to draw PBR levels over its grid
+    /// backdrop; the caller clears the scene with alpha 0.
+    pub transparent_background: bool,
 }
 
 impl Default for PostProcess {
@@ -137,6 +141,7 @@ impl Default for PostProcess {
             ao_radius: 0.25,
             ao_bias: 0.02,
             fxaa: false,
+            transparent_background: false,
         }
     }
 }

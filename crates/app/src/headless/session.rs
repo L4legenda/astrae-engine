@@ -354,6 +354,7 @@ fn empty_scene() -> Scene {
             color: [1.0; 3],
         },
         objects: Vec::new(),
+        pbr: None,
     }
 }
 

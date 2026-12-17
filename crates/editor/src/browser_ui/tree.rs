@@ -75,7 +75,7 @@ pub(super) fn folder_row(
         &name,
         12.,
         TEXT,
-        TextWrap::Lines(1),
+        TextWrap::SingleLine,
     );
     if response.clicked() {
         *action = Some(Action::Enter(path.to_owned()));
@@ -92,6 +92,42 @@ pub(super) fn folder_row(
                 child,
                 depth + usize::from(!root),
                 action,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_labels_are_vertically_centered_in_their_rows() {
+        let assets = tempfile::tempdir().unwrap();
+        let browser = Browser::new(assets.path()).unwrap();
+        let root = Path::new("");
+        let children = HashMap::from([(root, vec![Path::new("models")])]);
+        let context = egui::Context::default();
+        crate::theme::style(&context);
+        let output = context.run_ui(egui::RawInput::default(), |ui| {
+            folder_row(ui, &browser, &children, root, 0, &mut None);
+        });
+
+        for name in ["Ассеты", "models"] {
+            let (text, rect) = output
+                .shapes
+                .iter()
+                .find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(text) if text.galley.text() == name => {
+                        Some((text, entry.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("folder label");
+            let center = text.pos.y + text.galley.size().y * 0.5;
+            assert!(
+                (center - rect.center().y).abs() < 0.5,
+                "{name} is off center"
             );
         }
     }

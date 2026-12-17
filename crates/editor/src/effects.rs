@@ -1,4 +1,5 @@
 mod button;
+mod delete;
 mod handles;
 mod manager_ambience;
 mod orbital;
@@ -8,6 +9,7 @@ pub use button::{
     ManagerActionFx, button_fx, install_buttons, paint_button_fx, paint_outline_button_fx,
     paint_regular_button_fx,
 };
+pub use delete::{install_delete, paint_black_hole, paint_delete_blocked};
 pub use handles::{install_handles, paint_handles};
 pub use manager_ambience::{MANAGER_LIST_RADIUS, install_manager_ambience, paint_manager_ambience};
 pub use orbital::{install_orbital, paint_orbital};

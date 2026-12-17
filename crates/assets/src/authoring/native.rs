@@ -255,6 +255,100 @@ pub fn remap_source(source: &mut Scene, remap: impl Fn(&Path) -> PathBuf) {
     }
 }
 
+/// A light authored in a native scene file, resolved to current world space.
+#[derive(Clone, Debug)]
+pub struct NativeLight {
+    pub kind: String,
+    pub position: [f32; 3],
+    pub direction: [f32; 3],
+    /// Linear RGB.
+    pub color: [f32; 3],
+    /// Already scaled into the renderer's arbitrary-linear units.
+    pub intensity: f32,
+    pub range: f32,
+    pub shadows: bool,
+}
+
+/// Environment settings authored in a native scene file.
+#[derive(Clone, Debug)]
+pub struct NativeEnvironment {
+    pub ambient_color: [f32; 3],
+    pub ambient_brightness: f32,
+    pub exposure_ev100: f32,
+}
+
+impl Document {
+    /// Lights from the underlying native scene, using the current editable
+    /// node transforms. Legacy documents without native metadata return an
+    /// empty list (the caller can fall back to `document.light`).
+    pub fn native_lights(&self) -> Vec<NativeLight> {
+        let Some(source) = &self.native else {
+            return Vec::new();
+        };
+        let Ok(poses) = self.world_poses() else {
+            return Vec::new();
+        };
+        let mut lights = Vec::new();
+        for (numeric, entity_id) in source.ids.iter() {
+            let Some(entity) = source
+                .scene
+                .entities
+                .iter()
+                .find(|entity| &entity.id == entity_id)
+            else {
+                continue;
+            };
+            let Some(light) = entity.components.get("light") else {
+                continue;
+            };
+            let Some((pose, visible)) = poses.get(numeric) else {
+                continue;
+            };
+            if !visible {
+                continue;
+            }
+            let kind = light["kind"].as_str().unwrap_or("point").to_owned();
+            let color: [f32; 3] =
+                serde_json::from_value(light["color"].clone()).unwrap_or([1.0; 3]);
+            let intensity = light["intensity"].as_f64().unwrap_or(0.0) as f32 * 0.001;
+            let range = light["range"].as_f64().unwrap_or(0.0) as f32;
+            let shadows = light["shadows"].as_bool().unwrap_or(false);
+            lights.push(NativeLight {
+                kind,
+                position: pose.w_axis.truncate().to_array(),
+                direction: aim_direction(*pose).to_array(),
+                color: color.map(srgb_to_linear),
+                intensity,
+                range,
+                shadows,
+            });
+        }
+        lights
+    }
+
+    pub fn native_environment(&self) -> Option<NativeEnvironment> {
+        let source = self.native.as_ref()?;
+        let environment = source.scene.settings.get("environment")?;
+        let ambient_color =
+            serde_json::from_value(environment["ambient_color"].clone()).unwrap_or([1.0, 1.0, 1.0]);
+        let ambient_brightness = environment["ambient_brightness"].as_f64().unwrap_or(58.0) as f32;
+        let exposure_ev100 = environment["exposure_ev100"].as_f64().unwrap_or(5.65) as f32;
+        Some(NativeEnvironment {
+            ambient_color,
+            ambient_brightness,
+            exposure_ev100,
+        })
+    }
+}
+
+fn srgb_to_linear(channel: f32) -> f32 {
+    if channel <= 0.04045 {
+        channel / 12.92
+    } else {
+        ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 impl Source {
     pub fn remap(&mut self, remap: impl Fn(&Path) -> PathBuf) {
         remap_source(Arc::make_mut(&mut self.scene), remap);

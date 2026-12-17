@@ -1,5 +1,7 @@
 use std::{fs, path::PathBuf};
 
+#[path = "checks/deletion.rs"]
+mod deletion;
 #[path = "checks/import.rs"]
 mod import;
 #[path = "checks/persistence.rs"]

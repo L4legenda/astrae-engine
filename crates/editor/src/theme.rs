@@ -178,6 +178,7 @@ pub(super) enum Icon {
     Lightbulb,
     Fog,
     Pencil,
+    Trash,
     Play,
     Stop,
 }
@@ -218,6 +219,7 @@ pub(super) fn image(icon: Icon, color: Color32) -> egui::Image<'static> {
         Icon::Lightbulb => egui::include_image!("../art/lightbulb.svg"),
         Icon::Fog => egui::include_image!("../art/cloud-fog.svg"),
         Icon::Pencil => egui::include_image!("../art/pencil.svg"),
+        Icon::Trash => egui::include_image!("../art/trash-2.svg"),
         Icon::Play => egui::include_image!("../art/play.svg"),
         Icon::Stop => egui::include_image!("../art/stop.svg"),
     };

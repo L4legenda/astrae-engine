@@ -253,6 +253,7 @@ impl Assets {
             camera: document.camera,
             light: document.light,
             objects,
+            pbr: None,
         })
     }
 }
@@ -370,6 +371,28 @@ pub struct Scene {
     pub camera: Camera,
     pub light: DirectionalLight,
     pub objects: Vec<Object>,
+    /// Textured PBR geometry, lights and environment for native scenes whose
+    /// models carry materials (FBX palette or GLB). `None` keeps legacy
+    /// flat-colour rendering.
+    pub pbr: Option<PbrScene>,
+}
+
+/// One static (or skinned) PBR primitive of a level.
+#[derive(Clone)]
+pub struct PbrSceneObject {
+    pub mesh: model::ModelMeshId,
+    pub material: model::PbrMaterialId,
+    pub transform: glam::Mat4,
+    pub joints: Option<Vec<glam::Mat4>>,
+}
+
+/// Material-aware content of a scene for [`crate::model`] rendering.
+#[derive(Clone)]
+pub struct PbrScene {
+    pub objects: Vec<PbrSceneObject>,
+    pub lights: Vec<authoring::native::NativeLight>,
+    pub environment: Option<authoring::native::NativeEnvironment>,
+    pub probe: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]

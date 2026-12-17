@@ -25,8 +25,8 @@ use crate::{
         panel::PanelBackground,
         region as region_ui,
     },
-    editor::{Dialog, Editor},
-    effects::StarPanel,
+    editor::{Dialog, Editor, deletion::CardEffect},
+    effects::{StarPanel, paint_black_hole, paint_delete_blocked},
     files::Entry,
     theme::{
         self, BROWSER_FILTER, BROWSER_SIDEBAR, BROWSER_STATUS, BROWSER_TOOLBAR, CARD,
@@ -54,6 +54,7 @@ enum Action {
     Open(PathBuf),
     Drag(PathBuf),
     Move(PathBuf),
+    Delete(PathBuf),
     NewFolder,
     NewScene,
 }
@@ -96,6 +97,10 @@ impl Action {
                     old: path,
                 })
             }
+            Self::Delete(path) => {
+                let result = editor.request_delete_file(&path);
+                editor.report(result);
+            }
             Self::NewFolder => editor.request_new_folder(),
             Self::NewScene => editor.request_new_scene_in_folder(),
         }
@@ -109,6 +114,14 @@ impl Drawer {
         if !clip.is_positive() {
             return;
         }
+        editor.browser.hovered_inside = ui
+            .input(|input| input.pointer.hover_pos())
+            .is_some_and(|point| rect.contains(point));
+        let now = ui.input(|input| input.time);
+        editor.advance_browser_deletion(now);
+        let overlays = editor.deletion.overlays(now);
+        let hidden_path = editor.deletion.hidden_path().map(ToOwned::to_owned);
+        let tracked_paths = editor.deletion.tracked_paths();
         let painter = ui.painter_at(clip);
         PanelBackground::panel()
             .stars(StarPanel::Drawer)
@@ -151,6 +164,9 @@ impl Drawer {
         );
 
         let mut action = None;
+        let mut hovered_path = None;
+        let mut tracked_rects = Vec::new();
+        let mut overlay_rects = Vec::new();
         let path = editor.browser.folder.clone();
         let mut header = region_ui::region(
             ui,
@@ -176,60 +192,61 @@ impl Drawer {
             SearchStyle::Compact,
         );
 
-        let browser = &editor.browser;
-        let browsable = browser
-            .entries
-            .iter()
-            .filter(|entry| shown_in_browser(entry));
-        let query = browser.query.trim().to_lowercase();
-        let entries: Vec<&Entry> = browsable
-            .clone()
-            .filter(|entry| {
-                if query.is_empty() {
-                    entry.path.parent() == Some(path.as_path())
-                } else {
-                    entry.path.starts_with(&path)
-                        && (filename(&entry.path).to_lowercase().contains(&query)
-                            || browser.catalog_item(&entry.path).is_some_and(|item| {
-                                item.label.to_lowercase().contains(&query)
-                                    || item.category.to_lowercase().contains(&query)
-                            }))
+        {
+            let browser = &editor.browser;
+            let browsable = browser
+                .entries
+                .iter()
+                .filter(|entry| shown_in_browser(entry));
+            let query = browser.query.trim().to_lowercase();
+            let entries: Vec<&Entry> = browsable
+                .clone()
+                .filter(|entry| {
+                    if query.is_empty() {
+                        entry.path.parent() == Some(path.as_path())
+                    } else {
+                        entry.path.starts_with(&path)
+                            && (filename(&entry.path).to_lowercase().contains(&query)
+                                || browser.catalog_item(&entry.path).is_some_and(|item| {
+                                    item.label.to_lowercase().contains(&query)
+                                        || item.category.to_lowercase().contains(&query)
+                                }))
+                    }
+                })
+                .collect();
+            let mut children = HashMap::<&Path, Vec<&Path>>::new();
+            for entry in browsable.filter(|entry| entry.directory) {
+                if let Some(parent) = entry.path.parent() {
+                    children.entry(parent).or_default().push(&entry.path);
                 }
-            })
-            .collect();
-        let mut children = HashMap::<&Path, Vec<&Path>>::new();
-        for entry in browsable.filter(|entry| entry.directory) {
-            if let Some(parent) = entry.path.parent() {
-                children.entry(parent).or_default().push(&entry.path);
             }
-        }
 
-        painter.text(
-            folders.min + vec2(14., 21.),
-            Align2::LEFT_CENTER,
-            "ПАПКИ ПРОЕКТА",
-            FontId::proportional(10.),
-            MUTED,
-        );
-        let tree_rect = Rect::from_min_max(folders.min + vec2(6., 41.), folders.max - vec2(6., 0.));
-        let mut tree =
-            region_ui::region(ui, "drawer_tree", tree_rect, Layout::top_down(Align::Min));
-        egui::ScrollArea::vertical()
-            .id_salt("paths")
-            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-            .scroll_source(ScrollSource::MOUSE_WHEEL)
-            .show(&mut tree, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.;
-                folder_row(ui, browser, &children, Path::new(""), 0, &mut action);
-            });
+            painter.text(
+                folders.min + vec2(14., 21.),
+                Align2::LEFT_CENTER,
+                "ПАПКИ ПРОЕКТА",
+                FontId::proportional(10.),
+                MUTED,
+            );
+            let tree_rect =
+                Rect::from_min_max(folders.min + vec2(6., 41.), folders.max - vec2(6., 0.));
+            let mut tree =
+                region_ui::region(ui, "drawer_tree", tree_rect, Layout::top_down(Align::Min));
+            egui::ScrollArea::vertical()
+                .id_salt("paths")
+                .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                .scroll_source(ScrollSource::MOUSE_WHEEL)
+                .show(&mut tree, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    folder_row(ui, browser, &children, Path::new(""), 0, &mut action);
+                });
 
-        self.thumbnails.update(ui.ctx(), browser.revision);
-        let grid_rect = Rect::from_min_max(
-            content.min + vec2(12., BROWSER_FILTER),
-            content.max - vec2(12., 0.),
-        );
-        let mut hovered = None;
-        if entries.is_empty() {
+            self.thumbnails.update(ui.ctx(), browser.revision);
+            let grid_rect = Rect::from_min_max(
+                content.min + vec2(12., BROWSER_FILTER),
+                content.max - vec2(12., 0.),
+            );
+            if entries.is_empty() {
             let message = if query.is_empty() {
                 "Папка пуста"
             } else {
@@ -246,48 +263,85 @@ impl Drawer {
                 .hint_size(12.)
                 .top(42.)
                 .show(ui, grid_rect);
-        }
-        let mut grid = region_ui::region(
+            }
+            let mut grid = region_ui::region(
             ui,
             ("drawer_grid", &path, &query),
             grid_rect,
             Layout::top_down(Align::Min),
         );
-        grid.spacing_mut().item_spacing = Vec2::splat(GAP);
-        let background = grid.interact(grid_rect, grid.id().with("empty_area"), Sense::click());
-        menu(&background, &path, None, &mut action);
-        let columns = ((grid_rect.width() + GAP) / (CARD + GAP)).floor().max(1.) as usize;
-        egui::ScrollArea::vertical()
-            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-            .scroll_source(ScrollSource::MOUSE_WHEEL)
-            .show_rows(
-                &mut grid,
-                CARD_HEIGHT,
-                entries.len().div_ceil(columns),
-                |ui, rows| {
-                    for row in rows {
-                        ui.horizontal(|ui| {
-                            let end = ((row + 1) * columns).min(entries.len());
-                            for &entry in &entries[row * columns..end] {
-                                let response =
-                                    card(ui, &mut self.thumbnails, &editor.root, browser, entry);
-                                if response.hovered() {
-                                    hovered = Some(entry);
+            grid.spacing_mut().item_spacing = Vec2::splat(GAP);
+            let background = grid.interact(grid_rect, grid.id().with("empty_area"), Sense::click());
+            menu(&background, &path, None, &mut action);
+            let columns = ((grid_rect.width() + GAP) / (CARD + GAP)).floor().max(1.) as usize;
+            egui::ScrollArea::vertical()
+                .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+                .scroll_source(ScrollSource::MOUSE_WHEEL)
+                .show_rows(
+                    &mut grid,
+                    CARD_HEIGHT,
+                    entries.len().div_ceil(columns),
+                    |ui, rows| {
+                        for row in rows {
+                            ui.horizontal(|ui| {
+                                let end = ((row + 1) * columns).min(entries.len());
+                                for &entry in &entries[row * columns..end] {
+                                    let overlay = overlays
+                                        .iter()
+                                        .position(|overlay| overlay.path == entry.path);
+                                    let hidden =
+                                        hidden_path.as_deref() == Some(entry.path.as_path());
+                                    let response = card(
+                                        ui,
+                                        &mut self.thumbnails,
+                                        &editor.root,
+                                        browser,
+                                        entry,
+                                        hidden,
+                                    );
+                                    if response.hovered() {
+                                        hovered_path = Some(entry.path.clone());
+                                    }
+                                    if let Some(index) = overlay {
+                                        overlay_rects.push((index, response.rect));
+                                    }
+                                    if tracked_paths.iter().any(|path| path == &entry.path) {
+                                        tracked_rects.push((entry.path.clone(), response.rect));
+                                    }
+                                    if !hidden {
+                                        card_action(ui, response, entry, &mut action);
+                                    }
                                 }
-                                card_action(ui, response, entry, &mut action);
-                            }
-                        });
+                            });
+                        }
+                    },
+                );
+            for (index, rect) in &overlay_rects {
+                match &overlays[*index].effect {
+                    CardEffect::BlackHole {
+                        snapshot,
+                        progress,
+                        seed,
+                        id,
+                    } => {
+                        paint_black_hole(ui, *rect, snapshot.clone(), *progress, *seed, *id);
                     }
-                },
-            );
-        let dir_count = entries.iter().filter(|entry| entry.directory).count();
-        let detail = hovered.or_else(|| {
-            entries
-                .iter()
-                .copied()
-                .find(|entry| browser.selected.as_ref() == Some(&entry.path))
-        });
-        let info = detail.map_or_else(
+                    CardEffect::Blocked { age, opacity } => {
+                        paint_delete_blocked(ui, *rect, *age, *opacity);
+                    }
+                }
+            }
+            let dir_count = entries.iter().filter(|entry| entry.directory).count();
+            let detail = hovered_path
+                .as_ref()
+                .and_then(|path| entries.iter().copied().find(|entry| &entry.path == path))
+                .or_else(|| {
+                    entries
+                        .iter()
+                        .copied()
+                        .find(|entry| browser.selected.as_ref() == Some(&entry.path))
+                });
+            let info = detail.map_or_else(
             || "Перетащите модель в сцену · ПКМ — создать папку".to_owned(),
             |entry| {
                 format!(
@@ -300,23 +354,26 @@ impl Drawer {
                     }
                 )
             },
-        );
-        let mut bar = region_ui::region(
+            );
+            let mut bar = region_ui::region(
             ui,
             "drawer_status",
             footer.shrink2(vec2(12., 0.)),
             Layout::left_to_right(Align::Center),
         );
-        bar.add(egui::Label::new(
+            bar.add(egui::Label::new(
             RichText::new(format!(
                 "Папок: {dir_count}   ·   Файлов: {}",
                 entries.len() - dir_count
             ))
             .size(11.)
             .color(MUTED),
-        ));
-        bar.add_space(6.);
-        bar.add(egui::Label::new(RichText::new(info).size(11.).color(MUTED)).truncate());
+            ));
+            bar.add_space(6.);
+            bar.add(egui::Label::new(RichText::new(info).size(11.).color(MUTED)).truncate());
+        }
+        editor.note_browser_card_rects(&tracked_rects);
+        editor.browser.hovered = hovered_path;
         if let Some(action) = action {
             action.apply(editor, view);
         }
@@ -358,6 +415,9 @@ fn menu(
             if menu::item(ui, Icon::Pencil, "Переименовать / переместить…", "")
             {
                 *action = Some(Action::Move(path.to_owned()));
+            }
+            if !directory && menu::item(ui, Icon::Trash, "Удалить файл", "Delete") {
+                *action = Some(Action::Delete(path.to_owned()));
             }
         }
         if menu::item(ui, Icon::Folder, "Создать папку", "Ctrl+Shift+N") {

@@ -19,6 +19,8 @@ pub struct Browser {
     pub catalog: Vec<CatalogItem>,
     pub query: String,
     pub selected: Option<PathBuf>,
+    pub hovered: Option<PathBuf>,
+    pub hovered_inside: bool,
     pub expanded: HashSet<PathBuf>,
     pub revision: u64,
 }
@@ -34,6 +36,8 @@ impl Browser {
             catalog: Vec::new(),
             query: String::new(),
             selected: None,
+            hovered: None,
+            hovered_inside: false,
             expanded: HashSet::new(),
             revision: 0,
         })

@@ -168,7 +168,8 @@ const COLORS: [Color32; 3] = [
 ];
 const RING_RADIUS: f32 = 76.;
 const SCREEN_RING: f32 = 88.;
-const SEGMENTS: usize = 64;
+const RING_SEGMENTS: usize = 96;
+const EDGE_ON: f32 = 0.025;
 
 impl Gizmo {
     pub fn new(tab: &Tab, camera: CameraView, rect: Rect, tool: Tool, local: bool) -> Option<Self> {
@@ -234,31 +235,67 @@ impl Gizmo {
         (cross(points[1] - points[0], points[3] - points[0]).abs() > 20.).then_some(points)
     }
 
-    fn ring(&self, index: usize) -> Vec<Option<Pos2>> {
-        let projection = self.camera.matrix(aspect(self.rect));
-        let x = self.axes[(index + 1) % 3];
-        let y = self.axes[(index + 2) % 3];
-        (0..=SEGMENTS)
+    fn screen_direction(&self, direction: Vec3) -> Vec2 {
+        let (right, up) = self.camera.basis();
+        vec2(direction.dot(right), -direction.dot(up))
+    }
+
+    fn ring_basis(&self, index: usize) -> [Vec2; 2] {
+        if index == 3 {
+            return [Vec2::X, -Vec2::Y];
+        }
+        [(index + 1) % 3, (index + 2) % 3].map(|axis| self.screen_direction(self.axes[axis]))
+    }
+
+    fn edge_on_tangent(&self, index: usize) -> Vec2 {
+        self.screen_direction(self.axes[index].cross(self.normal))
+            .normalized()
+    }
+
+    fn ring(&self, index: usize) -> Vec<Pos2> {
+        // Project only the orientation into screen space. Perspective positions
+        // the pivot, but never skews the rings or changes their radius.
+        let [x, y] = self.ring_basis(index);
+        if cross(x, y).abs() < EDGE_ON {
+            let offset = self.edge_on_tangent(index) * RING_RADIUS;
+            return vec![self.center - offset, self.center + offset];
+        }
+        (0..RING_SEGMENTS)
             .map(|step| {
-                let (s, c) = (step as f32 * TAU / SEGMENTS as f32).sin_cos();
-                project(
-                    projection,
-                    self.rect,
-                    self.pivot + self.size * (x * c + y * s),
-                )
+                let (s, c) = (step as f32 * TAU / RING_SEGMENTS as f32).sin_cos();
+                self.center + (x * c + y * s) * RING_RADIUS
             })
             .collect()
+    }
+
+    fn rotation_delta(&self, index: usize, from: Pos2, to: Pos2) -> f32 {
+        let [x, y] = self.ring_basis(index);
+        let determinant = cross(x, y);
+        if determinant.abs() < EDGE_ON {
+            return (to - from).dot(self.edge_on_tangent(index)) / RING_RADIUS;
+        }
+        // Invert the same projected basis used to draw the handle. The common
+        // scale cancels when measuring the angle between the two directions.
+        let in_plane = |point: Pos2| {
+            let offset = point - self.center;
+            vec2(cross(offset, y), cross(x, offset))
+        };
+        let from = in_plane(from);
+        let to = in_plane(to);
+        cross(from, to).atan2(from.dot(to))
     }
 
     pub fn hit(&self, cursor: Pos2) -> Option<Handle> {
         if self.tool == Tool::Rotate {
             let best = (0..3)
-                .filter_map(|axis| {
-                    self.ring(axis)
-                        .windows(2)
-                        .filter_map(|points| Some(distance_segment(cursor, points[0]?, points[1]?)))
-                        .min_by(f32::total_cmp)
-                        .map(|distance| (axis, distance))
+                .map(|axis| {
+                    let ring = self.ring(axis);
+                    let distance = ring
+                        .iter()
+                        .zip(ring.iter().cycle().skip(1))
+                        .map(|(&a, &b)| distance_segment(cursor, a, b))
+                        .fold(f32::INFINITY, f32::min);
+                    (axis, distance)
                 })
                 .chain([(3, (cursor.distance(self.center) - SCREEN_RING).abs())])
                 .min_by(|a, b| a.1.total_cmp(&b.1))?;
@@ -306,11 +343,12 @@ impl Gizmo {
         if self.tool == Tool::Rotate {
             for axis in 0..3 {
                 let stroke = Stroke::new(2.0_f32, color(axis, Handle::Rotate(axis)));
-                for pair in self.ring(axis).windows(2) {
-                    if let [Some(a), Some(b)] = pair {
-                        painter.line_segment([*a, *b], stroke);
-                    }
-                }
+                let ring = self.ring(axis);
+                painter.add(if ring.len() == 2 {
+                    egui::Shape::line(ring, stroke)
+                } else {
+                    egui::Shape::closed_line(ring, stroke)
+                });
             }
             painter.circle_stroke(
                 self.center,
@@ -473,18 +511,7 @@ impl TransformDrag {
             }
             Handle::Rotate(index) => {
                 let axis = gizmo.axes.get(index).copied().unwrap_or(gizmo.normal);
-                let angle = if let (Some(a), Some(b)) = (
-                    self.intersection(self.start, axis),
-                    self.intersection(cursor, axis),
-                ) {
-                    let a = (a - gizmo.pivot).normalize_or_zero();
-                    let b = (b - gizmo.pivot).normalize_or_zero();
-                    axis.dot(a.cross(b)).atan2(a.dot(b))
-                } else {
-                    let radial = (self.start - gizmo.center).normalized();
-                    let tangent = vec2(radial.y, -radial.x);
-                    difference.dot(tangent) / RING_RADIUS
-                };
+                let angle = gizmo.rotation_delta(index, self.start, cursor);
                 Change::Rotate(Quat::from_axis_angle(
                     axis,
                     step(angle, 15_f32.to_radians()),
@@ -569,5 +596,62 @@ impl TransformDrag {
             }
             doc.camera = camera;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::editor::Editor;
+
+    use super::*;
+
+    #[test]
+    fn rotation_gizmo_rings_are_centered_and_drags_follow_the_drawn_axes() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("assets")).unwrap();
+        let mut editor = Editor::new(project.path(), "astrae".into()).unwrap();
+        let tab = editor.tab();
+        let pivot = Vec3::new(2.5, 1., 1.);
+        tab.insert("Object".into(), None, pivot);
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200., 420.));
+        let camera = CameraView::default();
+        let gizmo = Gizmo::new(tab, camera, rect, Tool::Rotate, false).unwrap();
+        assert!(gizmo.center.distance(rect.center()) > RING_RADIUS);
+        for axis in 0..3 {
+            let ring = gizmo.ring(axis);
+            assert_eq!(ring.len(), RING_SEGMENTS);
+            for (&a, &b) in ring.iter().zip(&ring[RING_SEGMENTS / 2..]) {
+                assert!(a.lerp(b, 0.5).distance(gizmo.center) < 0.001);
+                assert!(a.distance(gizmo.center) <= RING_RADIUS + 0.001);
+            }
+            let angle = gizmo.rotation_delta(axis, ring[0], ring[RING_SEGMENTS / 4]);
+            assert!((angle - TAU / 4.).abs() < 0.001);
+        }
+        let right = gizmo.center + Vec2::X * SCREEN_RING;
+        let top = gizmo.center - Vec2::Y * SCREEN_RING;
+        assert!(gizmo.hit(right) == Some(Handle::Rotate(3)));
+        assert!((gizmo.rotation_delta(3, right, top) - TAU / 4.).abs() < 0.001);
+
+        let camera = CameraView::from_camera(
+            Camera {
+                position: [0., 0., 9.],
+                yaw_degrees: 0.,
+                pitch_degrees: 0.,
+                ..tab.document.camera
+            },
+            9.,
+        );
+        let gizmo = Gizmo::new(tab, camera, rect, Tool::Rotate, false).unwrap();
+        let ring = gizmo.ring(0);
+        assert_eq!(ring.len(), 2);
+        let from = gizmo.center + Vec2::Y * 40.;
+        let to = from + Vec2::Y * 20.;
+        assert!(gizmo.hit(from) == Some(Handle::Rotate(0)));
+        let drag = TransformDrag::new(tab, gizmo, Handle::Rotate(0), from).unwrap();
+        let mut document = tab.document.clone();
+        drag.apply(&mut document, to, true);
+        let transform = document.nodes[0].transform;
+        assert!((transform.rotation_degrees[0] - 15.).abs() < 0.001);
+        assert_eq!(transform.translation, pivot.to_array());
     }
 }

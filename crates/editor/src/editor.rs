@@ -1,4 +1,5 @@
 mod browser;
+pub(crate) mod deletion;
 mod lifecycle;
 mod player;
 mod tab;
@@ -23,6 +24,7 @@ use crate::{
     project_manager::Project,
     project_manifest::Manifest,
 };
+use deletion::BrowserDeletion;
 use player::PreviewProcess;
 
 pub use browser::Browser;
@@ -92,6 +94,7 @@ pub struct Editor {
     play: Option<PreviewProcess>,
     player: PathBuf,
     scanner: Scanner,
+    pub(crate) deletion: BrowserDeletion,
 }
 
 impl Editor {
@@ -159,6 +162,7 @@ impl Editor {
             play: None,
             player,
             scanner,
+            deletion: BrowserDeletion::default(),
         };
         editor.create();
         Ok(editor)

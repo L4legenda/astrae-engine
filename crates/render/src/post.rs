@@ -39,6 +39,7 @@ pub(crate) struct PostProcessor {
     extract_pipeline: wgpu::RenderPipeline,
     ssao_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
+    composite_over_pipeline: wgpu::RenderPipeline,
     fallback_ao: wgpu::TextureView,
     _fallback_black: wgpu::Texture,
     fallback_black: wgpu::TextureView,
@@ -101,7 +102,10 @@ impl PostProcessor {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = |label: &str, entry: &str, target: wgpu::TextureFormat| {
+        let pipeline = |label: &str,
+                        entry: &str,
+                        target: wgpu::TextureFormat,
+                        blend: Option<wgpu::BlendState>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&pipeline_layout),
@@ -124,7 +128,7 @@ impl PostProcessor {
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: target,
-                        blend: None,
+                        blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -132,9 +136,15 @@ impl PostProcessor {
                 cache: None,
             })
         };
-        let extract_pipeline = pipeline("PBR bloom extract", "fs_extract", HDR_FORMAT);
-        let ssao_pipeline = pipeline("PBR SSAO", "fs_ssao", AO_FORMAT);
-        let composite_pipeline = pipeline("PBR composite", "fs_composite", format);
+        let extract_pipeline = pipeline("PBR bloom extract", "fs_extract", HDR_FORMAT, None);
+        let ssao_pipeline = pipeline("PBR SSAO", "fs_ssao", AO_FORMAT, None);
+        let composite_pipeline = pipeline("PBR composite", "fs_composite", format, None);
+        let composite_over_pipeline = pipeline(
+            "PBR composite over target",
+            "fs_composite",
+            format,
+            Some(wgpu::BlendState::ALPHA_BLENDING),
+        );
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("PBR post uniform"),
             size: size_of::<PostUniform>() as u64,
@@ -208,6 +218,7 @@ impl PostProcessor {
             extract_pipeline,
             ssao_pipeline,
             composite_pipeline,
+            composite_over_pipeline,
             fallback_ao,
             _fallback_black: fallback_black,
             fallback_black: fallback_black_view,
@@ -364,7 +375,11 @@ impl PostProcessor {
             post.tint[0].max(0.0),
             post.tint[1].max(0.0),
             post.tint[2].max(0.0),
-            0.0,
+            if post.transparent_background {
+                1.0
+            } else {
+                0.0
+            },
         ];
         let effects = [
             post.ao_strength.clamp(0.0, 1.0),
@@ -456,6 +471,7 @@ impl PostProcessor {
             depth,
             ao_view,
         );
+        let transparent = post.transparent_background;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("PBR composite pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -463,7 +479,11 @@ impl PostProcessor {
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    load: if transparent {
+                        wgpu::LoadOp::Load
+                    } else {
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
+                    },
                     store: wgpu::StoreOp::Store,
                 },
             })],
@@ -471,7 +491,11 @@ impl PostProcessor {
             timestamp_writes: None,
             ..Default::default()
         });
-        pass.set_pipeline(&self.composite_pipeline);
+        pass.set_pipeline(if transparent {
+            &self.composite_over_pipeline
+        } else {
+            &self.composite_pipeline
+        });
         pass.set_bind_group(0, &composite_group, &[]);
         pass.draw(0..3, 0..1);
         let _ = self.format;

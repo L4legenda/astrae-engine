@@ -133,6 +133,7 @@ impl Room {
                 .iter()
                 .map(|solid| solid.object(assets))
                 .collect(),
+            pbr: None,
         };
         let mut runtime = Runtime::new(scene, assets);
         let door_object = self.door.body.object(assets);

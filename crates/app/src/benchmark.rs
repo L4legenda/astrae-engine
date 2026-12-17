@@ -246,6 +246,7 @@ fn mixed_scene(template: &Scene, count: usize) -> Scene {
         camera: template.camera,
         light: template.light,
         objects,
+        pbr: None,
     }
 }
 

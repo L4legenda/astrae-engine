@@ -63,6 +63,33 @@ pub(super) fn shortcuts(
     if ctx.text_edit_focused() {
         return;
     }
+    if editor.browser.visible && editor.browser.hovered_inside {
+        if mods.ctrl
+            && !mods.shift
+            && editor.can_restore_deleted_file()
+            && ctrl(Key::Z)
+        {
+            let result = editor.restore_last_deleted_file();
+            editor.report(result);
+            return;
+        }
+        if let Some(path) = editor
+            .browser
+            .hovered
+            .clone()
+            .or_else(|| editor.browser.selected.clone())
+            && editor
+                .browser
+                .entries
+                .iter()
+                .any(|entry| entry.path == path && !entry.directory)
+            && clicked(Key::Delete)
+        {
+            let result = editor.request_delete_file(&path);
+            editor.report(result);
+            return;
+        }
+    }
     if editor.active_tab().is_some() && ctrl(Key::W) {
         view.finish_editing(editor);
         editor.ask_close(editor.active);

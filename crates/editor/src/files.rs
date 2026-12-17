@@ -11,6 +11,7 @@ use astrae_assets::{
 use bevy_scene_format::Revision;
 
 pub mod transfer;
+pub mod trash;
 
 #[derive(Clone)]
 pub struct Entry {
