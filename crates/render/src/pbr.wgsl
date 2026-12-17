@@ -9,17 +9,20 @@ struct Camera {
     clip_plane: vec4<f32>,
     // x = environment intensity, y = environment rotation (radians)
     environment: vec4<f32>,
+    inverse_view_projection: mat4x4<f32>,
 };
 
 struct Light {
     // xyz = position, w = range (point/spot)
     position_range: vec4<f32>,
-    // xyz = direction (for directional lights, the direction the light travels), w = kind (0 directional, 1 point, -1 unused)
+    // xyz = emission direction, w = type (0 directional, 1 point, 2 spot, 3 rect, -1 unused)
     direction_kind: vec4<f32>,
     // rgb = colour, w = intensity
     color_intensity: vec4<f32>,
-    // x = first shadow-map layer of this light (6 faces) or -1 when it casts no shadows
+    // x = shadow-map index, y/z = inner/outer cone cosines for a spotlight
     shadow: vec4<f32>,
+    half_width: vec4<f32>,
+    half_height: vec4<f32>,
 };
 
 struct Lights {
@@ -44,6 +47,29 @@ struct Material {
 @group(0) @binding(6) var<uniform> directional_shadow: mat4x4<f32>;
 @group(0) @binding(7) var environment_map: texture_cube<f32>;
 @group(0) @binding(8) var environment_sampler: sampler;
+
+struct SkyVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_sky(@builtin(vertex_index) vertex: u32) -> SkyVertex {
+    let point = array<vec2<f32>, 3>(vec2<f32>(-1., -1.), vec2<f32>(3., -1.), vec2<f32>(-1., 3.))[vertex];
+    return SkyVertex(vec4<f32>(point, 1., 1.), point);
+}
+
+@fragment
+fn fs_sky(input: SkyVertex) -> @location(0) vec4<f32> {
+    let near = camera.inverse_view_projection * vec4<f32>(input.ndc, 0., 1.);
+    let far = camera.inverse_view_projection * vec4<f32>(input.ndc, 0.998, 1.);
+    let direction = normalize(far.xyz / far.w - near.xyz / near.w);
+    let sine = sin(camera.environment.y);
+    let cosine = cos(camera.environment.y);
+    let rotated = vec3<f32>(direction.x * cosine + direction.z * sine, direction.y, -direction.x * sine + direction.z * cosine);
+    let color = textureSampleLevel(environment_map, environment_sampler, rotated, 0.).rgb;
+    return vec4<f32>(color * camera.environment.x, 1.);
+}
 
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var material_sampler: sampler;
@@ -378,44 +404,57 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         if (kind < 0.0) {
             continue;
         }
-        var l: vec3<f32>;
-        var radiance: vec3<f32>;
-        if (kind < 0.5) {
-            l = normalize(-light.direction_kind.xyz);
-            radiance = light.color_intensity.rgb * light.color_intensity.w;
-            radiance *= directional_shadow_visibility(input.world_position, light.shadow.x);
-        } else {
-            let offset = light.position_range.xyz - input.world_position;
-            let distance = length(offset);
-            let range = light.position_range.w;
-            if (distance >= range) {
+        let rect = kind > 2.5;
+        let sample_count = select(1u, 4u, rect);
+        for (var sample_index = 0u; sample_index < sample_count; sample_index += 1u) {
+            var l: vec3<f32>;
+            var radiance = light.color_intensity.rgb * light.color_intensity.w;
+            if (kind < 0.5) {
+                l = normalize(-light.direction_kind.xyz);
+                radiance *= directional_shadow_visibility(input.world_position, light.shadow.x);
+            } else {
+                var emitter = light.position_range.xyz;
+                if (rect) {
+                    // Two-point Gaussian quadrature along each dimension of the emitter.
+                    let u = select(-0.5773503, 0.5773503, (sample_index & 1u) != 0u);
+                    let v = select(-0.5773503, 0.5773503, (sample_index & 2u) != 0u);
+                    emitter += u * light.half_width.xyz + v * light.half_height.xyz;
+                }
+                let offset = emitter - input.world_position;
+                let distance = length(offset);
+                let range = light.position_range.w;
+                if (distance >= range) {
+                    continue;
+                }
+                l = offset / max(distance, 1e-5);
+                let falloff = clamp(1.0 - pow(distance / max(range, 1e-4), 4.0), 0.0, 1.0);
+                radiance *= falloff * falloff / (distance * distance + 0.25);
+                if (rect) {
+                    radiance *= max(dot(-l, light.direction_kind.xyz), 0.0) * 0.25;
+                } else {
+                    if (kind > 1.5) {
+                        let angle = dot(-l, light.direction_kind.xyz);
+                        let cone = (angle - light.shadow.z) / max(light.shadow.y - light.shadow.z, 1e-5);
+                        radiance *= smoothstep(0.0, 1.0, cone);
+                    }
+                    radiance *= point_shadow(light.position_range.xyz, light.shadow.x, range, input.world_position);
+                }
+            }
+            let n_dot_l = max(dot(n, l), 0.0);
+            if (n_dot_l <= 0.0) {
                 continue;
             }
-            l = offset / max(distance, 1e-5);
-            let falloff = clamp(1.0 - pow(distance / max(range, 1e-4), 4.0), 0.0, 1.0);
-            radiance = light.color_intensity.rgb * light.color_intensity.w * falloff * falloff
-                / (distance * distance + 0.25);
-            radiance *= point_shadow(
-                light.position_range.xyz,
-                light.shadow.x,
-                range,
-                input.world_position,
-            );
+            let h = normalize(v + l);
+            let n_dot_v = max(dot(n, v), 1e-4);
+            let n_dot_h = max(dot(n, h), 0.0);
+            let h_dot_v = max(dot(h, v), 0.0);
+            let distribution = distribution_ggx(n_dot_h, roughness);
+            let geometry = geometry_smith(n_dot_v, n_dot_l, roughness);
+            let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - h_dot_v, 5.0);
+            let specular = distribution * geometry * fresnel / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+            let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
+            color += (kd * diffuse_color / PI + specular) * radiance * n_dot_l;
         }
-        let n_dot_l = max(dot(n, l), 0.0);
-        if (n_dot_l <= 0.0) {
-            continue;
-        }
-        let h = normalize(v + l);
-        let n_dot_v = max(dot(n, v), 1e-4);
-        let n_dot_h = max(dot(n, h), 0.0);
-        let h_dot_v = max(dot(h, v), 0.0);
-        let distribution = distribution_ggx(n_dot_h, roughness);
-        let geometry = geometry_smith(n_dot_v, n_dot_l, roughness);
-        let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - h_dot_v, 5.0);
-        let specular = distribution * geometry * fresnel / max(4.0 * n_dot_v * n_dot_l, 1e-4);
-        let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
-        color += (kd * diffuse_color / PI + specular) * radiance * n_dot_l;
     }
     color += emissive;
     // Optional image-based lighting from an installed environment cubemap.

@@ -22,10 +22,13 @@ pub struct SceneMaterials {
     lights: Vec<Light>,
     environment_map: Option<PathBuf>,
     environment_error: Option<String>,
+    background_requested: bool,
 }
 
 impl SceneMaterials {
     pub fn prepare(&mut self, assets: &mut Assets, frame: &Frame, lighting: &Lighting) {
+        self.background_requested =
+            lighting.environment.background && lighting.environment.map.is_some();
         if !lighting.needs_pbr()
             && !frame
                 .objects
@@ -110,7 +113,7 @@ impl SceneMaterials {
     }
 
     pub fn active(&self) -> bool {
-        !self.objects.is_empty()
+        !self.objects.is_empty() || self.background_requested
     }
 
     pub fn translate(&mut self, offset: Vec3) {
@@ -136,6 +139,7 @@ impl SceneMaterials {
         format: wgpu::TextureFormat,
         eye: Vec3,
         clear: wgpu::Color,
+        show_background: bool,
     ) -> Result<()> {
         let renderer = self
             .renderer
@@ -180,6 +184,25 @@ impl SceneMaterials {
                 LightKind::Point => {
                     Light::point(world.position, color, source.intensity, source.range)
                 }
+                LightKind::Spot => Light::spot(
+                    world.position,
+                    world.direction,
+                    color,
+                    source.intensity,
+                    source.range,
+                    [source.inner_angle_degrees, source.outer_angle_degrees],
+                ),
+                LightKind::Rect => Light::rect(
+                    world.position,
+                    world.direction,
+                    color,
+                    source.intensity,
+                    source.range,
+                    [
+                        world.right * source.width * 0.5,
+                        world.up * source.height * 0.5,
+                    ],
+                ),
             };
             if source.shadows {
                 light.with_shadows()
@@ -203,7 +226,9 @@ impl SceneMaterials {
             &PbrFrame {
                 view_projection: frame.view_projection,
                 camera_position: eye,
-                ambient: [environment.ambient; 3],
+                ambient: environment
+                    .ambient_color
+                    .map(|channel| channel * environment.ambient),
                 clear,
                 lights: &self.lights,
                 objects: &objects,
@@ -222,6 +247,10 @@ impl SceneMaterials {
                     },
                     environment.rotation_degrees.to_radians(),
                 ],
+                environment_background: show_background
+                    && environment.background
+                    && environment.map.is_some()
+                    && self.environment_error.is_none(),
             },
         )
     }

@@ -128,6 +128,61 @@ fn folder_drop(response: &egui::Response, folder: &Path, action: &mut Option<Act
     hovered
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_file_on_a_folder_moves_it() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().join("assets");
+        std::fs::create_dir_all(root.join("Archive")).unwrap();
+        std::fs::write(root.join("notes.txt"), b"test asset").unwrap();
+        let mut editor = Editor::new(project.path(), PathBuf::new()).unwrap();
+        let ctx = egui::Context::default();
+        let position = pos2(24., 24.);
+        let frame = |pressed, action: &mut Option<Action>| {
+            let events = vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 240.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.interact(
+                        Rect::from_min_size(egui::Pos2::ZERO, vec2(112., 48.)),
+                        ui.id().with("folder"),
+                        Sense::click(),
+                    );
+                    folder_drop(&response, Path::new("Archive"), action);
+                },
+            );
+        };
+        let mut action = None;
+        frame(true, &mut action);
+        assert!(action.is_none());
+        egui::DragAndDrop::set_payload(&ctx, PathBuf::from("notes.txt"));
+        frame(false, &mut action);
+        let action = action.expect("folder drop should produce an action");
+        assert!(matches!(action, Action::DropIn(..)));
+        action.apply(&mut editor, &View::default());
+        assert!(!root.join("notes.txt").exists());
+        assert_eq!(
+            std::fs::read(root.join("Archive/notes.txt")).unwrap(),
+            b"test asset"
+        );
+    }
+}
+
 impl Drawer {
     pub fn show(&mut self, ui: &mut Ui, editor: &mut Editor, view: &View) {
         let rect = ui.max_rect();

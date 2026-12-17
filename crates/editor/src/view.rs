@@ -246,6 +246,54 @@ mod tests {
     };
 
     #[test]
+    fn each_scene_tab_retains_its_free_camera() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("assets")).unwrap();
+        let mut editor = Editor::new(project.path(), Default::default()).unwrap();
+        let mut view = View::default();
+        let scene = crate::preview::PreviewScene::default();
+        let ctx = egui::Context::default();
+        let draw = |view: &mut View, editor: &mut Editor| {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    view.show(
+                        ui,
+                        editor,
+                        ViewportContent {
+                            scene: &scene,
+                            viewport: None,
+                            camera: None,
+                            placement: None,
+                        },
+                        None,
+                        &SceneInput::default(),
+                        false,
+                    );
+                },
+            );
+        };
+        draw(&mut view, &mut editor);
+        let first = editor.active;
+        view.free.pivot = Vec3::new(10., 1., 2.);
+        draw(&mut view, &mut editor);
+        editor.create();
+        draw(&mut view, &mut editor);
+        let second = editor.active;
+        view.free.pivot = Vec3::new(-4., 3., 9.);
+        draw(&mut view, &mut editor);
+        editor.activate(first);
+        draw(&mut view, &mut editor);
+        assert_eq!(view.camera().pivot, Vec3::new(10., 1., 2.));
+        editor.activate(second);
+        draw(&mut view, &mut editor);
+        assert_eq!(view.camera().pivot, Vec3::new(-4., 3., 9.));
+    }
+
+    #[test]
     fn viewport_camera_rotates_only_during_a_right_drag_started_inside() {
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir(project.path().join("assets")).unwrap();

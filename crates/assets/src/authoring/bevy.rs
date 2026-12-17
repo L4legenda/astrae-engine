@@ -5,13 +5,15 @@ use std::{
 };
 
 use crate::{
-    Assets, DirectionalLight, Transform,
-    authoring::{Document, Node, aim_camera, aim_direction, decompose_pose, matrix, resolve_asset},
+    Assets, Transform,
+    authoring::{Document, Node, decompose_pose, native, resolve_asset},
     files::{destination, is_model},
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3};
 use serde_json::Value;
+
+mod linked_import;
 
 pub fn copy_scene(source: &Path, target: &Path) -> Result<(Document, Vec<String>)> {
     let source = source.canonicalize()?;
@@ -29,6 +31,9 @@ pub fn copy_scene(source: &Path, target: &Path) -> Result<(Document, Vec<String>
         "выберите проект Astrae отдельно от исходного проекта"
     );
     let bytes = fs::read(&source)?;
+    if let Ok(scene) = bevy_scene_format::Scene::from_slice(&bytes) {
+        return linked_import::copy(scene, &source, root, target);
+    }
     let data: Value =
         serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))?;
     project_scene(&data, root, Some(target))
@@ -57,22 +62,8 @@ fn project_scene(
             .as_array()
             .context("ожидался список entities")?
     } else {
-        for field in ["nodes", "lighting", "lights"] {
-            if data.get(field).is_some() && !data[field].is_null() {
-                warnings.push(format!("{field}: данные прежнего редактора пропущены"));
-            }
-        }
-        let camera = data["scene"]["cameras"]
-            .as_array()
-            .and_then(|list| list.first());
-        if let Some(c) = camera {
-            set_camera(
-                &mut scene,
-                &c["placement"]["pose"],
-                &c["projection"],
-                &c["placement"]["lens"],
-                &mut warnings,
-            );
+        if data.get("nodes").is_some_and(|nodes| !nodes.is_null()) {
+            warnings.push("nodes: данные прежнего редактора пропущены".into());
         }
         data["models"]
             .as_array()
@@ -90,8 +81,6 @@ fn project_scene(
         );
     }
     let mut importer = ModelImporter::new(root, target);
-    let mut camera_seen = false;
-    let mut light_seen = false;
     for (i, entry) in entries.iter().enumerate() {
         let id = i as u64 + 1;
         let reference = if modern {
@@ -123,13 +112,29 @@ fn project_scene(
             if entry["parent"].is_string() && node.parent.is_none() {
                 warnings.push(format!("{name}: родитель отсутствует"));
             }
-            ModernComponents {
-                scene: &mut scene,
-                warnings: &mut warnings,
-                camera_seen: &mut camera_seen,
-                light_seen: &mut light_seen,
+            let components = &entry["components"];
+            node.camera = native::import_camera(&components["camera"]);
+            node.light = native::import_light(&components["light"]);
+            if components["light"]["enabled"] == false {
+                node.visible = false;
             }
-            .apply(entry, &name, pose, node.parent.is_none());
+            if !components["camera"].is_null() && node.camera.is_none() {
+                warnings.push(format!("{name}: проекция камеры не поддерживается"));
+            }
+            if !components["light"].is_null() && node.light.is_none() {
+                warnings.push(format!("{name}: тип источника света не поддерживается"));
+            }
+            if !entry["instance"].is_null() {
+                warnings.push(format!("{name}: ссылка на вложенную сцену пропущена"));
+            }
+            if let Some(components) = components.as_object() {
+                for key in components
+                    .keys()
+                    .filter(|key| *key != "camera" && *key != "light")
+                {
+                    warnings.push(format!("{name}: компонент {key} пропущен"));
+                }
+            }
         }
         let Some(transform) = parse_pose(pose) else {
             warnings.push(format!(
@@ -142,10 +147,7 @@ fn project_scene(
         node.transform = transform;
         if let Some(reference) = reference {
             match importer.import(Path::new(reference)) {
-                Ok(path) => {
-                    node.mesh = Some(path);
-                    warnings.push(format!("{name}: применён одноцветный материал Astrae"));
-                }
+                Ok(path) => node.mesh = Some(path),
                 Err(error) => warnings.push(format!("{name}: {error:#}")),
             }
         } else if modern && entry["model"].is_string() {
@@ -153,12 +155,66 @@ fn project_scene(
         }
         scene.nodes.push(node);
     }
-    if modern
-        && data["settings"]
-            .as_object()
-            .is_some_and(|settings| !settings.is_empty())
-    {
-        warnings.push("Настройки окружения и расширения Bevy пропущены".into());
+    if !modern {
+        for camera in data["scene"]["cameras"].as_array().into_iter().flatten() {
+            let placement = &camera["placement"];
+            let Some(lens) = native::import_camera(&serde_json::json!({
+                "projection": camera["projection"], "lens": placement["lens"]
+            })) else {
+                warnings.push("Проекция камеры не поддерживается".into());
+                continue;
+            };
+            let Some(transform) = parse_pose(&placement["pose"]) else {
+                warnings.push("Не удалось перенести позу камеры".into());
+                continue;
+            };
+            let mut node = Node::new(
+                scene.nodes.len() as u64 + 1,
+                camera["label"].as_str().unwrap_or("Камера").into(),
+                None,
+            );
+            node.transform = transform;
+            node.camera = Some(lens);
+            scene.nodes.push(node);
+        }
+        for light in data["lights"].as_array().into_iter().flatten() {
+            let Some(settings) = native::import_light(light) else {
+                warnings.push("Тип источника света не поддерживается".into());
+                continue;
+            };
+            let Some(transform) = parse_pose(&light["pose"]) else {
+                warnings.push("Не удалось перенести позу источника света".into());
+                continue;
+            };
+            let mut node = Node::new(
+                scene.nodes.len() as u64 + 1,
+                light["name"].as_str().unwrap_or("Свет").into(),
+                None,
+            );
+            node.transform = transform;
+            node.visible = light["enabled"] != false;
+            node.light = Some(settings);
+            scene.nodes.push(node);
+        }
+    }
+    scene.play_camera = scene
+        .nodes
+        .iter()
+        .find(|node| node.camera.is_some())
+        .map(|node| node.id);
+    let environment = if modern {
+        &data["settings"]["environment"]
+    } else {
+        &data["lighting"]
+    };
+    if let Some(mut settings) = native::import_environment(environment) {
+        if let Some(map) = settings.map.take() {
+            match importer.copy(&map) {
+                Ok(path) => settings.map = Some(path),
+                Err(error) => warnings.push(format!("HDRI {}: {error:#}", map.display())),
+            }
+        }
+        scene.environment = settings;
     }
     scene.bytes()?;
     Ok((scene, warnings))
@@ -183,6 +239,14 @@ impl<'a> ModelImporter<'a> {
 
     fn import(&mut self, relative: &Path) -> Result<PathBuf> {
         ensure!(is_model(relative), "Astrae импортирует модели GLB и FBX");
+        if self.target.is_some() {
+            self.sample
+                .load_mesh(&resolve_asset(self.root, relative)?)?;
+        }
+        self.copy(relative)
+    }
+
+    fn copy(&mut self, relative: &Path) -> Result<PathBuf> {
         let input = resolve_asset(self.root, relative)?;
         let Some(target) = self.target else {
             return Ok(relative.to_owned());
@@ -190,7 +254,6 @@ impl<'a> ModelImporter<'a> {
         if let Some(path) = self.copied.get(&input) {
             return Ok(path.clone());
         }
-        self.sample.load_mesh(&input)?;
         let leaf = relative.file_name().context("пустое имя ресурса")?;
         let folder = target.join("imported");
         fs::create_dir_all(&folder)?;
@@ -218,63 +281,6 @@ impl<'a> ModelImporter<'a> {
     }
 }
 
-struct ModernComponents<'a> {
-    scene: &'a mut Document,
-    warnings: &'a mut Vec<String>,
-    camera_seen: &'a mut bool,
-    light_seen: &'a mut bool,
-}
-
-impl ModernComponents<'_> {
-    fn apply(&mut self, entry: &Value, name: &str, pose: &Value, parented: bool) {
-        let camera = &entry["components"]["camera"];
-        if !camera.is_null() && !*self.camera_seen && parented {
-            *self.camera_seen = set_camera(
-                self.scene,
-                pose,
-                &camera["projection"],
-                &camera["lens"],
-                self.warnings,
-            );
-        } else if !camera.is_null() {
-            self.warnings.push(format!(
-                "{name}: дополнительная или вложенная камера пропущена"
-            ));
-        }
-        let light = &entry["components"]["light"];
-        if !light.is_null() {
-            if light["kind"] == "directional" && parented && !*self.light_seen {
-                if let Some(transform) = parse_pose(pose) {
-                    let direction = aim_direction(matrix(transform));
-                    let color =
-                        array(&light["color"], [1., 1., 1.]).map(|value| value.clamp(0., 1.));
-                    self.scene.light = DirectionalLight {
-                        direction: direction.into(),
-                        color,
-                    };
-                    *self.light_seen = true;
-                }
-            } else {
-                self.warnings
-                    .push(format!("{name}: источник света пропущен"));
-            }
-        }
-        if !entry["instance"].is_null() {
-            self.warnings
-                .push(format!("{name}: ссылка на вложенную сцену пропущена"));
-        }
-        if let Some(components) = entry["components"].as_object() {
-            for key in components
-                .keys()
-                .filter(|key| *key != "camera" && *key != "light")
-            {
-                self.warnings
-                    .push(format!("{name}: компонент {key} пропущен"));
-            }
-        }
-    }
-}
-
 fn array<const N: usize>(value: &Value, default: [f32; N]) -> [f32; N]
 where
     [f32; N]: serde::de::DeserializeOwned,
@@ -299,26 +305,4 @@ fn parse_pose(pose: &Value) -> Option<Transform> {
     let scale = Vec3::new(x, y, z);
     let (transform, _) = decompose_pose(translation, rotation, scale, true);
     Some(transform)
-}
-
-fn set_camera(
-    scene: &mut Document,
-    pose: &Value,
-    projection: &Value,
-    lens: &Value,
-    warnings: &mut Vec<String>,
-) -> bool {
-    if projection.as_str().is_some_and(|p| p != "perspective") {
-        warnings.push("Ортографическая камера заменена камерой по умолчанию".into());
-        return false;
-    }
-    let Some(transform) = parse_pose(pose) else {
-        warnings.push("Не удалось перенести позу камеры".into());
-        return false;
-    };
-    aim_camera(&mut scene.camera, matrix(transform));
-    if let Some(fov) = lens.as_f64() {
-        scene.camera.fov_degrees = (fov as f32).clamp(2., 178.);
-    }
-    true
 }

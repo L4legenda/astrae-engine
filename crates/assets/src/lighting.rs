@@ -14,26 +14,29 @@ use crate::authoring::{Document, aim_direction, relative_asset, resolve_asset_re
 pub enum LightKind {
     Directional,
     Point,
+    Spot,
+    Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct SceneLight {
     pub kind: LightKind,
     pub color: [f32; 3],
     pub intensity: f32,
     pub range: f32,
     pub shadows: bool,
+    pub inner_angle_degrees: f32,
+    pub outer_angle_degrees: f32,
+    pub width: f32,
+    pub height: f32,
 }
 
 impl SceneLight {
     pub fn new(kind: LightKind) -> Self {
         Self {
             kind,
-            color: [1.; 3],
-            intensity: 3.,
-            range: 12.,
-            shadows: false,
+            ..Self::default()
         }
     }
 
@@ -41,10 +44,30 @@ impl SceneLight {
         ensure!(
             self.color.iter().all(|value| (0. ..=1.).contains(value))
                 && (0. ..=100_000.).contains(&self.intensity)
-                && (0.01..=10_000.).contains(&self.range),
+                && (0.01..=10_000.).contains(&self.range)
+                && (0. ..=self.outer_angle_degrees).contains(&self.inner_angle_degrees)
+                && (0.1..=89.).contains(&self.outer_angle_degrees)
+                && (0.01..=1000.).contains(&self.width)
+                && (0.01..=1000.).contains(&self.height),
             "invalid scene light"
         );
         Ok(())
+    }
+}
+
+impl Default for SceneLight {
+    fn default() -> Self {
+        Self {
+            kind: LightKind::Point,
+            color: [1.; 3],
+            intensity: 3.,
+            range: 12.,
+            shadows: false,
+            inner_angle_degrees: 20.,
+            outer_angle_degrees: 35.,
+            width: 1.,
+            height: 1.,
+        }
     }
 }
 
@@ -54,10 +77,12 @@ pub struct Environment {
     pub map: Option<PathBuf>,
     pub map_uid: Option<String>,
     pub ambient: f32,
+    pub ambient_color: [f32; 3],
     /// Exposure in EV.
     pub exposure: f32,
     pub intensity: f32,
     pub rotation_degrees: f32,
+    pub background: bool,
 }
 
 impl Default for Environment {
@@ -66,9 +91,11 @@ impl Default for Environment {
             map: None,
             map_uid: None,
             ambient: 0.35,
+            ambient_color: [1.; 3],
             exposure: 0.,
             intensity: 1.,
             rotation_degrees: 0.,
+            background: false,
         }
     }
 }
@@ -78,6 +105,10 @@ impl Environment {
         ensure!(
             self.map.as_deref().is_none_or(relative_asset)
                 && (0. ..=8.).contains(&self.ambient)
+                && self
+                    .ambient_color
+                    .iter()
+                    .all(|value| (0. ..=1.).contains(value))
                 && (-12. ..=12.).contains(&self.exposure)
                 && (0. ..=32.).contains(&self.intensity)
                 && self.rotation_degrees.is_finite(),
@@ -92,6 +123,8 @@ pub struct WorldLight {
     pub id: u64,
     pub position: Vec3,
     pub direction: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
     pub light: SceneLight,
 }
 
@@ -106,6 +139,7 @@ impl Lighting {
         let env = &self.environment;
         env.map.is_some()
             || env.ambient != Environment::default().ambient
+            || env.ambient_color != [1.; 3]
             || env.exposure != 0.
             || !self.lights.is_empty()
     }
@@ -124,6 +158,8 @@ impl Document {
                     light,
                     position: pose.w_axis.truncate(),
                     direction: aim_direction(pose),
+                    right: pose.x_axis.truncate().normalize_or_zero(),
+                    up: pose.y_axis.truncate().normalize_or_zero(),
                 })
             })
             .collect();

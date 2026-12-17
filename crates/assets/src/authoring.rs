@@ -389,6 +389,9 @@ impl Document {
     /// both the current path hint and the stable UID.
     pub fn bind_assets(&mut self, root: &Path) -> Result<()> {
         let index = crate::registry::index(root)?;
+        if let Some(source) = &mut self.native {
+            source.bind_assets(&index);
+        }
         if let Some(map) = &mut self.environment.map {
             let mut path = path_string(map);
             index.read_ref(&mut path, &mut self.environment.map_uid);

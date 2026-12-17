@@ -3,7 +3,7 @@
 //! Unlike the simple flat-colour [`Renderer`](crate::Renderer) used by the
 //! editor and benchmarks, this renderer consumes the model assets from
 //! `astrae_assets::model` and supports PBR materials, textures, multiple
-//! directional/point lights, alpha blending and GPU skinning.
+//! directional, point, spot and rectangular lights, alpha blending and GPU skinning.
 
 use std::{collections::HashMap, io::Read};
 
@@ -28,23 +28,25 @@ const DIRECTIONAL_SHADOW_LAYER: usize = MAX_SHADOW_LIGHTS * SHADOW_FACES;
 const SHADOW_MAP_SIZE: u32 = 512;
 const JOINT_CAPACITY: usize = 8192;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LightKind {
     Directional,
     Point,
+    Spot { inner_cos: f32, outer_cos: f32 },
+    Rect { half_width: Vec3, half_height: Vec3 },
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Light {
     pub kind: LightKind,
     pub position: Vec3,
-    /// For directional lights: the direction the light travels.
+    /// The direction the light travels for directional, spot and rectangular lights.
     pub direction: Vec3,
     pub color: Vec3,
     pub intensity: f32,
-    /// Point light cutoff distance; ignored for directional lights.
+    /// Local light cutoff distance.
     pub range: f32,
-    /// Point lights with this flag get a cube shadow map (up to four lights).
+    /// Point and spot lights with this flag get a cube shadow map.
     pub shadows: bool,
 }
 
@@ -70,6 +72,44 @@ impl Light {
             intensity,
             range,
             shadows: false,
+        }
+    }
+
+    pub fn spot(
+        position: Vec3,
+        direction: Vec3,
+        color: Vec3,
+        intensity: f32,
+        range: f32,
+        angles: [f32; 2],
+    ) -> Self {
+        let [inner_cos, outer_cos] = angles.map(|angle| angle.to_radians().cos());
+        Self {
+            kind: LightKind::Spot {
+                inner_cos,
+                outer_cos,
+            },
+            direction: direction.normalize_or_zero(),
+            ..Self::point(position, color, intensity, range)
+        }
+    }
+
+    pub fn rect(
+        position: Vec3,
+        direction: Vec3,
+        color: Vec3,
+        intensity: f32,
+        range: f32,
+        axes: [Vec3; 2],
+    ) -> Self {
+        let [half_width, half_height] = axes;
+        Self {
+            kind: LightKind::Rect {
+                half_width,
+                half_height,
+            },
+            direction: direction.normalize_or_zero(),
+            ..Self::point(position, color, intensity, range)
         }
     }
 
@@ -231,6 +271,7 @@ pub struct PbrFrame<'a> {
     /// The cubemap itself is installed with
     /// [`PbrRenderer::set_environment_cubemap`].
     pub environment: [f32; 2],
+    pub environment_background: bool,
 }
 
 #[repr(C)]
@@ -242,6 +283,7 @@ struct CameraUniform {
     viewport: [f32; 4],
     clip_plane: [f32; 4],
     environment: [f32; 4],
+    inverse_view_projection: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -251,6 +293,8 @@ struct LightSlot {
     direction_kind: [f32; 4],
     color_intensity: [f32; 4],
     shadow: [f32; 4],
+    half_width: [f32; 4],
+    half_height: [f32; 4],
 }
 
 #[repr(C)]
@@ -368,6 +412,7 @@ pub struct PbrRenderer {
     environment_texture: wgpu::Texture,
     environment_view: wgpu::TextureView,
     environment_sampler: wgpu::Sampler,
+    sky_pipeline: wgpu::RenderPipeline,
     instances: wgpu::Buffer,
     post: PostProcessor,
     depth: wgpu::TextureView,
@@ -937,6 +982,38 @@ impl PbrRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let sky_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("PBR sky layout"),
+            bind_group_layouts: &[Some(&frame_layout)],
+            immediate_size: 0,
+        });
+        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("PBR sky"),
+            layout: Some(&sky_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sky"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sky"),
+                targets: &[Some(HDR_FORMAT.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
         Self {
             pipelines,
             reflection_pipelines,
@@ -964,6 +1041,7 @@ impl PbrRenderer {
             environment_texture,
             environment_view,
             environment_sampler,
+            sky_pipeline,
             instances,
             post: PostProcessor::new(gpu, format),
             depth: super::buffers::depth_view(device, width, height),
@@ -1440,6 +1518,7 @@ impl PbrRenderer {
             viewport: [size[0] as f32, size[1] as f32, 1.0, frame.time],
             clip_plane: frame.clip_plane,
             environment: [frame.environment[0], frame.environment[1], 0.0, 0.0],
+            inverse_view_projection: Mat4::IDENTITY.to_cols_array_2d(),
         };
         gpu.queue.write_buffer(
             &self.reflection_camera_buffer,
@@ -1639,6 +1718,11 @@ impl PbrRenderer {
             viewport: [frame.viewport[0], frame.viewport[1], 0.0, frame.time],
             clip_plane: [0.0, 0.0, 0.0, 1.0],
             environment: [frame.environment[0], frame.environment[1], 0.0, 0.0],
+            inverse_view_projection: if frame.environment_background {
+                frame.view_projection.inverse().to_cols_array_2d()
+            } else {
+                Mat4::IDENTITY.to_cols_array_2d()
+            },
         };
         gpu.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera));
@@ -1691,7 +1775,7 @@ impl PbrRenderer {
         });
         let mut shadow_lights: Vec<(usize, Light)> = Vec::new();
         for (index, light) in frame.lights.iter().take(MAX_LIGHTS).enumerate() {
-            if light.kind == LightKind::Point
+            if matches!(light.kind, LightKind::Point | LightKind::Spot { .. })
                 && light.shadows
                 && light.range > 0.0
                 && shadow_lights.len() < MAX_SHADOW_LIGHTS
@@ -1721,25 +1805,45 @@ impl PbrRenderer {
             direction_kind: [0.0, 0.0, 0.0, -1.0],
             color_intensity: [0.0; 4],
             shadow: [-1.0, 0.0, 0.0, 0.0],
+            half_width: [0.; 4],
+            half_height: [0.; 4],
         }; MAX_LIGHTS];
         for (index, (slot, light)) in lights
             .iter_mut()
             .zip(frame.lights.iter().take(MAX_LIGHTS))
             .enumerate()
         {
-            let (position, direction, kind) = match light.kind {
-                LightKind::Directional => (
-                    [0.0; 3],
-                    light.direction.normalize_or_zero().to_array(),
-                    0.0,
-                ),
-                LightKind::Point => (light.position.to_array(), [0.0; 3], 1.0),
+            let mut shadow = [shadow_bases[index], 0., 0., 0.];
+            let mut axes = [[0.; 4]; 2];
+            let kind = match light.kind {
+                LightKind::Directional => 0.,
+                LightKind::Point => 1.,
+                LightKind::Spot {
+                    inner_cos,
+                    outer_cos,
+                } => {
+                    shadow[1] = inner_cos;
+                    shadow[2] = outer_cos;
+                    2.
+                }
+                LightKind::Rect {
+                    half_width,
+                    half_height,
+                } => {
+                    axes = [
+                        half_width.extend(0.).to_array(),
+                        half_height.extend(0.).to_array(),
+                    ];
+                    3.
+                }
             };
             *slot = LightSlot {
-                position_range: [position[0], position[1], position[2], light.range],
-                direction_kind: [direction[0], direction[1], direction[2], kind],
+                position_range: light.position.extend(light.range).to_array(),
+                direction_kind: light.direction.extend(kind).to_array(),
                 color_intensity: [light.color.x, light.color.y, light.color.z, light.intensity],
-                shadow: [shadow_bases[index], 0.0, 0.0, 0.0],
+                shadow,
+                half_width: axes[0],
+                half_height: axes[1],
             };
         }
         gpu.queue.write_buffer(
@@ -1885,6 +1989,10 @@ impl PbrRenderer {
         });
         pass.set_vertex_buffer(1, self.instances.slice(..));
         pass.set_bind_group(0, &frame_group, &[]);
+        if frame.environment_background {
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.draw(0..3, 0..1);
+        }
         let mut bound_pipeline: Option<(u8, bool)> = None;
         for stage in 0..4u8 {
             for (index, object) in frame.objects.iter().enumerate() {

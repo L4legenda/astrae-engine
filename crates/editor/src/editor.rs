@@ -335,6 +335,28 @@ impl Editor {
         Ok(())
     }
 
+    pub fn duplicate_selection(&mut self) -> Result<()> {
+        let tab = self.active_scene().context("Сцена не открыта")?;
+        if tab.document.native.is_none() {
+            self.tab().clone_selected();
+            return Ok(());
+        }
+        let roots = tab.selection.roots(&tab.document);
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let (document, copies) = native::duplicate_branches(&tab.document, &self.root, &roots)?;
+        self.tab().replace_with_copies(document, &copies);
+        Ok(())
+    }
+
+    pub fn unpack_scene_instance(&mut self, id: u64) -> Result<()> {
+        let tab = self.active_scene().context("Сцена не открыта")?;
+        let document = native::unpack_instance(&tab.document, &self.root, id)?;
+        self.tab().replace_scene(document, id);
+        Ok(())
+    }
+
     pub fn tab_index(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.id == id)
     }

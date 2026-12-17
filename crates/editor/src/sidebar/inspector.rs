@@ -16,6 +16,13 @@ use crate::{
 
 use super::outliner::{button_info, row_surface};
 
+pub(super) const LIGHT_KINDS: [LightKind; 4] = [
+    LightKind::Point,
+    LightKind::Spot,
+    LightKind::Directional,
+    LightKind::Rect,
+];
+
 pub(super) fn inspector_identity(tab: Option<&Tab>) -> (Icon, String, String, bool) {
     let Some(tab) = tab else {
         return (
@@ -172,7 +179,12 @@ pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str, entries: 
                     -12. ..=12.,
                 );
                 number(ui, "Фоновый свет", &mut environment.ambient, 0.01, 0. ..=8.);
+                ui.horizontal(|ui| {
+                    ui.label("Цвет фонового света");
+                    edit_color(ui, &mut environment.ambient_color);
+                });
                 if environment.map.is_some() {
+                    ui.checkbox(&mut environment.background, "Показать HDRI на фоне");
                     number(ui, "Сила HDRI", &mut environment.intensity, 0.05, 0. ..=32.);
                     number(
                         ui,
@@ -191,10 +203,12 @@ pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str, entries: 
     tab.checkpoint(before);
 }
 
-fn light_label(kind: LightKind) -> &'static str {
+pub(super) fn light_label(kind: LightKind) -> &'static str {
     match kind {
         LightKind::Point => "Точечный свет",
         LightKind::Directional => "Направленный свет",
+        LightKind::Spot => "Прожектор",
+        LightKind::Rect => "Световая панель",
     }
 }
 
@@ -275,7 +289,7 @@ fn node_properties(ui: &mut Ui, tab: &mut Tab, index: usize, query: &str) -> boo
                 egui::ComboBox::from_id_salt(("light_kind", id))
                     .selected_text(light_label(light.kind))
                     .show_ui(ui, |ui| {
-                        for kind in [LightKind::Point, LightKind::Directional] {
+                        for kind in LIGHT_KINDS {
                             ui.selectable_value(&mut light.kind, kind, light_label(kind));
                         }
                     });
@@ -284,10 +298,31 @@ fn node_properties(ui: &mut Ui, tab: &mut Tab, index: usize, query: &str) -> boo
                     edit_color(ui, &mut light.color);
                 });
                 number(ui, "Яркость", &mut light.intensity, 0.1, 0. ..=100_000.);
-                if light.kind == LightKind::Point {
+                if light.kind != LightKind::Directional {
                     number(ui, "Дальность, м", &mut light.range, 0.1, 0.01..=10_000.);
                 }
-                ui.checkbox(&mut light.shadows, "Отбрасывает тени");
+                if light.kind == LightKind::Spot {
+                    number(
+                        ui,
+                        "Внутренний угол, °",
+                        &mut light.inner_angle_degrees,
+                        0.5,
+                        0. ..=light.outer_angle_degrees,
+                    );
+                    number(
+                        ui,
+                        "Внешний угол, °",
+                        &mut light.outer_angle_degrees,
+                        0.5,
+                        light.inner_angle_degrees.max(0.1)..=89.,
+                    );
+                }
+                if light.kind == LightKind::Rect {
+                    number(ui, "Ширина, м", &mut light.width, 0.02, 0.01..=1000.);
+                    number(ui, "Высота, м", &mut light.height, 0.02, 0.01..=1000.);
+                } else {
+                    ui.checkbox(&mut light.shadows, "Отбрасывает тени");
+                }
             },
         );
     }

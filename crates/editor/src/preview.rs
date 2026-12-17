@@ -272,6 +272,7 @@ impl PreviewTarget {
                 FORMAT,
                 settings.camera.eye(),
                 wgpu::Color::TRANSPARENT,
+                true,
             )?;
         } else {
             if self.geometry_revision != Some(revision) {

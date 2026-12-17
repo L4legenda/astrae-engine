@@ -50,13 +50,6 @@ impl Placement {
                 (nodes[anchor].parent, Some(anchor))
             }
         };
-        if let Some(native) = &doc.native {
-            ensure!(
-                native.is_inherited(source) || parent.is_none_or(|id| !native.is_inherited(id)),
-                "Локальный объект нельзя поместить внутрь унаследованного узла"
-            );
-        }
-
         let mut node = original.clone();
         if parent != original.parent {
             let mut cursor = parent;

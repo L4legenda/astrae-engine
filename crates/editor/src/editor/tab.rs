@@ -216,21 +216,26 @@ impl Tab {
         }
     }
     pub(super) fn replace_scene(&mut self, document: Document, selected: u64) {
-        let before = std::mem::replace(&mut self.document, document);
-        self.next_id = self.next_id.max(
-            self.document
-                .nodes
-                .iter()
-                .map(|node| node.id)
-                .max()
-                .unwrap_or(0)
-                + 1,
-        );
-        let target = Target::Node(selected);
-        self.selection.replace(Some(target));
+        let before = self.install_document(document);
+        self.selection.replace(Some(Target::Node(selected)));
         self.selection.prune(&self.document);
         self.reveal_in_tree = self.selection.active();
         self.checkpoint(before);
+    }
+
+    pub(super) fn replace_with_copies(&mut self, document: Document, copies: &HashMap<u64, u64>) {
+        let before = self.install_document(document);
+        self.selection.remap(copies);
+        self.reveal_in_tree = self.selection.active();
+        self.checkpoint(before);
+    }
+
+    fn install_document(&mut self, document: Document) -> Document {
+        self.next_id = self
+            .next_id
+            .max(document.nodes.iter().map(|node| node.id).max().unwrap_or(0) + 1);
+        self.selection.prune(&document);
+        std::mem::replace(&mut self.document, document)
     }
 
     pub(super) fn refresh_instances(&mut self, root: &Path) -> anyhow::Result<()> {
@@ -249,11 +254,7 @@ impl Tab {
         if let Some(saved) = saved {
             self.saved = Some(saved);
         }
-        self.next_id = self
-            .next_id
-            .max(document.nodes.iter().map(|node| node.id).max().unwrap_or(0) + 1);
-        self.selection.prune(&document);
-        self.document = document;
+        self.install_document(document);
         Ok(())
     }
     pub fn select_in_viewport(

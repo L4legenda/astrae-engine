@@ -150,6 +150,7 @@ impl PlacementPreview {
             format,
             camera.eye(),
             wgpu::Color::TRANSPARENT,
+            false,
         )
     }
 }

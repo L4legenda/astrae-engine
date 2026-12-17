@@ -212,11 +212,10 @@ impl Sidebar {
                 if add_choice(ui, Icon::Camera, "Камера", true) {
                     return Some(AddChoice::Camera);
                 }
-                if add_choice(ui, Icon::Lightbulb, "Точечный свет", true) {
-                    return Some(AddChoice::Light(LightKind::Point));
-                }
-                if add_choice(ui, Icon::Lightbulb, "Направленный свет", true) {
-                    return Some(AddChoice::Light(LightKind::Directional));
+                for kind in inspector::LIGHT_KINDS {
+                    if add_choice(ui, Icon::Lightbulb, inspector::light_label(kind), true) {
+                        return Some(AddChoice::Light(kind));
+                    }
                 }
                 add_choice(ui, Icon::Fog, "Туман", false);
                 None
@@ -229,10 +228,7 @@ impl Sidebar {
                 self.tree_collapsed = false;
             }
             Some(AddChoice::Light(kind)) => {
-                let name = match kind {
-                    LightKind::Point => "Точечный свет",
-                    LightKind::Directional => "Направленный свет",
-                };
+                let name = inspector::light_label(kind);
                 editor.tab().insert_light(name.into(), kind, Vec3::Y * 2.);
                 self.tree_collapsed = false;
             }

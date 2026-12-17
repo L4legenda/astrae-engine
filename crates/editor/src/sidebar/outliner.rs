@@ -90,6 +90,7 @@ pub(super) enum TreeAction {
     Fold(u64),
     OpenModel(PathBuf),
     OpenSource(PathBuf),
+    Unpack(u64),
     Duplicate(u64),
     Delete(u64),
 }
@@ -120,11 +121,16 @@ impl TreeAction {
                 let result = editor.open(path);
                 editor.report(result);
             }
+            Self::Unpack(id) => {
+                let result = editor.unpack_scene_instance(id);
+                editor.report(result);
+            }
             Self::Duplicate(id) => {
                 if !tab.selection.contains(Target::Node(id)) {
                     tab.selection.replace(Some(Target::Node(id)));
                 }
-                tab.clone_selected();
+                let result = editor.duplicate_selection();
+                editor.report(result);
             }
             Self::Delete(id) => {
                 if !tab.selection.contains(Target::Node(id)) {
@@ -303,6 +309,9 @@ pub(super) fn node_row(
         .show(|ui| {
             if menu::item(ui, Icon::Copy, "Дублировать", "Ctrl+D") {
                 Some(TreeAction::Duplicate(node.id))
+            } else if source.is_some() && menu::item(ui, Icon::Layer, "Распаковать экземпляр", "")
+            {
+                Some(TreeAction::Unpack(node.id))
             } else if menu::item(ui, Icon::Close, "Удалить из сцены", "Delete") {
                 Some(TreeAction::Delete(node.id))
             } else {

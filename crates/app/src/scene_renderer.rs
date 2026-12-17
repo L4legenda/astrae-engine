@@ -84,6 +84,7 @@ impl SceneRenderer {
                     self.format,
                     runtime.camera().position.into(),
                     wgpu::Color::BLACK,
+                    true,
                 )?;
             } else {
                 self.renderer.prepare_static(gpu, &runtime.frame)?;

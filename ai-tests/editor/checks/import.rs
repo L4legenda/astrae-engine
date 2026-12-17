@@ -27,7 +27,7 @@ fn import_legacy_and_modern_without_touching_source() {
         let path = assets.join(name);
         fs::write(&path, data).unwrap();
         let (doc, warnings) = bevy::copy_scene(&path, &root).unwrap();
-        assert!(!warnings.is_empty());
+        assert_eq!(warnings.is_empty(), name == "modern.scene");
         assert_eq!(doc.nodes[0].transform.translation, [1., 2., 3.]);
         assert!(
             doc.nodes[0]
@@ -48,6 +48,73 @@ fn import_legacy_and_modern_without_touching_source() {
             source_mesh
         );
     }
+}
+
+#[test]
+fn importing_a_native_bevy_scene_copies_the_graph_and_preserves_instances() {
+    use astrae_assets::authoring::native;
+    use bevy_scene_format::{Entity, EntityPatch, Instance, Resource, Scene};
+    let (_source, assets) = project();
+    let (target, root) = project();
+    let mut child = Scene::new("Workshop");
+    child.resources.insert(
+        "mesh".into(),
+        Resource::external("model", "models/crate.glb"),
+    );
+    let mut prop = Entity::new("prop");
+    prop.model = Some("mesh".into());
+    child.entities.push(prop);
+    let mut entry = Scene::new("Scene");
+    entry
+        .resources
+        .insert("child".into(), Resource::external("scene", "Child.scene"));
+    for (id, label) in [("a", "Near"), ("b", "Far")] {
+        let mut mount = Entity::new(id);
+        mount.instance = Some(Instance {
+            resource: "child".into(),
+            overrides: [(
+                "prop".into(),
+                EntityPatch {
+                    name: Some(label.into()),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+        });
+        entry.entities.push(mount);
+    }
+    for (name, scene) in [("Root.scene", &entry), ("Child.scene", &child)] {
+        fs::write(assets.join(name), scene.to_source().unwrap()).unwrap();
+    }
+    let mut editor = Editor::new(target.path(), "astrae.exe".into()).unwrap();
+    editor.import(&assets.join("Root.scene")).unwrap();
+    editor.save(editor.active, "Imported.scene".into()).unwrap();
+    let file = root.join("Imported.scene");
+    let saved = native::read_source(&file).unwrap();
+    assert_ne!(saved.id, entry.id);
+    assert_eq!(
+        saved
+            .entities
+            .iter()
+            .filter(|entity| entity.instance.is_some())
+            .count(),
+        2
+    );
+    let link = &saved.resources["child"];
+    assert!(link.uid.is_some());
+    let copied = native::read_source(&root.join(link.path.as_deref().unwrap())).unwrap();
+    assert_ne!(copied.id, child.id);
+    assert!(
+        root.join(copied.resources["mesh"].path.as_deref().unwrap())
+            .is_file()
+    );
+    assert_eq!(
+        native::read_source(&assets.join("Child.scene")).unwrap(),
+        child
+    );
+    let reopened = native::open(&file, &root).unwrap();
+    assert!(reopened.nodes.iter().any(|node| node.name == "Near"));
+    assert!(reopened.nodes.iter().any(|node| node.name == "Far"));
 }
 
 #[test]
@@ -78,6 +145,14 @@ fn import_actual_bevy_editor_fixture() {
     );
     assert_eq!(fs::read(&file).unwrap(), before);
     assert_eq!(fs::read(&mesh).unwrap(), mesh_before);
+    assert!(doc.nodes.iter().any(|node| node.camera.is_some()));
+    assert!(doc.environment.background);
+    assert!(
+        doc.environment
+            .map
+            .as_ref()
+            .is_some_and(|path| root.join(path).is_file())
+    );
 }
 
 #[test]
@@ -315,6 +390,214 @@ fn nested_order_is_saved_and_instance_reset_restores_the_source() {
         visible_children(&native::open(&path, &root).unwrap()),
         ["a", "b"]
     );
+}
+
+#[test]
+fn local_objects_can_attach_to_inherited_nodes_in_source_and_packed_scenes() {
+    use crate::tree_order::{Drop, place};
+    use astrae_assets::authoring::native;
+    use bevy_scene_format::{Entity, Scene};
+
+    let (dir, root) = project();
+    let mut child = Scene::new("Child");
+    let mut group = Entity::new("group");
+    group.transform.translation = [2., 3., 4.];
+    child.entities.push(group);
+    fs::write(root.join("Child.scene"), child.to_source().unwrap()).unwrap();
+
+    let mut editor = Editor::new(dir.path(), "astrae.exe".into()).unwrap();
+    editor.create();
+    editor
+        .add_scene_instance(Path::new("Child.scene"), glam::Vec3::X)
+        .unwrap();
+    let tab = editor.tab();
+    let group = tab
+        .document
+        .nodes
+        .iter()
+        .find(|node| node.name == "group")
+        .unwrap()
+        .id;
+    let position = glam::Vec3::new(5., 6., 7.);
+    tab.insert("Local".into(), None, position);
+    let local = tab.selected_node().unwrap();
+    assert!(place(tab, local, Drop::Inside(group)).unwrap());
+    assert_eq!(
+        tab.document.world_poses().unwrap()[&local]
+            .0
+            .w_axis
+            .truncate(),
+        position
+    );
+    assert!(place(tab, group, Drop::Inside(local)).is_err());
+    editor.save(editor.active, "Parent.scene".into()).unwrap();
+    let path = root.join("Parent.scene");
+    let source = native::read_source(&path).unwrap();
+    let authored = source
+        .entities
+        .iter()
+        .find(|entity| entity.name.as_deref() == Some("Local"))
+        .unwrap();
+    assert!(authored.parent.as_deref().unwrap().ends_with("/group"));
+    let packed = root.join("Parent.sceneb");
+    native::cook_to(&path, &packed).unwrap();
+    for file in [path, packed] {
+        let document = native::open(&file, &root).unwrap();
+        let local = document
+            .nodes
+            .iter()
+            .find(|node| node.name == "Local")
+            .unwrap();
+        let parent = document
+            .nodes
+            .iter()
+            .find(|node| Some(node.id) == local.parent)
+            .unwrap();
+        assert_eq!(parent.name, "group");
+        assert_eq!(
+            document.world_poses().unwrap()[&local.id]
+                .0
+                .w_axis
+                .truncate(),
+            position
+        );
+    }
+}
+
+#[test]
+fn duplicate_preserves_links_and_unpack_preserves_attachments_and_components() {
+    use crate::{
+        selection::Target,
+        tree_order::{Drop, place},
+    };
+    use astrae_assets::authoring::native;
+    use bevy_scene_format::{Entity, Resource, Scene};
+
+    let (dir, root) = project();
+    let mut child = Scene::new("Child");
+    child.resources.insert(
+        "mesh".into(),
+        Resource::external("model", "models/crate.glb"),
+    );
+    let mut group = Entity::new("group");
+    group.model = Some("mesh".into());
+    let mut part = Entity::new("part");
+    part.parent = Some("group".into());
+    part.components
+        .insert("partner".into(), serde_json::json!({"$entity": "group"}));
+    child.entities.extend([group, part]);
+    let child_path = root.join("Child.scene");
+    let original_bytes = child.to_source().unwrap();
+    fs::write(&child_path, &original_bytes).unwrap();
+
+    let mut editor = Editor::new(dir.path(), "astrae.exe".into()).unwrap();
+    editor.create();
+    editor
+        .add_scene_instance(Path::new("Child.scene"), glam::Vec3::ZERO)
+        .unwrap();
+    let original_mount = editor.tab().selected_node().unwrap();
+    let group = editor
+        .tab()
+        .document
+        .nodes
+        .iter_mut()
+        .find(|node| node.name == "group")
+        .unwrap();
+    group.name = "Override".into();
+    let group_id = group.id;
+    editor
+        .tab()
+        .insert("Attachment".into(), None, glam::Vec3::Y);
+    let attachment = editor.tab().selected_node().unwrap();
+    place(editor.tab(), attachment, Drop::Inside(group_id)).unwrap();
+
+    editor
+        .tab()
+        .selection
+        .replace(Some(Target::Node(original_mount)));
+    editor.duplicate_selection().unwrap();
+    let copy_mount = editor.tab().selected_node().unwrap();
+    assert_ne!(copy_mount, original_mount);
+    let copy_group = editor
+        .tab()
+        .document
+        .nodes
+        .iter()
+        .find(|node| node.parent == Some(copy_mount) && node.name == "Override")
+        .unwrap()
+        .id;
+    assert!(
+        editor
+            .tab()
+            .document
+            .nodes
+            .iter()
+            .any(|node| node.name == "Attachment" && node.parent == Some(copy_group))
+    );
+    editor.save(editor.active, "Parent.scene".into()).unwrap();
+    let parent_path = root.join("Parent.scene");
+    let parent = native::read_source(&parent_path).unwrap();
+    let links: Vec<_> = parent
+        .entities
+        .iter()
+        .filter_map(|entity| entity.instance.as_ref())
+        .collect();
+    assert_eq!(links.len(), 2);
+    assert_eq!(links[0], links[1]);
+
+    editor.unpack_scene_instance(copy_mount).unwrap();
+    let tab = editor.tab();
+    assert!(
+        tab.document
+            .native
+            .as_ref()
+            .unwrap()
+            .instance_path(copy_mount)
+            .is_none()
+    );
+    assert!(
+        !tab.document
+            .native
+            .as_ref()
+            .unwrap()
+            .is_inherited(copy_group)
+    );
+    editor.save(editor.active, "Parent.scene".into()).unwrap();
+    let parent = native::read_source(&parent_path).unwrap();
+    assert_eq!(
+        parent
+            .entities
+            .iter()
+            .filter(|entity| entity.instance.is_some())
+            .count(),
+        1
+    );
+    let flattened = parent
+        .entities
+        .iter()
+        .find(|entity| entity.name.as_deref() == Some("part"))
+        .unwrap();
+    let target = flattened.components["partner"]["$entity"].as_str().unwrap();
+    let group = parent
+        .entities
+        .iter()
+        .find(|entity| entity.id == target)
+        .unwrap();
+    assert_eq!(group.name.as_deref(), Some("Override"));
+    assert_eq!(
+        parent.resources[group.model.as_ref().unwrap()]
+            .path
+            .as_deref(),
+        Some("models/crate.glb")
+    );
+    assert!(
+        parent
+            .entities
+            .iter()
+            .any(|entity| entity.name.as_deref() == Some("Attachment")
+                && entity.parent.as_deref() == Some(target))
+    );
+    assert_eq!(fs::read(child_path).unwrap(), original_bytes);
 }
 
 #[test]
