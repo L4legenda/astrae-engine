@@ -5,7 +5,7 @@
 //! `astrae_assets::model` and supports PBR materials, textures, multiple
 //! directional/point lights, alpha blending and GPU skinning.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, io::Read};
 
 use anyhow::{Result, ensure};
 use astrae_assets::Assets;
@@ -991,6 +991,10 @@ impl PbrRenderer {
     pub fn set_environment_cubemap(&mut self, gpu: &Gpu, size: u32, faces: &[f32]) -> Result<()> {
         ensure!(size > 0, "environment cubemap size must be positive");
         ensure!(
+            size <= gpu.device.limits().max_texture_dimension_2d,
+            "environment cubemap exceeds GPU texture limits"
+        );
+        ensure!(
             faces.len() == 6 * size as usize * size as usize * 4,
             "environment cubemap data has {} floats, expected {}",
             faces.len(),
@@ -1000,6 +1004,11 @@ impl PbrRenderer {
         for value in faces {
             bytes.extend_from_slice(&half::f16::from_f32(*value).to_bits().to_le_bytes());
         }
+        self.upload_environment_cubemap(gpu, size, &bytes);
+        Ok(())
+    }
+
+    fn upload_environment_cubemap(&mut self, gpu: &Gpu, size: u32, bytes: &[u8]) {
         let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("PBR environment cubemap"),
             size: wgpu::Extent3d {
@@ -1021,7 +1030,7 @@ impl PbrRenderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &bytes,
+            bytes,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(size * 8),
@@ -1038,11 +1047,9 @@ impl PbrRenderer {
             ..Default::default()
         });
         self.environment_texture = texture;
-        Ok(())
     }
 
-    /// Load an uncompressed RGBA16F KTX2 cubemap (as shipped with the clinic
-    /// project as `lighting/office_probe.ktx2`) into the environment slot.
+    /// Load the first level of an RGBA16F KTX2 cubemap, optionally Zstandard-compressed.
     pub fn load_environment_ktx2(&mut self, gpu: &Gpu, bytes: &[u8]) -> Result<()> {
         const KTX2_MAGIC: &[u8; 12] = b"\xabKTX 20\xbb\r\n\x1a\n";
         const VK_FORMAT_R16G16B16A16_SFLOAT: u32 = 97;
@@ -1065,30 +1072,79 @@ impl PbrRenderer {
         let level_count = read_u32(40);
         let supercompression = read_u32(44);
         ensure!(
-            width > 0 && width == height,
-            "environment cubemap must be square"
+            width > 0 && width == height && width <= gpu.device.limits().max_texture_dimension_2d,
+            "environment cubemap must be square and within GPU texture limits"
         );
         ensure!(face_count == 6, "environment cubemap must have six faces");
         ensure!(level_count >= 1, "environment cubemap has no mip levels");
+        let offset = usize::try_from(read_u64(80))?;
+        let length = usize::try_from(read_u64(88))?;
+        let expected = width as usize * height as usize * 8 * 6;
         ensure!(
-            supercompression == 0,
-            "supercompressed KTX2 is not supported"
+            expected <= 256 * 1024 * 1024,
+            "environment cubemap exceeds the decode limit"
         );
-        let level_offset = read_u64(80) as usize;
-        let level_length = read_u64(88) as usize;
-        let face_bytes = width as usize * height as usize * 8;
-        ensure!(
-            level_length >= face_bytes * 6 && level_offset + face_bytes * 6 <= bytes.len(),
-            "environment cubemap data is truncated"
-        );
-        let mut faces = Vec::with_capacity(width as usize * height as usize * 4 * 6);
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| anyhow::anyhow!("invalid KTX2 level"))?;
+        let level = bytes
+            .get(offset..end)
+            .ok_or_else(|| anyhow::anyhow!("environment cubemap data is truncated"))?;
+        match supercompression {
+            0 => {
+                ensure!(level.len() == expected, "invalid KTX2 level size");
+                self.upload_environment_cubemap(gpu, width, level);
+            }
+            2 => {
+                ensure!(
+                    read_u64(96) == expected as u64,
+                    "invalid compressed KTX2 level size"
+                );
+                let mut data = Vec::with_capacity(expected);
+                ruzstd::decoding::StreamingDecoder::new(level)?
+                    .take(expected as u64 + 1)
+                    .read_to_end(&mut data)?;
+                ensure!(
+                    data.len() == expected,
+                    "invalid decompressed KTX2 level size"
+                );
+                self.upload_environment_cubemap(gpu, width, &data);
+            }
+            _ => anyhow::bail!("unsupported KTX2 supercompression {supercompression}"),
+        }
+        Ok(())
+    }
+
+    pub fn load_environment_panorama(&mut self, gpu: &Gpu, path: &std::path::Path) -> Result<()> {
+        let image = image::ImageReader::open(path)?.decode()?.into_rgb32f();
+        let size = (image.height() / 2).clamp(1, 256);
+        let mut faces = Vec::with_capacity((6 * size * size * 4) as usize);
         for face in 0..6 {
-            let start = level_offset + face * face_bytes;
-            for pixel in bytes[start..start + face_bytes].chunks_exact(2) {
-                faces.push(half::f16::from_bits(u16::from_le_bytes([pixel[0], pixel[1]])).to_f32());
+            for y in 0..size {
+                for x in 0..size {
+                    let u = (x as f32 + 0.5) / size as f32 * 2. - 1.;
+                    let v = (y as f32 + 0.5) / size as f32 * 2. - 1.;
+                    let direction = match face {
+                        0 => Vec3::new(1., -v, -u),
+                        1 => Vec3::new(-1., -v, u),
+                        2 => Vec3::new(u, 1., v),
+                        3 => Vec3::new(u, -1., -v),
+                        4 => Vec3::new(u, -v, 1.),
+                        _ => Vec3::new(-u, -v, -1.),
+                    }
+                    .normalize();
+                    let longitude = direction.z.atan2(direction.x) / std::f32::consts::TAU;
+                    let latitude = direction.y.asin() / std::f32::consts::PI;
+                    let column = ((longitude + 0.5).rem_euclid(1.) * image.width() as f32) as u32;
+                    let row = ((0.5 - latitude) * image.height() as f32) as u32;
+                    let [r, g, b] = image
+                        .get_pixel(column.min(image.width() - 1), row.min(image.height() - 1))
+                        .0;
+                    faces.extend([r, g, b, 1.]);
+                }
             }
         }
-        self.set_environment_cubemap(gpu, width, &faces)
+        self.set_environment_cubemap(gpu, size, &faces)
     }
 
     /// Upload any meshes, materials and textures that appeared in `assets`

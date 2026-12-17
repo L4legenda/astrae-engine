@@ -435,7 +435,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         let env_fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - env_ndv, 5.0);
         let env_specular = env_fresnel * (1.0 - roughness * 0.75);
         color += env * env_specular * env_intensity;
-        let irradiance = textureSampleLevel(environment_map, environment_sampler, n, 0.0).rgb;
+        let irradiance_dir = vec3<f32>(n.x * yaw_cos + n.z * yaw_sin, n.y, -n.x * yaw_sin + n.z * yaw_cos);
+        let irradiance = textureSampleLevel(environment_map, environment_sampler, irradiance_dir, 0.0).rgb;
         color += albedo * (1.0 - metallic) * irradiance * env_intensity * 0.12;
     }
     // Optional per-object mint rim glow, ported from patient_highlight.wesl.

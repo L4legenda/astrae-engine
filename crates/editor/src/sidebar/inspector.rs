@@ -1,3 +1,4 @@
+use astrae_assets::lighting::LightKind;
 use egui::{Frame, Rect, RichText, Sense, Stroke, Ui, vec2};
 use glam::Vec3;
 
@@ -8,6 +9,7 @@ use crate::{
         text::{self, TextWrap},
     },
     editor::Tab,
+    files::Entry,
     selection::Target,
     theme::{AMBER, EDGE, Icon, MUTED, PANEL, TEXT},
 };
@@ -37,7 +39,9 @@ pub(super) fn inspector_identity(tab: Option<&Tab>) -> (Icon, String, String, bo
         .iter()
         .find(|node| tab.selected_node() == Some(node.id))
     {
-        let (icon, kind) = if node.mesh.is_some() {
+        let (icon, kind) = if let Some(light) = node.light {
+            (Icon::Lightbulb, light_label(light.kind))
+        } else if node.mesh.is_some() {
             (Icon::Box, "3D-модель")
         } else {
             (Icon::Folder, "Узел сцены")
@@ -51,7 +55,12 @@ pub(super) fn inspector_identity(tab: Option<&Tab>) -> (Icon, String, String, bo
             "Камера сцены".into(),
             true,
         ),
-        Some(Target::Environment) => (Icon::Globe, "Окружение".into(), "Свет сцены".into(), false),
+        Some(Target::Environment) => (
+            Icon::Globe,
+            "Окружение".into(),
+            "Свет и экспозиция".into(),
+            true,
+        ),
         _ => (
             Icon::Cursor,
             "Выберите объект или камеру".into(),
@@ -61,7 +70,7 @@ pub(super) fn inspector_identity(tab: Option<&Tab>) -> (Icon, String, String, bo
     }
 }
 
-pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str) {
+pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str, entries: &[Entry]) {
     if tab.selection.active().is_none() {
         return;
     }
@@ -119,11 +128,72 @@ pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str) {
                 });
             },
         );
+        found |= section(
+            ui,
+            "Окружение",
+            "hdri экспозиция окружение hdr ktx2 фон",
+            query,
+            |ui| {
+                let environment = &mut tab.document.environment;
+                let before_map = environment.map.clone();
+                let label = before_map
+                    .as_deref()
+                    .and_then(|path| path.file_name())
+                    .map_or_else(|| "Без карты".into(), |name| name.to_string_lossy());
+                egui::ComboBox::from_id_salt("environment_map")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut environment.map, None, "Без карты");
+                        for entry in entries.iter().filter(|entry| {
+                            !entry.directory
+                                && entry.path.extension().is_some_and(|ext| {
+                                    ext.eq_ignore_ascii_case("hdr")
+                                        || ext.eq_ignore_ascii_case("exr")
+                                        || ext.eq_ignore_ascii_case("ktx2")
+                                })
+                        }) {
+                            ui.selectable_value(
+                                &mut environment.map,
+                                Some(entry.path.clone()),
+                                entry.path.display().to_string(),
+                            );
+                        }
+                    });
+                if environment.map != before_map {
+                    environment.map_uid = None;
+                }
+                number(
+                    ui,
+                    "Экспозиция, EV",
+                    &mut environment.exposure,
+                    0.05,
+                    -12. ..=12.,
+                );
+                number(ui, "Фоновый свет", &mut environment.ambient, 0.01, 0. ..=8.);
+                if environment.map.is_some() {
+                    number(ui, "Сила HDRI", &mut environment.intensity, 0.05, 0. ..=32.);
+                    number(
+                        ui,
+                        "Поворот HDRI, °",
+                        &mut environment.rotation_degrees,
+                        1.,
+                        -360. ..=360.,
+                    );
+                }
+            },
+        );
     }
     if !found && !query.is_empty() {
         ui.label(RichText::new("Свойства не найдены").size(12.).color(MUTED));
     }
     tab.checkpoint(before);
+}
+
+fn light_label(kind: LightKind) -> &'static str {
+    match kind {
+        LightKind::Point => "Точечный свет",
+        LightKind::Directional => "Направленный свет",
+    }
 }
 
 fn node_properties(ui: &mut Ui, tab: &mut Tab, index: usize, query: &str) -> bool {
@@ -192,6 +262,32 @@ fn node_properties(ui: &mut Ui, tab: &mut Tab, index: usize, query: &str) -> boo
                 edit_color(ui, &mut node.color);
             });
         });
+    }
+    if let Some(light) = &mut node.light {
+        found |= section(
+            ui,
+            "Источник света",
+            "цвет яркость дальность тени тип",
+            query,
+            |ui| {
+                egui::ComboBox::from_id_salt(("light_kind", id))
+                    .selected_text(light_label(light.kind))
+                    .show_ui(ui, |ui| {
+                        for kind in [LightKind::Point, LightKind::Directional] {
+                            ui.selectable_value(&mut light.kind, kind, light_label(kind));
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    ui.label("Цвет");
+                    edit_color(ui, &mut light.color);
+                });
+                number(ui, "Яркость", &mut light.intensity, 0.1, 0. ..=100_000.);
+                if light.kind == LightKind::Point {
+                    number(ui, "Дальность, м", &mut light.range, 0.1, 0.01..=10_000.);
+                }
+                ui.checkbox(&mut light.shadows, "Отбрасывает тени");
+            },
+        );
     }
     if node.parent != old_parent && tab.document.world_poses().is_err() {
         tab.document.nodes[index].parent = old_parent;

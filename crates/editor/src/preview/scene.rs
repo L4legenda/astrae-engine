@@ -4,6 +4,7 @@ use anyhow::Result;
 use astrae_assets::{
     Assets, DirectionalLight, Material, MaterialId, MeshId,
     authoring::{Document, Node},
+    lighting::{Environment, Lighting},
 };
 use astrae_render::{Frame, RenderObject, SceneMaterials};
 use egui::Rect;
@@ -26,6 +27,7 @@ struct RenderNode {
 pub struct PreviewScene {
     pub(super) assets: Assets,
     pub(super) frame: Frame,
+    pub(super) lighting: Lighting,
     pub(super) materials_main: SceneMaterials,
     pub(super) materials_camera: SceneMaterials,
     pub(super) revision: u64,
@@ -36,6 +38,7 @@ pub struct PreviewScene {
     children: HashMap<u64, Vec<u64>>,
     pub error: Option<String>,
     last: Option<Vec<Node>>,
+    last_environment: Option<Environment>,
     bounds: HashMap<MeshId, (Vec3, Vec3)>,
 }
 
@@ -49,6 +52,7 @@ impl Default for PreviewScene {
                 objects: Vec::new(),
             },
             assets: Assets::default(),
+            lighting: Lighting::default(),
             materials_main: SceneMaterials::default(),
             materials_camera: SceneMaterials::default(),
             materials: HashMap::new(),
@@ -58,6 +62,7 @@ impl Default for PreviewScene {
             children: HashMap::new(),
             error: None,
             last: None,
+            last_environment: None,
             bounds: HashMap::new(),
             revision: 0,
         }
@@ -69,10 +74,14 @@ impl PreviewScene {
         let DirectionalLight { direction, color } = doc.light;
         self.frame.light_direction = Vec3::from_array(direction).normalize_or_zero();
         self.frame.light_color = color.into();
-        if !reload && self.last.as_deref() == Some(doc.nodes.as_slice()) {
+        if !reload
+            && self.last.as_deref() == Some(doc.nodes.as_slice())
+            && self.last_environment.as_ref() == Some(&doc.environment)
+        {
             return Ok(());
         }
         let poses = doc.world_poses()?;
+        self.lighting = doc.lighting(&poses);
         if reload {
             self.assets = Assets::default();
             self.materials_main = SceneMaterials::default();
@@ -132,18 +141,35 @@ impl PreviewScene {
                 .objects
                 .push(RenderObject::new(mesh, material, model, radius));
         }
-        self.materials_main.prepare(&mut self.assets, &self.frame);
-        self.materials_camera.prepare(&mut self.assets, &self.frame);
+        if let Err(error) = self.lighting.resolve_environment(root) {
+            self.lighting.environment.map = None;
+            errors.push(format!("Окружение: {error:#}"));
+        }
+        self.materials_main
+            .prepare(&mut self.assets, &self.frame, &self.lighting);
+        self.materials_camera
+            .prepare(&mut self.assets, &self.frame, &self.lighting);
         self.error = (!errors.is_empty()).then(|| errors.join("\n"));
         self.poses = poses;
         self.children = selection_outline::children(&doc.nodes);
         self.last = Some(doc.nodes.clone());
+        self.last_environment = Some(doc.environment.clone());
         self.revision += 1;
         Ok(())
     }
 
     pub fn pick(&self, origin: Vec3, ray: Vec3) -> Option<u64> {
         self.hit(origin, ray, f32::INFINITY).map(|(id, _)| id)
+    }
+
+    pub fn lights(&self) -> &[astrae_assets::lighting::WorldLight] {
+        &self.lighting.lights
+    }
+
+    pub fn render_error(&self) -> Option<&str> {
+        self.error
+            .as_deref()
+            .or_else(|| self.materials_main.environment_error())
     }
 
     pub fn surface_distance(&self, origin: Vec3, ray: Vec3, limit: f32) -> Option<f32> {

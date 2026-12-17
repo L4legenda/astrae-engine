@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 use anyhow::Result;
 use astrae_assets::{
     Assets, MaterialId, MeshId,
+    lighting::{LightKind, Lighting},
     model::{ModelMesh, ModelMeshId, ModelVertex, PbrMaterial, PbrMaterialId},
 };
 use glam::{Mat4, Vec3};
@@ -18,15 +19,19 @@ pub struct SceneMaterials {
     reversed_meshes: HashMap<ModelMeshId, ModelMeshId>,
     materials: HashMap<MaterialId, PbrMaterialId>,
     objects: Vec<(PbrObject<'static>, Option<Vec<Mat4>>)>,
+    lights: Vec<Light>,
+    environment_map: Option<PathBuf>,
+    environment_error: Option<String>,
 }
 
 impl SceneMaterials {
-    pub fn prepare(&mut self, assets: &mut Assets, frame: &Frame) {
+    pub fn prepare(&mut self, assets: &mut Assets, frame: &Frame, lighting: &Lighting) {
         self.objects.clear();
-        if !frame
-            .objects
-            .iter()
-            .any(|object| assets.scene_model(object.key().mesh).is_some())
+        if !lighting.needs_pbr()
+            && !frame
+                .objects
+                .iter()
+                .any(|object| assets.scene_model(object.key().mesh).is_some())
         {
             return;
         }
@@ -104,6 +109,10 @@ impl SceneMaterials {
         !self.objects.is_empty()
     }
 
+    pub fn environment_error(&self) -> Option<&str> {
+        self.environment_error.as_deref()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &mut self,
@@ -113,6 +122,7 @@ impl SceneMaterials {
         target: &wgpu::TextureView,
         size: [u32; 2],
         frame: &Frame,
+        lighting: &Lighting,
         format: wgpu::TextureFormat,
         eye: Vec3,
         clear: wgpu::Color,
@@ -120,6 +130,53 @@ impl SceneMaterials {
         let renderer = self
             .renderer
             .get_or_insert_with(|| PbrRenderer::new(gpu, format, size[0], size[1]));
+        let environment = &lighting.environment;
+        if self.environment_map != environment.map {
+            self.environment_error = environment.map.as_ref().and_then(|path| {
+                let result = if path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("hdr") || ext.eq_ignore_ascii_case("exr")
+                }) {
+                    renderer.load_environment_panorama(gpu, path)
+                } else {
+                    std::fs::read(path)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|bytes| renderer.load_environment_ktx2(gpu, &bytes))
+                };
+                result
+                    .err()
+                    .map(|error| format!("{}: {error:#}", path.display()))
+            });
+            self.environment_map.clone_from(&environment.map);
+        }
+        self.lights.clear();
+        if !lighting
+            .lights
+            .iter()
+            .any(|light| light.light.kind == LightKind::Directional)
+        {
+            self.lights.push(Light::directional(
+                frame.light_direction,
+                frame.light_color,
+                3.,
+            ));
+        }
+        self.lights.extend(lighting.lights.iter().map(|world| {
+            let source = world.light;
+            let color = source.color.into();
+            let light = match source.kind {
+                LightKind::Directional => {
+                    Light::directional(world.direction, color, source.intensity)
+                }
+                LightKind::Point => {
+                    Light::point(world.position, color, source.intensity, source.range)
+                }
+            };
+            if source.shadows {
+                light.with_shadows()
+            } else {
+                light
+            }
+        }));
         let objects = self
             .objects
             .iter()
@@ -136,19 +193,25 @@ impl SceneMaterials {
             &PbrFrame {
                 view_projection: frame.view_projection,
                 camera_position: eye,
-                ambient: [0.35; 3],
+                ambient: [environment.ambient; 3],
                 clear,
-                lights: &[Light::directional(
-                    frame.light_direction,
-                    frame.light_color,
-                    3.,
-                )],
+                lights: &self.lights,
                 objects: &objects,
                 viewport: size.map(|value| value as f32),
                 clip_plane: [0., 0., 0., 1.],
                 time: 0.,
-                post: PostProcess::default(),
-                environment: [0.; 2],
+                post: PostProcess {
+                    exposure: environment.exposure.exp2(),
+                    ..Default::default()
+                },
+                environment: [
+                    if environment.map.is_some() && self.environment_error.is_none() {
+                        environment.intensity
+                    } else {
+                        0.
+                    },
+                    environment.rotation_degrees.to_radians(),
+                ],
             },
         )
     }

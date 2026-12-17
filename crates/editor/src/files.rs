@@ -108,6 +108,9 @@ pub fn remap(doc: &mut Document, old: &Path, new: &Path) {
     if let Some(source) = &mut doc.native {
         source.remap(|path| mapped(path, old, new));
     }
+    if let Some(path) = &mut doc.environment.map {
+        *path = mapped(path, old, new);
+    }
     for node in &mut doc.nodes {
         if let Some(mesh) = &mut node.mesh {
             *mesh = mapped(mesh, old, new);
@@ -181,14 +184,10 @@ fn reference_writes(root: &Path, old: &Path, new: &Path) -> Result<Vec<PendingWr
 
 fn rewrite_native_source(bytes: &[u8], old: &Path, new: &Path) -> Result<Option<Vec<u8>>> {
     match bevy_scene_format::Scene::from_slice(bytes) {
-        Ok(mut scene) => {
-            let original = scene.resources.clone();
-            native::remap_source(&mut scene, |path| mapped(path, old, new));
-            (scene.resources != original)
-                .then(|| scene.to_source())
-                .transpose()
-                .map_err(Into::into)
-        }
+        Ok(mut scene) => native::remap_source(&mut scene, |path| mapped(path, old, new))
+            .then(|| scene.to_source())
+            .transpose()
+            .map_err(Into::into),
         Err(error) => {
             let mut scene = native::legacy_json_from_slice(bytes)
                 .ok()

@@ -128,6 +128,7 @@ impl Room {
         let scene = Scene {
             camera: self.camera,
             light: self.light,
+            lighting: Default::default(),
             objects: self
                 .solids
                 .iter()

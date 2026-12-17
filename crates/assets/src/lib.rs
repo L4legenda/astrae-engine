@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod authoring;
 pub mod files;
+pub mod lighting;
 pub mod model;
 pub mod registry;
 mod static_mesh;
@@ -289,6 +290,7 @@ impl Assets {
         Ok(Scene {
             camera: document.camera,
             light: document.light,
+            lighting: Default::default(),
             objects,
         })
     }
@@ -406,6 +408,7 @@ pub struct Object {
 pub struct Scene {
     pub camera: Camera,
     pub light: DirectionalLight,
+    pub lighting: lighting::Lighting,
     pub objects: Vec<Object>,
 }
 

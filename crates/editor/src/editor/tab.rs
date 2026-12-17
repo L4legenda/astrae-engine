@@ -120,6 +120,7 @@ impl Tab {
                     || current.name != saved.name
                     || current.camera != saved.camera
                     || current.light != saved.light
+                    || current.environment != saved.environment
                     || current.nodes != saved.nodes
             })
     }
@@ -147,11 +148,36 @@ impl Tab {
         }
     }
     pub fn insert(&mut self, name: String, mesh: Option<PathBuf>, position: Vec3) {
+        self.insert_node(name, mesh, position, None);
+    }
+
+    pub fn insert_light(
+        &mut self,
+        name: String,
+        kind: astrae_assets::lighting::LightKind,
+        position: Vec3,
+    ) {
+        self.insert_node(
+            name,
+            None,
+            position,
+            Some(astrae_assets::lighting::SceneLight::new(kind)),
+        );
+    }
+
+    fn insert_node(
+        &mut self,
+        name: String,
+        mesh: Option<PathBuf>,
+        position: Vec3,
+        light: Option<astrae_assets::lighting::SceneLight>,
+    ) {
         let before = self.document.clone();
         let id = self.next_id;
         self.next_id += 1;
         let mut node = Node::new(id, name, mesh);
         node.transform.translation = position.into();
+        node.light = light;
         self.document.nodes.push(node);
         self.selection.replace(Some(Target::Node(id)));
         self.checkpoint(before);

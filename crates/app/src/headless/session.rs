@@ -353,6 +353,7 @@ fn empty_scene() -> Scene {
             direction: [0.0, -1.0, 0.0],
             color: [1.0; 3],
         },
+        lighting: Default::default(),
         objects: Vec::new(),
     }
 }

@@ -10,4 +10,6 @@ astrae-assets.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 half = "2"
+image = { version = "0.25", default-features = false, features = ["hdr", "exr"] }
+ruzstd = "0.9"
 wgpu.workspace = true

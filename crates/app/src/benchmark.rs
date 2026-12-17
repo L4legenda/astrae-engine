@@ -245,6 +245,7 @@ fn mixed_scene(template: &Scene, count: usize) -> Scene {
     Scene {
         camera: template.camera,
         light: template.light,
+        lighting: template.lighting.clone(),
         objects,
     }
 }

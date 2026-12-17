@@ -1,7 +1,7 @@
 mod scene;
 
 use anyhow::Result;
-use astrae_assets::{Camera, DirectionalLight};
+use astrae_assets::{Camera, DirectionalLight, lighting::Lighting};
 use astrae_render::{EditorShading, Frame, Gpu, Renderer, SceneMaterials};
 use egui::{Rect, TextureId};
 
@@ -74,6 +74,7 @@ impl Preview {
             encoder,
             &scene.assets,
             &scene.frame,
+            &scene.lighting,
             scene.revision,
             &mut scene.materials_main,
             ViewSettings {
@@ -112,6 +113,7 @@ impl Preview {
             encoder,
             &scene.assets,
             &scene.frame,
+            &scene.lighting,
             scene.revision,
             &mut scene.materials_camera,
             ViewSettings {
@@ -188,6 +190,7 @@ impl PreviewTarget {
         encoder: &mut wgpu::CommandEncoder,
         assets: &astrae_assets::Assets,
         source: &Frame,
+        lighting: &Lighting,
         revision: u64,
         materials: &mut SceneMaterials,
         settings: ViewSettings,
@@ -212,6 +215,7 @@ impl PreviewTarget {
                 &self.target,
                 self.size,
                 &frame,
+                lighting,
                 FORMAT,
                 settings.camera.eye(),
                 wgpu::Color::TRANSPARENT,

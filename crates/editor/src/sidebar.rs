@@ -1,3 +1,4 @@
+use astrae_assets::lighting::LightKind;
 use egui::{
     Frame, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2,
     scroll_area::{ScrollBarVisibility, ScrollSource},
@@ -31,7 +32,7 @@ const MIN_INSPECTOR: f32 = 160.;
 
 enum AddChoice {
     Folder,
-    Light,
+    Light(LightKind),
 }
 
 mod inspector;
@@ -207,8 +208,11 @@ impl Sidebar {
                 if add_choice(ui, Icon::Folder, "Папка", true) {
                     return Some(AddChoice::Folder);
                 }
-                if add_choice(ui, Icon::Lightbulb, "Свет", true) {
-                    return Some(AddChoice::Light);
+                if add_choice(ui, Icon::Lightbulb, "Точечный свет", true) {
+                    return Some(AddChoice::Light(LightKind::Point));
+                }
+                if add_choice(ui, Icon::Lightbulb, "Направленный свет", true) {
+                    return Some(AddChoice::Light(LightKind::Directional));
                 }
                 add_choice(ui, Icon::Fog, "Туман", false);
                 None
@@ -220,9 +224,13 @@ impl Sidebar {
                 tab.insert("Папка".into(), None, Vec3::ZERO);
                 self.tree_collapsed = false;
             }
-            Some(AddChoice::Light) => {
-                let tab = editor.tab();
-                tab.selection.replace(Some(Target::Environment));
+            Some(AddChoice::Light(kind)) => {
+                let name = match kind {
+                    LightKind::Point => "Точечный свет",
+                    LightKind::Directional => "Направленный свет",
+                };
+                editor.tab().insert_light(name.into(), kind, Vec3::Y * 2.);
+                self.tree_collapsed = false;
             }
             None => {}
         }
@@ -452,7 +460,12 @@ impl Sidebar {
                             }
                         });
                     }
-                    edit_properties(ui, editor.tab(), &self.query.trim().to_lowercase());
+                    edit_properties(
+                        ui,
+                        &mut editor.tabs[editor.active],
+                        &self.query.trim().to_lowercase(),
+                        &editor.browser.entries,
+                    );
                     if self.query.is_empty()
                         && let Some(id) = editor.tab().selected_node()
                         && editor

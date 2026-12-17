@@ -47,6 +47,7 @@ pub struct Runtime {
     update_stage: Stage<Update>,
     simulation: Option<RoomSimulation>,
     pub frame: Frame,
+    pub lighting: astrae_assets::lighting::Lighting,
     pub moving: Vec<RenderObject>,
 }
 
@@ -89,6 +90,7 @@ impl Runtime {
             light,
             update_stage: Stage::new(vec![update_camera]),
             simulation: None,
+            lighting: scene.lighting,
             frame: Frame {
                 view_projection: Mat4::IDENTITY,
                 light_direction: Vec3::ZERO,

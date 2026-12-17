@@ -232,7 +232,9 @@ pub(super) fn node_row(
     }
     let eye = Rect::from_min_size(rect.right_top() - vec2(30., 0.), vec2(30., ROW));
     let label_end = eye.left() - if node.mesh.is_some() { 30. } else { 0. };
-    let icon = if node.mesh.is_some() {
+    let icon = if node.light.is_some() {
+        Icon::Lightbulb
+    } else if node.mesh.is_some() {
         Icon::Box
     } else if row.has_children && !folded {
         Icon::Open

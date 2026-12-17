@@ -13,11 +13,17 @@ use glam::Quat;
 use super::{
     Document, Node, aim_camera, aim_direction, decompose_pose, path_string, resolve_asset_ref,
 };
-use crate::{Camera, DirectionalLight, Transform, registry};
+use crate::{
+    Camera, DirectionalLight, Transform,
+    lighting::{Environment, LightKind, SceneLight},
+    registry,
+};
 
 const CAMERA: &str = "astrae.camera.v1";
 const LIGHT: &str = "astrae.directional_light.v1";
 const DISPLAY: &str = "astrae.display.v1";
+const SCENE_LIGHT: &str = "astrae.light.v1";
+const ENVIRONMENT: &str = "astrae.environment.v1";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
@@ -234,6 +240,11 @@ fn project(scene: ResolvedScene) -> Result<Document> {
                 node.color = color;
             }
         }
+        if let Some(light) = entity.components.get(SCENE_LIGHT) {
+            node.light = serde_json::from_value(light.clone())?;
+        } else if let Some(light) = entity.components.get("light") {
+            node.light = import_light(light);
+        }
         document.nodes.push(node);
     }
     let poses = document.world_poses()?;
@@ -274,6 +285,9 @@ fn project(scene: ResolvedScene) -> Result<Document> {
     if let Some(light) = scene.settings.get(LIGHT) {
         document.light = serde_json::from_value::<DirectionalLight>(light.clone())?;
     }
+    if let Some(environment) = scene.settings.get(ENVIRONMENT) {
+        document.environment = serde_json::from_value(environment.clone())?;
+    }
     document.validate()?;
     Ok(document)
 }
@@ -289,12 +303,53 @@ fn project_transform(source: format::Transform) -> (Transform, Option<[f32; 3]>)
     )
 }
 
-pub fn remap_source(source: &mut Scene, remap: impl Fn(&Path) -> PathBuf) {
+fn import_light(value: &serde_json::Value) -> Option<SceneLight> {
+    let kind = match value["kind"].as_str().unwrap_or("point") {
+        "point" => LightKind::Point,
+        "directional" => LightKind::Directional,
+        _ => return None,
+    };
+    let mut light = SceneLight::new(kind);
+    if let Ok(color) = serde_json::from_value::<[f32; 3]>(value["color"].clone()) {
+        light.color = color.map(|value| value.clamp(0., 1.));
+    }
+    if let Some(intensity) = value["intensity"].as_f64() {
+        let scale = match kind {
+            LightKind::Point => std::f32::consts::TAU * 2.,
+            LightKind::Directional => 10_000.,
+        };
+        light.intensity = ((intensity as f32) / scale).clamp(0., 100_000.);
+    }
+    if let Some(range) = value["range"].as_f64() {
+        light.range = (range as f32).clamp(0.01, 10_000.);
+    }
+    light.shadows = value["shadows"].as_bool().unwrap_or(false);
+    if value["enabled"] == false {
+        light.intensity = 0.;
+    }
+    Some(light)
+}
+
+pub fn remap_source(source: &mut Scene, remap: impl Fn(&Path) -> PathBuf) -> bool {
+    let mut changed = false;
     for resource in source.resources.values_mut() {
         if let Some(path) = &mut resource.path {
-            *path = path_string(&remap(Path::new(path)));
+            let replacement = path_string(&remap(Path::new(path)));
+            changed |= replacement != *path;
+            *path = replacement;
         }
     }
+    if let Some(path) = source
+        .settings
+        .get_mut(ENVIRONMENT)
+        .and_then(|value| value.get_mut("map"))
+        && let Some(previous) = path.as_str()
+    {
+        let replacement = path_string(&remap(Path::new(previous)));
+        changed |= replacement != previous;
+        *path = replacement.into();
+    }
+    changed
 }
 
 impl Source {
@@ -427,6 +482,12 @@ fn sync_settings(document: &Document, scene: &mut Scene) -> Result<()> {
             .settings
             .insert(CAMERA.into(), serde_json::to_value(document.camera)?);
     }
+    if scene.settings.contains_key(ENVIRONMENT) || document.environment != Environment::default() {
+        scene.settings.insert(
+            ENVIRONMENT.into(),
+            serde_json::to_value(&document.environment)?,
+        );
+    }
     if document
         .native
         .as_ref()
@@ -502,6 +563,12 @@ fn merge_node(
         display.insert("color".into(), serde_json::to_value(node.color)?);
         display.insert("visible".into(), node.visible.into());
         entity.components.insert(DISPLAY.into(), display.into());
+    }
+    let imported = entity.components.get("light").and_then(import_light);
+    if entity.components.contains_key(SCENE_LIGHT) || node.light != imported {
+        entity
+            .components
+            .insert(SCENE_LIGHT.into(), serde_json::to_value(node.light)?);
     }
     Ok(entity)
 }
@@ -592,6 +659,13 @@ fn sync_inherited(
             display.insert("visible".into(), node.visible.into());
             display.insert("color".into(), serde_json::to_value(node.color)?);
             patch.components.insert(DISPLAY.into(), display.into());
+        }
+        if node.light != old.light {
+            patch.components.insert(
+                SCENE_LIGHT.into(),
+                serde_json::to_value::<Option<SceneLight>>(node.light)?,
+            );
+            patch.remove_components.retain(|kind| kind != SCENE_LIGHT);
         }
     }
     Ok(())

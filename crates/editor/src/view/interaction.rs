@@ -233,6 +233,16 @@ impl View {
                 .camera_visible
                 .then(|| CameraMarker::new(editor.tab().document.camera, matrix, rect))
                 .flatten();
+            let light_markers: Vec<_> = preview
+                .scene
+                .lights()
+                .iter()
+                .filter_map(|light| {
+                    let point = navigation::project(matrix, rect, light.position)?;
+                    rect.contains(point)
+                        .then_some((Target::Node(light.id), point))
+                })
+                .collect();
             if let Some(start) = self.marquee
                 && let Some(cursor) = pointer.pos
             {
@@ -252,12 +262,25 @@ impl View {
                         {
                             hits.push(Target::Camera);
                         }
+                        hits.extend(
+                            light_markers.iter().filter_map(|&(target, point)| {
+                                area.contains(point).then_some(target)
+                            }),
+                        );
                         editor
                             .tab()
                             .select_in_viewport(hits, pointer.modifiers, false);
                     } else if inside {
                         let hit = if marker.as_ref().is_some_and(|marker| marker.hit(cursor)) {
                             Some(Target::Camera)
+                        } else if let Some(&(target, _)) = light_markers
+                            .iter()
+                            .filter(|(_, point)| point.distance_sq(cursor) <= 100.)
+                            .min_by(|(_, a), (_, b)| {
+                                a.distance_sq(cursor).total_cmp(&b.distance_sq(cursor))
+                            })
+                        {
+                            Some(target)
                         } else {
                             let (origin, ray) = camera.ray(rect, cursor);
                             preview.scene.pick(origin, ray).map(Target::Node)
@@ -282,6 +305,17 @@ impl View {
             }
             if let Some(marker) = marker {
                 marker.paint(&painter, editor.tab().selection.contains(Target::Camera));
+            }
+            for (target, point) in light_markers {
+                let selected = editor.tab().selection.contains(target);
+                painter.circle_filled(point, 10., Color32::from_black_alpha(160));
+                crate::components::icon::paint(
+                    ui,
+                    theme::Icon::Lightbulb,
+                    if selected { theme::FOCUS } else { theme::AMBER },
+                    point,
+                    15.,
+                );
             }
             preview
                 .scene
@@ -325,7 +359,7 @@ impl View {
         {
             self.toggle_pilot_next_frame = true;
         }
-        if let Some(error) = &preview.scene.error {
+        if let Some(error) = preview.scene.render_error() {
             painter.text(
                 rect.left_bottom() + egui::vec2(12., -12.),
                 egui::Align2::LEFT_BOTTOM,

@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::lighting::{Environment, SceneLight};
 use crate::{Assets, Camera, DirectionalLight, Material, MeshId, Object, Scene, Transform};
 
 pub mod bevy;
@@ -49,6 +50,8 @@ pub struct Document {
     pub name: String,
     pub camera: Camera,
     pub light: DirectionalLight,
+    #[serde(default)]
+    pub environment: Environment,
     pub nodes: Vec<Node>,
     #[serde(skip)]
     pub native: Option<native::Source>,
@@ -66,6 +69,8 @@ pub struct Node {
     pub mesh_uid: Option<String>,
     pub color: [f32; 3],
     pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub light: Option<SceneLight>,
     pub transform: Transform,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axis_scale: Option<[f32; 3]>,
@@ -83,6 +88,7 @@ impl Node {
             parent: None,
             color: Self::DEFAULT_COLOR,
             visible: true,
+            light: None,
             axis_scale: None,
             transform: Transform {
                 translation: [0.; 3],
@@ -128,6 +134,7 @@ impl Document {
                 color: [1., 0.94, 0.84],
             },
             nodes: Vec::new(),
+            environment: Environment::default(),
             native: None,
         }
     }
@@ -220,7 +227,11 @@ impl Document {
         );
         self.camera.validate()?;
         self.light.validate()?;
+        self.environment.validate()?;
         for node in &self.nodes {
+            if let Some(light) = node.light {
+                light.validate()?;
+            }
             ensure!(
                 node.id != 0 && node.transform.is_valid() && crate::color_is_valid(node.color),
                 "invalid node {}",
@@ -292,6 +303,11 @@ impl Document {
     /// both the current path hint and the stable UID.
     pub fn bind_assets(&mut self, root: &Path) -> Result<()> {
         let index = crate::registry::index(root)?;
+        if let Some(map) = &mut self.environment.map {
+            let mut path = path_string(map);
+            index.read_ref(&mut path, &mut self.environment.map_uid);
+            *map = path.into();
+        }
         for node in &mut self.nodes {
             let Some(mesh) = &mut node.mesh else {
                 continue;
@@ -336,9 +352,12 @@ impl Document {
                 model_override: Some(matrix),
             });
         }
+        let mut lighting = self.lighting(&poses);
+        lighting.resolve_environment(root)?;
         Ok(Scene {
             camera: self.camera,
             light: self.light,
+            lighting,
             objects,
         })
     }

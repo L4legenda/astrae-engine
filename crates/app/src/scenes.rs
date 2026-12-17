@@ -135,6 +135,7 @@ pub fn triangle(assets: &mut Assets) -> Scene {
             direction: [0.0, -0.25, -1.0],
             color: [1.0; 3],
         },
+        lighting: Default::default(),
         objects: vec![Object {
             model_override: None,
             mesh,

@@ -271,3 +271,42 @@ fn nested_scene_saves_overrides_and_survives_file_moves() {
             .is_empty()
     );
 }
+
+#[test]
+fn scene_lighting_survives_native_save_and_player_loading() {
+    use astrae_assets::authoring::Document;
+    use astrae_assets::lighting::LightKind;
+
+    let (dir, root) = project();
+    fs::write(root.join("Sky.hdr"), b"fixture for asset reference").unwrap();
+    let mut editor = Editor::new(dir.path(), "astrae.exe".into()).unwrap();
+    editor.create();
+    editor
+        .tab()
+        .insert_light("Lamp".into(), LightKind::Point, glam::Vec3::new(1., 2., 3.));
+    editor.tab().document.environment.exposure = -1.5;
+    editor.tab().document.environment.ambient = 0.12;
+    editor.tab().document.environment.map = Some("Sky.hdr".into());
+    editor.save(editor.active, "Lighting.scene".into()).unwrap();
+
+    let document = Document::open(&root.join("Lighting.scene"), &root).unwrap();
+    let authored = document.load(&root, &mut Assets::default()).unwrap();
+    assert_eq!(authored.lighting.lights.len(), 1);
+    assert_eq!(
+        authored.lighting.lights[0].position,
+        glam::Vec3::new(1., 2., 3.)
+    );
+    assert_eq!(authored.lighting.lights[0].light.kind, LightKind::Point);
+    assert_eq!(authored.lighting.environment.exposure, -1.5);
+    assert_eq!(authored.lighting.environment.ambient, 0.12);
+    assert!(authored.lighting.needs_pbr());
+    editor
+        .move_file(Path::new("Sky.hdr"), Path::new("NewSky.hdr"))
+        .unwrap();
+    let updated = Document::open(&root.join("Lighting.scene"), &root).unwrap();
+    assert_eq!(
+        updated.environment.map.as_deref(),
+        Some(Path::new("NewSky.hdr"))
+    );
+    assert_eq!(updated.environment.map_uid, document.environment.map_uid);
+}

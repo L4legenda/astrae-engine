@@ -41,7 +41,8 @@ impl SceneRenderer {
     ) -> Result<()> {
         runtime.extract(self.aspect());
         if !runtime.playing() {
-            self.materials.prepare(assets, &runtime.frame);
+            self.materials
+                .prepare(assets, &runtime.frame, &runtime.lighting);
         }
         if !self.materials.active() {
             self.renderer.upload_static(gpu, assets, &runtime.frame)?;
@@ -79,6 +80,7 @@ impl SceneRenderer {
                     target,
                     self.size,
                     &runtime.frame,
+                    &runtime.lighting,
                     self.format,
                     runtime.camera().position.into(),
                     wgpu::Color::BLACK,
