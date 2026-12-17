@@ -94,14 +94,7 @@ pub fn load(path: &Path, asset_root: Option<&Path>, assets: &mut Assets) -> Resu
                 Some(root) => root,
                 None => native::asset_root(path)?,
             };
-            let document = Document::open(path, root)?;
-            let mut scene = document.load(root, assets)?;
-            if let Ok(pbr) = document.load_pbr(root, assets)
-                && !pbr.objects.is_empty()
-            {
-                scene.pbr = Some(pbr);
-            }
-            Ok(scene)
+            Document::open(path, root)?.load(root, assets)
         }
     }
 }
@@ -141,7 +134,7 @@ pub fn triangle(assets: &mut Assets) -> Scene {
             direction: [0.0, -0.25, -1.0],
             color: [1.0; 3],
         },
-        pbr: None,
+        lighting: None,
         objects: vec![Object {
             model_override: None,
             mesh,

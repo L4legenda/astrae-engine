@@ -17,11 +17,11 @@ use crate::game_loop::{Controls, GameLoop};
 use crate::runtime::{CameraUpdate, Runtime};
 use crate::scene_renderer::SceneRenderer;
 
-pub fn run(scene: Scene, assets: &Assets) -> Result<()> {
+pub fn run(scene: Scene, assets: &mut Assets) -> Result<()> {
     run_runtime(Runtime::new(scene, assets), assets)
 }
 
-pub fn run_runtime(runtime: Runtime, assets: &Assets) -> Result<()> {
+pub fn run_runtime(runtime: Runtime, assets: &mut Assets) -> Result<()> {
     let mut app = WindowApp {
         assets,
         runtime,
@@ -44,7 +44,7 @@ struct Display {
 }
 
 impl Display {
-    fn new(events: &ActiveEventLoop, runtime: &mut Runtime, assets: &Assets) -> Result<Self> {
+    fn new(events: &ActiveEventLoop, runtime: &mut Runtime, assets: &mut Assets) -> Result<Self> {
         let window = Arc::new(
             events.create_window(
                 Window::default_attributes()
@@ -88,7 +88,7 @@ impl Display {
         self.window.request_redraw();
     }
 
-    fn draw(&mut self, runtime: &mut Runtime, assets: &Assets, alpha: f32) -> Result<()> {
+    fn draw(&mut self, runtime: &mut Runtime, assets: &mut Assets, alpha: f32) -> Result<()> {
         let Some(frame) = self.surface.acquire()? else {
             return Ok(());
         };
@@ -113,7 +113,7 @@ impl Display {
 }
 
 struct WindowApp<'a> {
-    assets: &'a Assets,
+    assets: &'a mut Assets,
     runtime: Runtime,
     display: Option<Display>,
     input: Input,

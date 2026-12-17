@@ -143,7 +143,7 @@ impl PostProcessor {
             "PBR composite over target",
             "fs_composite",
             format,
-            Some(wgpu::BlendState::ALPHA_BLENDING),
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("PBR post uniform"),
@@ -375,11 +375,7 @@ impl PostProcessor {
             post.tint[0].max(0.0),
             post.tint[1].max(0.0),
             post.tint[2].max(0.0),
-            if post.transparent_background {
-                1.0
-            } else {
-                0.0
-            },
+            0.0,
         ];
         let effects = [
             post.ao_strength.clamp(0.0, 1.0),

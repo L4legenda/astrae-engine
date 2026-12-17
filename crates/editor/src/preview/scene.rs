@@ -2,14 +2,10 @@ use std::{collections::HashMap, path::Path};
 
 use anyhow::Result;
 use astrae_assets::{
-    Assets, DirectionalLight, Material, MaterialId, MeshId,
-    authoring::{
-        Document, Node,
-        native::{NativeEnvironment, NativeLight},
-    },
-    model::{ModelMeshId, PbrMaterialId},
+    Assets, DirectionalLight, Material, MaterialId, MeshId, SceneLighting,
+    authoring::{Document, Node},
 };
-use astrae_render::{Frame, RenderObject};
+use astrae_render::{Frame, RenderObject, SceneMaterials};
 use egui::Rect;
 use glam::{Mat4, Vec3, Vec4};
 
@@ -26,18 +22,12 @@ struct RenderNode {
     mesh: MeshId,
 }
 
-/// One PBR primitive ready for the textured preview renderer.
-pub(super) struct PbrRenderNode {
-    pub(super) mesh: ModelMeshId,
-    pub(super) material: PbrMaterialId,
-    pub(super) model: Mat4,
-    pub(super) joints: Option<Vec<Mat4>>,
-}
-
 /// CPU-side geometry and the indices used for viewport selection.
 pub struct PreviewScene {
     pub(super) assets: Assets,
     pub(super) frame: Frame,
+    pub(super) materials_main: SceneMaterials,
+    pub(super) materials_camera: SceneMaterials,
     pub(super) revision: u64,
     materials: HashMap<[u32; 3], MaterialId>,
     nodes: Vec<RenderNode>,
@@ -47,11 +37,7 @@ pub struct PreviewScene {
     pub error: Option<String>,
     last: Option<Vec<Node>>,
     bounds: HashMap<MeshId, (Vec3, Vec3)>,
-    pub(super) pbr_nodes: Vec<PbrRenderNode>,
-    pub(super) pbr_lights: Vec<NativeLight>,
-    pub(super) pbr_environment: Option<NativeEnvironment>,
-    pub(super) probe_path: Option<std::path::PathBuf>,
-    pub(super) pbr_doc_light: DirectionalLight,
+    pub(super) lighting: Option<SceneLighting>,
 }
 
 impl Default for PreviewScene {
@@ -64,6 +50,8 @@ impl Default for PreviewScene {
                 objects: Vec::new(),
             },
             assets: Assets::default(),
+            materials_main: SceneMaterials::default(),
+            materials_camera: SceneMaterials::default(),
             materials: HashMap::new(),
             nodes: Vec::new(),
             node_meshes: HashMap::new(),
@@ -72,14 +60,7 @@ impl Default for PreviewScene {
             error: None,
             last: None,
             bounds: HashMap::new(),
-            pbr_nodes: Vec::new(),
-            pbr_lights: Vec::new(),
-            pbr_environment: None,
-            probe_path: None,
-            pbr_doc_light: DirectionalLight {
-                direction: [0.4, -0.75, -0.55],
-                color: [1.0, 0.94, 0.84],
-            },
+            lighting: None,
             revision: 0,
         }
     }
@@ -96,18 +77,15 @@ impl PreviewScene {
         let poses = doc.world_poses()?;
         if reload {
             self.assets = Assets::default();
+            self.materials_main = SceneMaterials::default();
+            self.materials_camera = SceneMaterials::default();
             self.materials.clear();
             self.bounds.clear();
         }
         self.nodes.clear();
         self.node_meshes.clear();
         self.frame.objects.clear();
-        self.pbr_nodes.clear();
-        self.pbr_lights = doc.native_lights();
-        self.pbr_environment = doc.native_environment();
-        self.pbr_doc_light = doc.light;
-        self.probe_path =
-            Some(root.join("lighting/office_probe.ktx2")).filter(|path| path.is_file());
+        self.lighting = doc.scene_lighting(root);
         let mut errors = Vec::new();
         for node in &doc.nodes {
             let (model, visible) = poses[&node.id];
@@ -130,50 +108,13 @@ impl PreviewScene {
             let Some(resolved) = resolved else {
                 continue;
             };
-            let mesh = match self.assets.load_mesh(&resolved) {
+            let mesh = match self.assets.load_scene_mesh(&resolved) {
                 Ok(mesh) => mesh,
                 Err(error) => {
                     errors.push(format!("{}: {error:#}", node.name));
                     continue;
                 }
             };
-            // Textured PBR model for the material/lit preview path.
-            if let Ok(model_id) = self.assets.load_model(&resolved) {
-                let pbr_model = self.assets.model(model_id);
-                let rest = pbr_model.rest_pose();
-                let node_matrices = pbr_model.world_matrices(&rest);
-                let joint_sets: Vec<Vec<Mat4>> = (0..pbr_model.skins.len())
-                    .map(|skin| pbr_model.joint_matrices(skin, &node_matrices))
-                    .collect();
-                let mut added = Vec::new();
-                for (model_node, node_matrix) in pbr_model.nodes.iter().zip(&node_matrices) {
-                    if !model_node.visible || model_node.primitives.is_empty() {
-                        continue;
-                    }
-                    if let Some(skin) = model_node.skin {
-                        let joints = joint_sets.get(skin).cloned();
-                        for primitive in &model_node.primitives {
-                            added.push(PbrRenderNode {
-                                mesh: primitive.mesh,
-                                material: primitive.material,
-                                model,
-                                joints: joints.clone(),
-                            });
-                        }
-                    } else {
-                        let transform = model * node_matrix * model_node.mesh_transform;
-                        for primitive in &model_node.primitives {
-                            added.push(PbrRenderNode {
-                                mesh: primitive.mesh,
-                                material: primitive.material,
-                                model: transform,
-                                joints: None,
-                            });
-                        }
-                    }
-                }
-                self.pbr_nodes.extend(added);
-            }
             self.bounds.entry(mesh).or_insert_with(|| {
                 self.assets.mesh(mesh).vertices.iter().fold(
                     (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
@@ -209,12 +150,25 @@ impl PreviewScene {
                 .objects
                 .push(RenderObject::new(mesh, material, model, radius));
         }
+        self.materials_main
+            .prepare(&mut self.assets, &self.frame, self.lighting.is_some());
+        self.materials_camera
+            .prepare(&mut self.assets, &self.frame, self.lighting.is_some());
         self.error = (!errors.is_empty()).then(|| errors.join("\n"));
         self.poses = poses;
         self.children = selection_outline::children(&doc.nodes);
         self.last = Some(doc.nodes.clone());
         self.revision += 1;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn imported_models(
+        &self,
+    ) -> impl Iterator<Item = astrae_assets::model::ModelId> + '_ {
+        self.nodes
+            .iter()
+            .filter_map(|node| self.assets.scene_model(node.mesh))
     }
 
     pub fn pick(&self, origin: Vec3, ray: Vec3) -> Option<u64> {
@@ -398,10 +352,8 @@ mod tests {
         let preview_mesh = preview.assets.mesh(preview.nodes[0].mesh);
         assert_eq!(preview_mesh.indices, runtime_mesh.indices);
         assert_eq!(preview_mesh.vertices.len(), runtime_mesh.vertices.len());
-        assert!(
-            !preview.pbr_nodes.is_empty(),
-            "the textured preview path also loads PBR primitives"
-        );
-        assert!(!preview.pbr_nodes.iter().all(|node| node.joints.is_some()));
+        let preview_model = preview.assets.scene_model(preview.nodes[0].mesh);
+        let runtime_model = runtime_assets.scene_model(runtime.objects[0].mesh);
+        assert_eq!(preview_model.is_some(), runtime_model.is_some());
     }
 }

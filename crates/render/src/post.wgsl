@@ -258,17 +258,8 @@ fn fxaa_color(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
 fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = position.xy * post.size.zw;
     let texel = post.size.zw;
-    let transparent = post.tint.w > 0.5;
-    var coverage = 1.0;
     var color = textureSample(scene_tex, linear_sampler, uv).rgb;
-    if (transparent) {
-        coverage = clamp(textureSample(scene_tex, linear_sampler, uv).a, 0.0, 1.0);
-        if (coverage > 0.001) {
-            color = color / coverage;
-        } else {
-            color = vec3<f32>(0.0);
-        }
-    } else if (post.camera.w > 0.5) {
+    if (post.camera.w > 0.5) {
         color = fxaa_color(uv, texel);
     }
 
@@ -302,6 +293,8 @@ fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
         color += bloom / max(total, 1e-4) * bloom_intensity;
     }
 
+    let alpha = textureSample(scene_tex, linear_sampler, uv).a;
+    color /= max(alpha, 1e-5);
     color *= post.exposure_tonemap.x;
     let kind = post.exposure_tonemap.y;
     if (kind < 0.5) {
@@ -324,5 +317,5 @@ fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
     color = mix(vec3<f32>(luminance), color, saturation);
     color *= post.tint.rgb;
-    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), coverage);
+    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);
 }

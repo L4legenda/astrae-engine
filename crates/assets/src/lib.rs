@@ -57,6 +57,7 @@ pub struct Assets {
     materials: Vec<Material>,
     mesh_paths: HashMap<PathBuf, (MeshId, Option<Vec3>)>,
     material_paths: HashMap<PathBuf, MaterialId>,
+    scene_models: HashMap<MeshId, Option<model::ModelId>>,
     model_meshes: Vec<model::ModelMesh>,
     model_mesh_versions: Vec<u64>,
     pbr_materials: Vec<model::PbrMaterial>,
@@ -121,6 +122,12 @@ impl Assets {
             self.mesh_paths
                 .entry(path)
                 .or_insert((MeshId(id.0 + offsets.mesh), color));
+        }
+        for (mesh, model) in other.scene_models {
+            self.scene_models.insert(
+                MeshId(mesh.0 + offsets.mesh),
+                model.map(|id| ModelId(id.0 + offsets.model)),
+            );
         }
         for (path, id) in other.material_paths {
             self.material_paths
@@ -187,6 +194,36 @@ impl Assets {
         Ok(preview)
     }
 
+    /// Keep the static mesh for picking and simple rendering, with imported materials
+    /// available independently for scenes that use them.
+    pub fn load_scene_mesh(&mut self, path: &Path) -> Result<MeshId> {
+        use model::{ModelPayload, PbrMaterial};
+        let path = canonical_path(path)?;
+        let mesh = self.load_mesh(&path)?;
+        if !self.scene_models.contains_key(&mesh) {
+            let geometry = self.load_canonical_model(&path, ModelPayload::Geometry)?;
+            let fallback = PbrMaterial::default();
+            let authored = self
+                .model(geometry)
+                .nodes
+                .iter()
+                .filter(|node| node.visible)
+                .flat_map(|node| &node.primitives)
+                .any(|part| self.pbr_material(part.material) != &fallback);
+            let model = if authored {
+                Some(self.load_canonical_model(&path, ModelPayload::SceneTextures)?)
+            } else {
+                None
+            };
+            self.scene_models.insert(mesh, model);
+        }
+        Ok(mesh)
+    }
+
+    pub fn scene_model(&self, mesh: MeshId) -> Option<model::ModelId> {
+        self.scene_models.get(&mesh).copied().flatten()
+    }
+
     pub fn load_material(&mut self, path: &Path) -> Result<MaterialId> {
         let path = canonical_path(path)?;
         if let Some(id) = self.material_paths.get(&path) {
@@ -235,7 +272,7 @@ impl Assets {
                 "object {index}: invalid transform"
             );
             let mesh = (|| -> Result<MeshId> {
-                self.load_mesh(&resolve_scene_asset(root, &object.mesh)?)
+                self.load_scene_mesh(&resolve_scene_asset(root, &object.mesh)?)
             })()
             .with_context(|| format!("object {index}, mesh {}", object.mesh.display()))?;
             let material = (|| -> Result<MaterialId> {
@@ -253,7 +290,7 @@ impl Assets {
             camera: document.camera,
             light: document.light,
             objects,
-            pbr: None,
+            lighting: None,
         })
     }
 }
@@ -371,25 +408,12 @@ pub struct Scene {
     pub camera: Camera,
     pub light: DirectionalLight,
     pub objects: Vec<Object>,
-    /// Textured PBR geometry, lights and environment for native scenes whose
-    /// models carry materials (FBX palette or GLB). `None` keeps legacy
-    /// flat-colour rendering.
-    pub pbr: Option<PbrScene>,
+    pub lighting: Option<SceneLighting>,
 }
 
-/// One static (or skinned) PBR primitive of a level.
+/// Authored lights, exposure and image-based lighting for the scene renderer.
 #[derive(Clone)]
-pub struct PbrSceneObject {
-    pub mesh: model::ModelMeshId,
-    pub material: model::PbrMaterialId,
-    pub transform: glam::Mat4,
-    pub joints: Option<Vec<glam::Mat4>>,
-}
-
-/// Material-aware content of a scene for [`crate::model`] rendering.
-#[derive(Clone)]
-pub struct PbrScene {
-    pub objects: Vec<PbrSceneObject>,
+pub struct SceneLighting {
     pub lights: Vec<authoring::native::NativeLight>,
     pub environment: Option<authoring::native::NativeEnvironment>,
     pub probe: Option<PathBuf>,

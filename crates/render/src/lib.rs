@@ -5,6 +5,7 @@ pub mod pbr;
 mod post;
 mod prepare;
 mod renderer;
+mod scene_materials;
 
 pub use gpu::{Gpu, platform_instance, vulkan_instance};
 pub use measurement::{Capture, Timestamps};
@@ -25,3 +26,5 @@ const INSTANCE_LAYOUT: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
     2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4
 ];
 const INSTANCE_BYTES: u64 = size_of::<[[f32; 4]; 4]>() as u64;
+
+pub use scene_materials::SceneMaterials;

@@ -119,9 +119,7 @@ pub struct PostProcess {
     pub ao_bias: f32,
     /// FXAA edge smoothing in the composite pass.
     pub fxaa: bool,
-    /// Composite over existing target content (alpha = scene coverage) instead
-    /// of replacing it. Used by the editor to draw PBR levels over its grid
-    /// backdrop; the caller clears the scene with alpha 0.
+    /// Blend the composite over the target using premultiplied scene coverage.
     pub transparent_background: bool,
 }
 
@@ -540,6 +538,7 @@ impl PbrRenderer {
                 texture_entry(2),
                 texture_entry(3),
                 texture_entry(4),
+                texture_entry(5),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1131,9 +1130,17 @@ impl PbrRenderer {
                     material.emissive[0],
                     material.emissive[1],
                     material.emissive[2],
-                    0.0,
+                    f32::from(matches!(
+                        material.alpha_mode,
+                        AlphaMode::Opaque | AlphaMode::Mask
+                    )),
                 ],
-                metallic_roughness: [metallic, roughness, unlit, 0.0],
+                metallic_roughness: [
+                    metallic,
+                    roughness,
+                    unlit,
+                    f32::from(material.normal_texture.is_some()),
+                ],
                 flags: match material.alpha_mode {
                     AlphaMode::Mask => [1.0, 0.5, material.flutter[0], material.flutter[1]],
                     _ => [0.0, 0.0, material.flutter[0], material.flutter[1]],
@@ -1161,6 +1168,11 @@ impl PbrRenderer {
                 .and_then(|texture| self.textures.get(&texture))
                 .map(|texture| &texture.view)
                 .unwrap_or(&self.fallback_white_srgb.view);
+            let normal = material
+                .normal_texture
+                .and_then(|id| self.textures.get(&id))
+                .map(|texture| &texture.view)
+                .unwrap_or(&self.fallback_white_linear.view);
             let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("PBR material bind group"),
                 layout: &self.material_layout,
@@ -1184,6 +1196,10 @@ impl PbrRenderer {
                     wgpu::BindGroupEntry {
                         binding: 4,
                         resource: wgpu::BindingResource::TextureView(emissive),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(normal),
                     },
                 ],
             });

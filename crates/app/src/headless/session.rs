@@ -270,7 +270,7 @@ impl Session {
         let mut encoder = render.gpu.encoder();
         render.renderer.encode(
             &render.gpu,
-            &self.assets,
+            &mut self.assets,
             &mut self.runtime,
             1.0,
             &render.capture.view,
@@ -354,7 +354,7 @@ fn empty_scene() -> Scene {
             color: [1.0; 3],
         },
         objects: Vec::new(),
-        pbr: None,
+        lighting: None,
     }
 }
 

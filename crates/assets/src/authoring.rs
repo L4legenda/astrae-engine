@@ -98,7 +98,7 @@ impl Node {
             .as_ref()
             .map(|path| {
                 let path = resolve_asset_ref(root, path, self.mesh_uid.as_deref())?;
-                assets.load_mesh(&path)
+                assets.load_scene_mesh(&path)
             })
             .transpose()
     }
@@ -340,68 +340,24 @@ impl Document {
             camera: self.camera,
             light: self.light,
             objects,
-            pbr: None,
+            lighting: self.scene_lighting(root),
         })
     }
 
-    /// Build textured PBR geometry, lights and environment from the editable
-    /// document. Models are loaded through the FBX palette / GLB materials, so
-    /// a level saved in `.scene` keeps its materials without extra resources.
-    pub fn load_pbr(&self, root: &Path, assets: &mut Assets) -> Result<crate::PbrScene> {
-        let poses = self.world_poses()?;
-        let mut objects = Vec::new();
-        for node in &self.nodes {
-            let (matrix, visible) = poses[&node.id];
-            if !visible {
-                continue;
-            }
-            let Some(path) = &node.mesh else {
-                continue;
-            };
-            let resolved = resolve_asset_ref(root, path, node.mesh_uid.as_deref())?;
-            let Ok(model_id) = assets.load_model(&resolved) else {
-                continue;
-            };
-            let model = assets.model(model_id);
-            let rest = model.rest_pose();
-            let node_matrices = model.world_matrices(&rest);
-            let joint_sets: Vec<Vec<glam::Mat4>> = (0..model.skins.len())
-                .map(|skin| model.joint_matrices(skin, &node_matrices))
-                .collect();
-            for (model_node, node_matrix) in model.nodes.iter().zip(&node_matrices) {
-                if !model_node.visible || model_node.primitives.is_empty() {
-                    continue;
-                }
-                if let Some(skin) = model_node.skin {
-                    let joints = joint_sets.get(skin).cloned();
-                    for primitive in &model_node.primitives {
-                        objects.push(crate::PbrSceneObject {
-                            mesh: primitive.mesh,
-                            material: primitive.material,
-                            transform: matrix,
-                            joints: joints.clone(),
-                        });
-                    }
-                } else {
-                    let transform = matrix * node_matrix * model_node.mesh_transform;
-                    for primitive in &model_node.primitives {
-                        objects.push(crate::PbrSceneObject {
-                            mesh: primitive.mesh,
-                            material: primitive.material,
-                            transform,
-                            joints: None,
-                        });
-                    }
-                }
-            }
-        }
-        let probe = Some(root.join("lighting/office_probe.ktx2")).filter(|path| path.is_file());
-        Ok(crate::PbrScene {
-            objects,
-            lights: self.native_lights(),
-            environment: self.native_environment(),
-            probe,
-        })
+    pub fn scene_lighting(&self, root: &Path) -> Option<crate::SceneLighting> {
+        self.native.as_ref()?;
+        let lights = self.native_lights();
+        let environment = self.native_environment();
+        let probe = resolve_asset(root, Path::new("lighting/office_probe.ktx2"))
+            .ok()
+            .filter(|path| path.is_file());
+        (!lights.is_empty() || environment.is_some() || probe.is_some()).then_some(
+            crate::SceneLighting {
+                lights,
+                environment,
+                probe,
+            },
+        )
     }
 }
 

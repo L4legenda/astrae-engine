@@ -1,15 +1,9 @@
 mod scene;
 
-use std::path::PathBuf;
-
 use anyhow::Result;
-use astrae_assets::{Camera, DirectionalLight};
-use astrae_render::{
-    EditorShading, Frame, Gpu, Light, PbrFrame, PbrObject, PbrRenderer, PostProcess, Renderer,
-    Tonemap,
-};
+use astrae_assets::{Camera, DirectionalLight, SceneLighting};
+use astrae_render::{EditorShading, Frame, Gpu, Renderer, SceneMaterials};
 use egui::{Rect, TextureId};
-use glam::Vec3;
 
 use crate::{
     effects::Backdrop,
@@ -72,13 +66,18 @@ impl Preview {
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &PreviewScene,
+        scene: &mut PreviewScene,
         view: &View,
     ) -> Result<()> {
         self.viewport.encode(
             gpu,
             encoder,
-            scene,
+            &scene.assets,
+            &scene.frame,
+            scene.revision,
+            &mut scene.materials_main,
+            scene.lighting.as_ref(),
+            &self.viewport.target.clone(),
             ViewSettings {
                 camera: view.camera(),
                 aspect: aspect(view.rect),
@@ -99,7 +98,7 @@ impl Preview {
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &PreviewScene,
+        scene: &mut PreviewScene,
         camera: Camera,
         light: DirectionalLight,
     ) -> Result<()> {
@@ -113,7 +112,12 @@ impl Preview {
         image.target.encode(
             gpu,
             encoder,
-            scene,
+            &scene.assets,
+            &scene.frame,
+            scene.revision,
+            &mut scene.materials_camera,
+            scene.lighting.as_ref(),
+            &image.target.target.clone(),
             ViewSettings {
                 camera: CameraView::from_camera(camera, 3.),
                 aspect: ASPECT,
@@ -141,8 +145,6 @@ struct ViewSettings {
 struct PreviewTarget {
     size: [u32; 2],
     renderer: Renderer,
-    pbr: PbrRenderer,
-    probe_loaded: Option<PathBuf>,
     backdrop: Backdrop,
     target: wgpu::TextureView,
     texture: TextureId,
@@ -155,8 +157,6 @@ impl PreviewTarget {
         Self {
             size,
             renderer: Renderer::new_editor(gpu, FORMAT, size[0], size[1]),
-            pbr: PbrRenderer::new(gpu, FORMAT, size[0], size[1]),
-            probe_loaded: None,
             backdrop: Backdrop::new(&gpu.device, FORMAT),
             target,
             texture: ui.register_native_texture(&gpu.device, &display, wgpu::FilterMode::Linear),
@@ -178,132 +178,63 @@ impl PreviewTarget {
             self.texture,
         );
         self.renderer.resize(gpu, size[0], size[1]);
-        self.pbr.resize(gpu, size[0], size[1]);
     }
 
     fn reset_assets(&mut self, gpu: &Gpu) {
         self.renderer = Renderer::new_editor(gpu, FORMAT, self.size[0], self.size[1]);
-        self.pbr = PbrRenderer::new(gpu, FORMAT, self.size[0], self.size[1]);
-        self.probe_loaded = None;
         self.geometry_revision = None;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode(
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
-        scene: &PreviewScene,
-        settings: ViewSettings,
-    ) -> Result<()> {
-        let target = self.target.clone();
-        self.encode_into(gpu, encoder, scene, settings, &target)
-    }
-
-    fn encode_into(
-        &mut self,
-        gpu: &Gpu,
-        encoder: &mut wgpu::CommandEncoder,
-        scene: &PreviewScene,
-        settings: ViewSettings,
+        assets: &astrae_assets::Assets,
+        source: &Frame,
+        revision: u64,
+        materials: &mut SceneMaterials,
+        lighting: Option<&SceneLighting>,
         target: &wgpu::TextureView,
+        settings: ViewSettings,
     ) -> Result<()> {
         let matrix = settings.camera.matrix(settings.aspect);
-        let textured = !scene.pbr_nodes.is_empty()
+        let frame = Frame {
+            view_projection: matrix,
+            light_direction: source.light_direction,
+            light_color: source.light_color,
+            objects: Vec::new(),
+        };
+        if materials.active()
             && matches!(
                 settings.shading,
                 EditorShading::Lit | EditorShading::Material
-            );
-        if textured {
-            // Clear the target, draw the editor backdrop + grid first, then
-            // composite the PBR scene over it (transparent background).
-            {
-                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Editor preview clear"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    ..Default::default()
-                });
-            }
-            self.backdrop.encode(
-                &gpu.queue,
+            )
+        {
+            materials.encode(
+                gpu,
+                assets,
                 encoder,
                 target,
-                matrix,
+                self.size,
+                &frame,
+                FORMAT,
                 settings.camera.eye(),
-                settings.grid,
-            );
-            if self.probe_loaded != scene.probe_path {
-                self.probe_loaded = scene.probe_path.clone();
-                if let Some(path) = &scene.probe_path
-                    && let Ok(bytes) = std::fs::read(path)
-                {
-                    let _ = self.pbr.load_environment_ktx2(gpu, &bytes);
-                }
+                lighting,
+                wgpu::Color::TRANSPARENT,
+            )?;
+        } else {
+            if self.geometry_revision != Some(revision) {
+                self.renderer.upload_static(gpu, assets, source)?;
+                self.geometry_revision = Some(revision);
             }
-            let mut objects = Vec::with_capacity(scene.pbr_nodes.len());
-            for node in &scene.pbr_nodes {
-                let mut object = PbrObject::new(node.mesh, node.material, node.model);
-                if let Some(joints) = &node.joints {
-                    object = object.skinned(joints);
-                }
-                objects.push(object);
+            self.renderer.prepare_static(gpu, &frame)?;
+            if settings.shading == EditorShading::Wire {
+                self.renderer.prepare_wire_edges(gpu, assets, source);
             }
-            let lights = preview_lights(scene);
-            let ambient = preview_ambient(scene);
-            let post = preview_post(scene);
-            let frame = PbrFrame {
-                view_projection: matrix,
-                camera_position: settings.camera.eye(),
-                ambient,
-                clear: wgpu::Color {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.0,
-                },
-                lights: &lights,
-                objects: &objects,
-                viewport: [self.size[0] as f32, self.size[1] as f32],
-                clip_plane: [0.0, 0.0, 0.0, 1.0],
-                time: 0.0,
-                post,
-                environment: if scene.probe_path.is_some() {
-                    [0.32, 0.0]
-                } else {
-                    [0.0, 0.0]
-                },
-            };
-            self.pbr
-                .render_into(gpu, &scene.assets, encoder, target, &frame)?;
-            return Ok(());
-        }
-        if self.geometry_revision != Some(scene.revision) {
             self.renderer
-                .upload_static(gpu, &scene.assets, &scene.frame)?;
-            self.geometry_revision = Some(scene.revision);
+                .encode_editor(encoder, target, settings.shading);
         }
-        let frame = Frame {
-            view_projection: matrix,
-            light_direction: scene.frame.light_direction,
-            light_color: scene.frame.light_color,
-            objects: Vec::new(),
-        };
-        self.renderer.prepare_static(gpu, &frame)?;
-        if settings.shading == EditorShading::Wire {
-            self.renderer
-                .prepare_wire_edges(gpu, &scene.assets, &scene.frame);
-        }
-        self.renderer
-            .encode_editor(encoder, target, settings.shading);
         self.backdrop.encode(
             &gpu.queue,
             encoder,
@@ -313,89 +244,6 @@ impl PreviewTarget {
             settings.grid,
         );
         Ok(())
-    }
-}
-
-fn srgb_to_linear(channel: f32) -> f32 {
-    if channel <= 0.04045 {
-        channel / 12.92
-    } else {
-        ((channel + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-fn preview_lights(scene: &PreviewScene) -> Vec<Light> {
-    let mut lights: Vec<Light> = scene
-        .pbr_lights
-        .iter()
-        .filter_map(|light| match light.kind.as_str() {
-            "directional" => {
-                let mut result = Light::directional(
-                    Vec3::from_array(light.direction),
-                    Vec3::from_array(light.color),
-                    light.intensity.max(0.5),
-                );
-                if light.shadows {
-                    result = result.with_shadows();
-                }
-                Some(result)
-            }
-            "point" | "spot" => {
-                let mut result = Light::point(
-                    Vec3::from_array(light.position),
-                    Vec3::from_array(light.color),
-                    light.intensity.max(0.002),
-                    light.range.max(0.1),
-                );
-                if light.shadows {
-                    result = result.with_shadows();
-                }
-                Some(result)
-            }
-            _ => None,
-        })
-        .collect();
-    if lights.is_empty() {
-        let color = scene.pbr_doc_light.color.map(srgb_to_linear);
-        lights.push(Light::directional(
-            Vec3::from_array(scene.pbr_doc_light.direction),
-            Vec3::from_array(color),
-            3.0,
-        ));
-    }
-    lights
-}
-
-fn preview_ambient(scene: &PreviewScene) -> [f32; 3] {
-    match &scene.pbr_environment {
-        Some(environment) => {
-            let linear = environment.ambient_color.map(srgb_to_linear);
-            linear.map(|channel| channel * environment.ambient_brightness * 0.004)
-        }
-        None => [0.22, 0.24, 0.27],
-    }
-}
-
-fn preview_post(scene: &PreviewScene) -> PostProcess {
-    let exposure = match &scene.pbr_environment {
-        Some(environment) => 1.15 * 2.0f32.powf((environment.exposure_ev100 - 5.65) * 0.5),
-        None => 1.2,
-    };
-    PostProcess {
-        tonemap: Tonemap::AgX,
-        exposure,
-        saturation: 1.18,
-        contrast: 1.03,
-        gamma: 0.96,
-        tint: [1.02, 1.0, 0.97],
-        bloom_intensity: 0.05,
-        bloom_threshold: 1.6,
-        bloom_softness: 0.5,
-        ao_strength: 0.62,
-        ao_radius: 0.25,
-        ao_bias: 0.02,
-        fxaa: false,
-        transparent_background: true,
     }
 }
 
@@ -447,22 +295,18 @@ mod tests {
         let document = astrae_assets::authoring::Document::read(&level).expect("level");
         let mut scene = PreviewScene::default();
         scene.sync(&document, &root, false).expect("preview scene");
-        eprintln!(
-            "pbr nodes={} lights={} env={} probe={}",
-            scene.pbr_nodes.len(),
-            scene.pbr_lights.len(),
-            scene.pbr_environment.is_some(),
-            scene.probe_path.is_some()
-        );
-        assert!(!scene.pbr_nodes.is_empty(), "level loaded PBR primitives");
+        assert!(scene.materials_main.active(), "level loaded PBR primitives");
         if level.to_string_lossy().contains("clinic_")
             || level.to_string_lossy().contains("doctor_office")
         {
             assert!(
-                scene
-                    .pbr_nodes
-                    .iter()
-                    .any(|node| to_texture_count(&scene.assets, node.material) > 0),
+                scene.imported_models().any(|model| {
+                    scene.assets.model(model).nodes.iter().any(|node| {
+                        node.primitives
+                            .iter()
+                            .any(|part| to_texture_count(&scene.assets, part.material) > 0)
+                    })
+                }),
                 "clinic palette materials carry textures"
             );
         }
@@ -482,7 +326,17 @@ mod tests {
         };
         let mut encoder = gpu.encoder();
         target
-            .encode_into(&gpu, &mut encoder, &scene, settings, &capture.view)
+            .encode(
+                &gpu,
+                &mut encoder,
+                &scene.assets,
+                &scene.frame,
+                scene.revision,
+                &mut scene.materials_main,
+                scene.lighting.as_ref(),
+                &capture.view,
+                settings,
+            )
             .expect("encode preview");
         capture.copy(&mut encoder);
         gpu.queue.submit([encoder.finish()]);
