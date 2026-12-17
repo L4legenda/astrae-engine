@@ -175,7 +175,7 @@ fn original_composition_matches_packed_scene() {
     let scene = root.join("room.scene");
     let before = fs::read(&scene).unwrap();
     let source = native::open(&scene, &root).unwrap();
-    assert!(source.native.is_none());
+    assert!(source.native.is_some());
     assert!(source.nodes.len() >= 4);
     let packed = root.join("room.sceneb");
     native::cook_to(&scene, &packed).unwrap();
@@ -183,6 +183,91 @@ fn original_composition_matches_packed_scene() {
     assert_eq!(runtime.nodes, source.nodes);
     let mut editor = Editor::new(dir.path(), "astrae.exe".into()).unwrap();
     editor.open("room.scene".into()).unwrap();
-    assert!(editor.save(editor.active, "room.scene".into()).is_err());
-    assert_eq!(fs::read(scene).unwrap(), before);
+    editor.save(editor.active, "room.scene".into()).unwrap();
+    assert_eq!(native::open(&scene, &root).unwrap().nodes, source.nodes);
+    let before = bevy_scene_format::Scene::from_slice(&before).unwrap();
+    assert_eq!(native::read_source(&scene).unwrap().id, before.id);
+}
+
+#[test]
+fn nested_scene_saves_overrides_and_survives_file_moves() {
+    use astrae_assets::authoring::native;
+    use bevy_scene_format::{Entity, Scene};
+
+    let (dir, root) = project();
+    let file = root.join("Child.scene");
+    let mut child = Scene::new("Child");
+    child.entities.push(Entity::new("shape"));
+    fs::write(&file, child.to_source().unwrap()).unwrap();
+    let original = fs::read(&file).unwrap();
+
+    let mut editor = Editor::new(dir.path(), "astrae.exe".into()).unwrap();
+    editor.create();
+    editor
+        .add_scene_instance(Path::new("Child.scene"), glam::Vec3::X)
+        .unwrap();
+    let id = editor
+        .tab()
+        .document
+        .nodes
+        .iter()
+        .find(|node| node.name == "shape")
+        .unwrap()
+        .id;
+    let node = editor
+        .tab()
+        .document
+        .nodes
+        .iter_mut()
+        .find(|node| node.id == id)
+        .unwrap();
+    node.name = "Local name".into();
+    node.visible = false;
+    editor.save(editor.active, "Parent.scene".into()).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), original);
+    let saved = native::read_source(&root.join("Parent.scene")).unwrap();
+    assert_eq!(saved.entities.len(), 1);
+    assert_eq!(
+        saved.entities[0].instance.as_ref().unwrap().overrides["shape"]
+            .name
+            .as_deref(),
+        Some("Local name")
+    );
+    assert!(
+        saved
+            .resources
+            .values()
+            .any(|resource| resource.kind == "scene" && resource.uid.is_some())
+    );
+
+    editor
+        .move_file(Path::new("Child.scene"), Path::new("Renamed.scene"))
+        .unwrap();
+    let parent = native::open(&root.join("Parent.scene"), &root).unwrap();
+    assert!(
+        parent
+            .nodes
+            .iter()
+            .any(|node| node.name == "Local name" && !node.visible)
+    );
+    editor.reset_scene_override(id).unwrap();
+    assert!(
+        editor
+            .tab()
+            .document
+            .nodes
+            .iter()
+            .any(|node| node.id == id && node.name == "shape" && node.visible)
+    );
+    editor.save(editor.active, "Parent.scene".into()).unwrap();
+    assert!(
+        native::read_source(&root.join("Parent.scene"))
+            .unwrap()
+            .entities[0]
+            .instance
+            .as_ref()
+            .unwrap()
+            .overrides
+            .is_empty()
+    );
 }

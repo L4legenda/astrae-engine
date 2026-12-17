@@ -453,6 +453,22 @@ impl Sidebar {
                         });
                     }
                     edit_properties(ui, editor.tab(), &self.query.trim().to_lowercase());
+                    if self.query.is_empty()
+                        && let Some(id) = editor.tab().selected_node()
+                        && editor
+                            .tab()
+                            .document
+                            .native
+                            .as_ref()
+                            .is_some_and(|source| source.is_inherited(id))
+                    {
+                        ui.label(egui::RichText::new("Узел вложенной сцены").color(MUTED));
+                        if ui.add(Button::action("Сбросить переопределения")).clicked()
+                        {
+                            let result = editor.reset_scene_override(id);
+                            editor.report(result);
+                        }
+                    }
                 });
         }
     }

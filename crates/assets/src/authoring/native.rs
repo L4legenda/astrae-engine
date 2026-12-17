@@ -5,7 +5,9 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use bevy_scene_format::{self as format, Entity, ResolvedScene, Resource, Scene};
+use bevy_scene_format::{
+    self as format, Entity, EntityPatch, Instance, ResolvedScene, Resource, Scene,
+};
 use glam::Quat;
 
 use super::{
@@ -21,6 +23,7 @@ const DISPLAY: &str = "astrae.display.v1";
 pub struct Source {
     scene: Arc<Scene>,
     ids: Arc<HashMap<u64, String>>,
+    inherited: Arc<HashMap<u64, Node>>,
     camera: Camera,
     light: DirectionalLight,
 }
@@ -93,35 +96,64 @@ pub fn open(path: &Path, root: &Path) -> Result<Document> {
     if is_packed(path) {
         let bytes = format::read_limited(path, 512 << 20)?;
         let bytes = format::decompress(&bytes)?;
-        return project(format::PackedScene::open(&bytes, None)?.unpack()?);
+        let mut scene = format::PackedScene::open(&bytes, None)?.unpack()?;
+        sort_entities(&mut scene);
+        return project(scene);
     }
     let mut source = read_source(path)?;
     let index = registry::index(root)?;
     bind_scene_refs(&mut source, &index);
-    let composite = source
+    project_source(source, root, None)
+}
+
+fn project_source(source: Scene, root: &Path, old: Option<&Source>) -> Result<Document> {
+    let mut resolved = resolve(&source, root)?;
+    sort_entities(&mut resolved);
+    let previous: HashMap<_, _> = old
+        .into_iter()
+        .flat_map(|source| source.ids.iter().map(|(id, key)| (key.as_str(), *id)))
+        .collect();
+    let mut next = previous.values().copied().max().unwrap_or(0) + 1;
+    let mut ids = HashMap::new();
+    let handles: Vec<_> = resolved
         .entities
         .iter()
-        .any(|entity| entity.instance.is_some());
-    let mut document = project(resolve(&source, root)?)?;
-    if !composite {
-        // The order used for the projection is also used to associate the opaque
-        // authoring IDs with the editor's numeric handles.
-        let mut entities: Vec<_> = source.entities.iter().collect();
-        entities.sort_by(|left, right| (left.order, &left.id).cmp(&(right.order, &right.id)));
-        document.native = Some(Source {
-            ids: Arc::new(
-                entities
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, entity)| (index as u64 + 1, entity.id.clone()))
-                    .collect(),
-            ),
-            scene: Arc::new(source),
-            camera: document.camera,
-            light: document.light,
-        });
+        .map(|entity| {
+            let id = previous
+                .get(entity.id.as_str())
+                .copied()
+                .unwrap_or_else(|| {
+                    let id = next;
+                    next += 1;
+                    id
+                });
+            ids.insert(id, entity.id.clone());
+            id
+        })
+        .collect();
+    let mut document = project(resolved)?;
+    for node in &mut document.nodes {
+        node.id = handles[node.id as usize - 1];
+        node.parent = node.parent.map(|id| handles[id as usize - 1]);
     }
+    document.native = Some(source_snapshot(source, ids, &document));
     Ok(document)
+}
+
+fn source_snapshot(scene: Scene, ids: HashMap<u64, String>, document: &Document) -> Source {
+    let inherited = document
+        .nodes
+        .iter()
+        .filter(|node| ids[&node.id].contains('/'))
+        .map(|node| (node.id, node.clone()))
+        .collect();
+    Source {
+        scene: Arc::new(scene),
+        ids: Arc::new(ids),
+        inherited: Arc::new(inherited),
+        camera: document.camera,
+        light: document.light,
+    }
 }
 
 fn bind_scene_refs(scene: &mut Scene, index: &registry::Index) {
@@ -153,10 +185,13 @@ fn resolve(source: &Scene, root: &Path) -> Result<ResolvedScene> {
         result.map_err(|error| format::Error(format!("{error:#}")))
     })?)
 }
-fn project(mut scene: ResolvedScene) -> Result<Document> {
+fn sort_entities(scene: &mut ResolvedScene) {
     scene
         .entities
         .sort_by(|left, right| (left.order, &left.id).cmp(&(right.order, &right.id)));
+}
+
+fn project(scene: ResolvedScene) -> Result<Document> {
     let ids: HashMap<_, _> = scene
         .entities
         .iter()
@@ -175,7 +210,14 @@ fn project(mut scene: ResolvedScene) -> Result<Document> {
         let mesh_uid = resource.and_then(|resource| resource.uid.clone());
         let mut node = Node::new(
             index as u64 + 1,
-            entity.name.clone().unwrap_or_else(|| entity.id.clone()),
+            entity.name.clone().unwrap_or_else(|| {
+                entity
+                    .id
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&entity.id)
+                    .to_owned()
+            }),
             mesh,
         );
         node.mesh_uid = mesh_uid;
@@ -257,7 +299,121 @@ pub fn remap_source(source: &mut Scene, remap: impl Fn(&Path) -> PathBuf) {
 
 impl Source {
     pub fn remap(&mut self, remap: impl Fn(&Path) -> PathBuf) {
-        remap_source(Arc::make_mut(&mut self.scene), remap);
+        remap_source(Arc::make_mut(&mut self.scene), &remap);
+        for node in Arc::make_mut(&mut self.inherited).values_mut() {
+            if let Some(mesh) = &mut node.mesh {
+                *mesh = remap(mesh);
+            }
+        }
+    }
+
+    pub fn is_inherited(&self, id: u64) -> bool {
+        self.inherited.contains_key(&id)
+    }
+
+    pub fn has_override(&self, id: u64) -> bool {
+        let Some((mount, path)) = self.ids.get(&id).and_then(|id| id.split_once('/')) else {
+            return false;
+        };
+        self.scene.entities.iter().any(|entity| {
+            entity.id == mount
+                && entity
+                    .instance
+                    .as_ref()
+                    .is_some_and(|instance| instance.overrides.contains_key(path))
+        })
+    }
+}
+
+pub fn instantiate(
+    document: &Document,
+    root: &Path,
+    file: &Path,
+    position: glam::Vec3,
+) -> Result<(Document, u64)> {
+    anyhow::ensure!(is_source(file), "Выберите исходный файл .scene");
+    let child = read_source(&resolve_asset_ref(root, file, None)?)?;
+    let (_, mut source) = save(document, false)?;
+    let scene = Arc::make_mut(&mut source.scene);
+    let mut path = path_string(file);
+    let mut uid = None;
+    registry::index(root)?.bind(&mut path, &mut uid);
+    let resource = scene
+        .resources
+        .iter()
+        .find(|(_, resource)| resource.kind == "scene" && resource.path.as_deref() == Some(&path))
+        .map(|(key, _)| key.clone())
+        .unwrap_or_else(|| {
+            let mut key = format!("scene_{}", scene.resources.len());
+            while scene.resources.contains_key(&key) {
+                key.push('_');
+            }
+            let mut resource = Resource::external("scene", path);
+            resource.uid = uid;
+            scene.resources.insert(key.clone(), resource);
+            key
+        });
+    let mut key = format!("instance_{}", scene.entities.len());
+    while scene.entities.iter().any(|entity| entity.id == key) {
+        key.push('_');
+    }
+    let mut entity = Entity::new(&key);
+    entity.name = Some(child.name);
+    entity.transform.translation = position.into();
+    entity.order = scene
+        .entities
+        .iter()
+        .map(|entity| entity.order)
+        .max()
+        .unwrap_or(-1)
+        .saturating_add(1);
+    entity.instance = Some(Instance {
+        resource,
+        overrides: Default::default(),
+    });
+    scene.entities.push(entity);
+    let scene = scene.clone();
+    let next = project_source(scene, root, Some(&source))?;
+    let id = next
+        .native
+        .as_ref()
+        .unwrap()
+        .ids
+        .iter()
+        .find_map(|(id, authored)| (authored == &key).then_some(*id))
+        .context("Экземпляр сцены не найден")?;
+    Ok((next, id))
+}
+
+pub fn reset_override(document: &Document, root: &Path, id: u64) -> Result<Document> {
+    let (_, mut source) = save(document, false)?;
+    let (mount, path) = source
+        .ids
+        .get(&id)
+        .and_then(|id| id.split_once('/'))
+        .context("Узел не принадлежит вложенной сцене")?;
+    let scene = Arc::make_mut(&mut source.scene);
+    if let Some(instance) = scene
+        .entities
+        .iter_mut()
+        .find(|entity| entity.id == mount)
+        .and_then(|entity| entity.instance.as_mut())
+    {
+        instance.overrides.remove(path);
+    }
+    let scene = scene.clone();
+    project_source(scene, root, Some(&source))
+}
+
+fn authored_transform(node: &Node) -> format::Transform {
+    let [x, y, z] = node.transform.rotation_degrees.map(f32::to_radians);
+    format::Transform {
+        translation: node.transform.translation,
+        rotation: Quat::from_euler(glam::EulerRot::XYZ, x, y, z).into(),
+        scale: node
+            .axis_scale
+            .unwrap_or([1.; 3])
+            .map(|axis| axis * node.transform.scale),
     }
 }
 
@@ -294,15 +450,7 @@ fn merge_node(
     }
     entity.parent = node.parent.map(|id| ids[&id].clone());
     if project_transform(entity.transform) != (node.transform, node.axis_scale) {
-        let [x, y, z] = node.transform.rotation_degrees.map(f32::to_radians);
-        entity.transform = format::Transform {
-            translation: node.transform.translation,
-            rotation: Quat::from_euler(glam::EulerRot::XYZ, x, y, z).into(),
-            scale: node
-                .axis_scale
-                .unwrap_or([1.; 3])
-                .map(|axis| axis * node.transform.scale),
-        };
+        entity.transform = authored_transform(node);
     }
     if let Some(mesh) = &node.mesh {
         let path = path_string(mesh);
@@ -381,6 +529,74 @@ fn preserve_sibling_order(entities: &mut [Entity]) {
     }
 }
 
+fn sync_inherited(
+    document: &Document,
+    scene: &mut Scene,
+    ids: &HashMap<u64, String>,
+) -> Result<()> {
+    let Some(source) = &document.native else {
+        return Ok(());
+    };
+    let current: HashMap<_, _> = document.nodes.iter().map(|node| (node.id, node)).collect();
+    let mounts: HashMap<_, _> = scene
+        .entities
+        .iter()
+        .enumerate()
+        .filter(|(_, entity)| entity.instance.is_some())
+        .map(|(index, entity)| (entity.id.clone(), index))
+        .collect();
+    for (&id, old) in source.inherited.iter() {
+        let (mount, path) = source.ids[&id].split_once('/').unwrap();
+        let Some(&index) = mounts.get(mount) else {
+            continue;
+        };
+        let overrides = &mut scene.entities[index].instance.as_mut().unwrap().overrides;
+        let Some(node) = current.get(&id) else {
+            if old
+                .parent
+                .is_some_and(|parent| source.is_inherited(parent) && !current.contains_key(&parent))
+            {
+                overrides.remove(path);
+            } else {
+                overrides.insert(
+                    path.into(),
+                    EntityPatch {
+                        remove: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            continue;
+        };
+        if *node == old {
+            continue;
+        }
+        let patch = overrides.entry(path.into()).or_default();
+        if node.name != old.name {
+            patch.name = Some(node.name.clone());
+        }
+        if node.transform != old.transform || node.axis_scale != old.axis_scale {
+            patch.transform = Some(authored_transform(node));
+        }
+        if node.parent != old.parent {
+            patch.parent = node.parent.map(|parent| ids[&parent].clone());
+            patch.detach = patch.parent.is_none();
+        }
+        if node.visible != old.visible || node.color != old.color {
+            patch.remove_components.retain(|kind| kind != DISPLAY);
+            let mut display = patch
+                .components
+                .get(DISPLAY)
+                .and_then(|value| value.as_object().cloned())
+                .unwrap_or_default();
+            display.insert("visible".into(), node.visible.into());
+            display.insert("color".into(), serde_json::to_value(node.color)?);
+            patch.components.insert(DISPLAY.into(), display.into());
+        }
+    }
+    Ok(())
+}
+
 pub fn save(document: &Document, new_file: bool) -> Result<(Vec<u8>, Source)> {
     document.validate()?;
     let mut scene = document.native.as_ref().map_or_else(
@@ -423,6 +639,13 @@ pub fn save(document: &Document, new_file: bool) -> Result<(Vec<u8>, Source)> {
     }
     for node in &document.nodes {
         let id = &ids[&node.id];
+        if id.contains('/') {
+            continue;
+        }
+        anyhow::ensure!(
+            node.parent.is_none_or(|parent| !ids[&parent].contains('/')),
+            "Локальный узел можно перемещать между узлами текущей сцены"
+        );
         let entity = previous.remove(id).unwrap_or_else(|| {
             let mut entity = Entity::new(id);
             entity.order = next_order;
@@ -432,15 +655,8 @@ pub fn save(document: &Document, new_file: bool) -> Result<(Vec<u8>, Source)> {
         let entity = merge_node(&mut scene, entity, node, &ids)?;
         scene.entities.push(entity);
     }
+    sync_inherited(document, &mut scene, &ids)?;
     preserve_sibling_order(&mut scene.entities);
     let bytes = scene.to_source()?;
-    Ok((
-        bytes,
-        Source {
-            scene: Arc::new(scene),
-            ids: Arc::new(ids),
-            camera: document.camera,
-            light: document.light,
-        },
-    ))
+    Ok((bytes, source_snapshot(scene, ids, document)))
 }

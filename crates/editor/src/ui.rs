@@ -77,6 +77,9 @@ impl Shell {
         let (window, placement) = window;
         let ctx = ui.ctx().clone();
         theme::track_focus(&ctx);
+        if editor.active_scene().is_some() {
+            view.bind_tab(editor);
+        }
         let logo = self
             .logo
             .get_or_insert_with(|| {
@@ -124,10 +127,7 @@ impl Shell {
             .active_tab()
             .filter(|tab| tab.is_model)
             .and_then(|tab| tab.path.clone());
-        if self.viewing_model != viewing_model {
-            self.model_view = View::model_view();
-            self.viewing_model = viewing_model;
-        }
+        self.viewing_model = viewing_model;
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show_inside(ui, |ui| {
@@ -146,7 +146,9 @@ impl Shell {
                     empty_workspace(ui);
                 }
             });
-        if ui.input(|input| input.pointer.any_released() || input.key_pressed(egui::Key::Escape)) {
+        if ui.input(|input| {
+            !input.focused || input.pointer.any_released() || input.key_pressed(egui::Key::Escape)
+        }) {
             editor.dragged_model = None;
         }
         dialogs::show(&ctx, editor);

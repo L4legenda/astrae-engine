@@ -143,7 +143,14 @@ impl PreviewScene {
     }
 
     pub fn pick(&self, origin: Vec3, ray: Vec3) -> Option<u64> {
-        let mut best = f32::INFINITY;
+        self.hit(origin, ray, f32::INFINITY).map(|(id, _)| id)
+    }
+
+    pub fn surface_distance(&self, origin: Vec3, ray: Vec3, limit: f32) -> Option<f32> {
+        self.hit(origin, ray, limit).map(|(_, distance)| distance)
+    }
+
+    fn hit(&self, origin: Vec3, ray: Vec3, mut best: f32) -> Option<(u64, f32)> {
         let mut selected = None;
         for node in &self.nodes {
             let inverse = node.model.inverse();
@@ -175,7 +182,7 @@ impl PreviewScene {
                 }
             }
         }
-        selected
+        selected.map(|id| (id, best))
     }
 
     pub fn paint_selection(

@@ -17,7 +17,7 @@ use crate::{
     thumbnails::{Kind, Thumbnails},
 };
 
-use super::{Action, file_size, filename, menu, stem};
+use super::{Action, file_size, filename, folder_drop, menu, stem};
 
 pub(super) fn card(
     ui: &mut Ui,
@@ -28,15 +28,7 @@ pub(super) fn card(
 ) -> egui::Response {
     let model = !entry.directory && astrae_assets::files::is_model(&entry.path);
     let (rect, _) = ui.allocate_exact_size(vec2(CARD, CARD_HEIGHT), Sense::hover());
-    let response = ui.interact(
-        rect,
-        ui.id().with(&entry.path),
-        if model {
-            Sense::click_and_drag()
-        } else {
-            Sense::click()
-        },
-    );
+    let response = ui.interact(rect, ui.id().with(&entry.path), Sense::click_and_drag());
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -198,11 +190,22 @@ pub(super) fn card_action(
     entry: &Entry,
     action: &mut Option<Action>,
 ) {
-    if !entry.directory
-        && astrae_assets::files::is_model(&entry.path)
-        && response.drag_started_by(egui::PointerButton::Primary)
-    {
-        *action = Some(Action::Drag(entry.path.clone()));
+    if entry.directory && folder_drop(&response, &entry.path, action) {
+        ui.painter().rect_stroke(
+            response.rect,
+            10.,
+            Stroke::new(1.5_f32, GOLD),
+            StrokeKind::Inside,
+        );
+    }
+    if response.drag_started_by(egui::PointerButton::Primary) {
+        response.dnd_set_drag_payload(entry.path.clone());
+        if !entry.directory
+            && (astrae_assets::files::is_model(&entry.path)
+                || astrae_assets::authoring::native::is_source(&entry.path))
+        {
+            *action = Some(Action::Drag(entry.path.clone()));
+        }
     } else if response.double_clicked() {
         *action = Some(if entry.directory {
             Action::Enter(entry.path.clone())

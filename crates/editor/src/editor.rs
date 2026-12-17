@@ -313,6 +313,22 @@ impl Editor {
         Ok(())
     }
 
+    pub fn add_scene_instance(&mut self, path: &Path, point: Vec3) -> Result<()> {
+        let tab = self
+            .active_scene()
+            .context("Откройте сцену для добавления экземпляра")?;
+        let (document, id) = native::instantiate(&tab.document, &self.root, path, point)?;
+        self.tab().replace_scene(document, id);
+        Ok(())
+    }
+
+    pub fn reset_scene_override(&mut self, id: u64) -> Result<()> {
+        let tab = self.active_scene().context("Сцена не открыта")?;
+        let document = native::reset_override(&tab.document, &self.root, id)?;
+        self.tab().replace_scene(document, id);
+        Ok(())
+    }
+
     pub fn tab_index(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.id == id)
     }

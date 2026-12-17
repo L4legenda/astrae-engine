@@ -54,6 +54,7 @@ enum Action {
     Open(PathBuf),
     Drag(PathBuf),
     Move(PathBuf),
+    DropIn(PathBuf, PathBuf),
     NewFolder,
     NewScene,
 }
@@ -96,10 +97,28 @@ impl Action {
                     old: path,
                 })
             }
+            Self::DropIn(path, folder) => {
+                editor.dragged_model = None;
+                if let Some(name) = path.file_name() {
+                    let result = editor.move_file(&path, &folder.join(name));
+                    editor.report(result);
+                }
+            }
             Self::NewFolder => editor.request_new_folder(),
             Self::NewScene => editor.request_new_scene_in_folder(),
         }
     }
+}
+
+fn folder_drop(response: &egui::Response, folder: &Path, action: &mut Option<Action>) -> bool {
+    let accepts = |path: &Path| !folder.starts_with(path) && path.parent() != Some(folder);
+    let hovered = response
+        .dnd_hover_payload::<PathBuf>()
+        .is_some_and(|path| accepts(&path));
+    if hovered && let Some(path) = response.dnd_release_payload::<PathBuf>() {
+        *action = Some(Action::DropIn(path.as_ref().clone(), folder.to_owned()));
+    }
+    hovered
 }
 
 impl Drawer {

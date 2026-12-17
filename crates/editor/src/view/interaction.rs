@@ -28,6 +28,7 @@ impl View {
             ui.available_size().max(Vec2::splat(1.)),
             egui::Sense::click_and_drag(),
         );
+        self.bind_tab(editor);
         let model = editor.active_tab().is_some_and(|tab| tab.is_model);
         let tab_id = editor.tab().id;
         if std::mem::take(&mut self.toggle_pilot_next_frame) {
@@ -180,12 +181,21 @@ impl View {
         if let Some(texture) = preview.viewport {
             painter.image(texture, self.rect, uv(), Color32::WHITE);
         }
+        editor.tab().free_view = Some(self.free);
         if model {
             return;
         }
 
         let rect = self.rect;
         if !self.piloting() {
+            self.place_asset(
+                ui,
+                editor,
+                preview.scene,
+                &pointer,
+                inside && !resizing,
+                camera,
+            );
             let mut gizmo = Gizmo::new(editor.tab(), camera, rect, self.tool, self.local_space);
             let mut hot = if can_start && self.navigation.is_none() {
                 pointer.pos.and_then(|pos| gizmo.as_ref()?.hit(pos))
@@ -278,25 +288,6 @@ impl View {
                 .paint_selection(&painter, editor.tab(), camera, rect);
             if let Some(gizmo) = gizmo {
                 gizmo.paint(&painter, hot);
-            }
-            if pointer.released[0]
-                && pointer.focused
-                && !resizing
-                && inside
-                && editor.dialog.is_none()
-                && !egui::Popup::is_any_open(ui.ctx())
-                && let Some(cursor) = pointer.pos
-                && let Some(path) = editor.dragged_model.take()
-            {
-                let (start, ray) = camera.ray(rect, cursor);
-                let distance = -start.y / ray.y;
-                let point = if ray.y.abs() > 0.02 && (0.0..1000.).contains(&distance) {
-                    start + ray * distance
-                } else {
-                    camera.pivot
-                };
-                let result = editor.add_model(path, point);
-                editor.report(result);
             }
             self.navigator.paint(
                 &painter,

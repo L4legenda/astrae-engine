@@ -22,6 +22,7 @@ pub struct Tab {
     pub folded: HashSet<u64>,
     pub camera_visible: bool,
     pub is_model: bool,
+    pub free_view: Option<crate::navigation::CameraView>,
     saved: Option<Document>,
     undo: VecDeque<Document>,
     redo: Vec<Document>,
@@ -53,6 +54,7 @@ impl Tab {
             folded: HashSet::new(),
             camera_visible: true,
             is_model: false,
+            free_view: None,
             saved,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -152,6 +154,23 @@ impl Tab {
         node.transform.translation = position.into();
         self.document.nodes.push(node);
         self.selection.replace(Some(Target::Node(id)));
+        self.checkpoint(before);
+    }
+    pub(super) fn replace_scene(&mut self, document: Document, selected: u64) {
+        let before = std::mem::replace(&mut self.document, document);
+        self.next_id = self.next_id.max(
+            self.document
+                .nodes
+                .iter()
+                .map(|node| node.id)
+                .max()
+                .unwrap_or(0)
+                + 1,
+        );
+        let target = Target::Node(selected);
+        self.selection.replace(Some(target));
+        self.selection.prune(&self.document);
+        self.reveal_in_tree = self.selection.active();
         self.checkpoint(before);
     }
     pub fn select_in_viewport(

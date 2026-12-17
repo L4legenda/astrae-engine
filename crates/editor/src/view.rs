@@ -5,6 +5,7 @@ use glam::Vec3;
 
 mod camera;
 mod interaction;
+mod placement;
 
 use crate::{
     editor::{Editor, Tab},
@@ -38,6 +39,8 @@ pub struct View {
     pub local_space: bool,
     pub snap: bool,
     free: CameraView,
+    viewed_tab: Option<u64>,
+    placement_preview: Option<placement::PlacementPreview>,
     pilot: Option<Pilot>,
     toggle_pilot_next_frame: bool,
     navigation: Option<Navigation>,
@@ -59,6 +62,8 @@ impl Default for View {
             local_space: false,
             snap: false,
             free: CameraView::default(),
+            viewed_tab: None,
+            placement_preview: None,
             pilot: None,
             toggle_pilot_next_frame: false,
             navigation: None,
@@ -83,8 +88,28 @@ impl View {
         view
     }
 
+    pub fn bind_tab(&mut self, editor: &mut Editor) {
+        let tab = editor.active_tab().map(|tab| tab.id);
+        if self.viewed_tab == tab {
+            return;
+        }
+        self.clear_interaction(editor);
+        self.viewed_tab = tab;
+        self.free = editor
+            .active_tab()
+            .and_then(|tab| tab.free_view)
+            .unwrap_or_else(|| {
+                if editor.active_tab().is_some_and(|tab| tab.is_model) {
+                    Self::model_view().free
+                } else {
+                    CameraView::default()
+                }
+            });
+    }
+
     pub fn clear_interaction(&mut self, editor: &mut Editor) {
         self.toggle_pilot_next_frame = false;
+        self.placement_preview = None;
         self.finish_editing(editor);
         self.stop_pilot(editor);
         self.camera_card_visible = false;
