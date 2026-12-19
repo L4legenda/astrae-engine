@@ -27,8 +27,8 @@ pub struct ModelProp {
     pub model: ModelId,
     pub transform: Mat4,
     pub visible: bool,
-    /// Optional rim highlight applied to all parts.
-    pub glow: [f32; 4],
+    /// Fade the whole prop together, including independently animated parts.
+    pub hover_fade: crate::interaction_outline::HoverFade,
     /// Alpha multiplier applied to all parts (used for the clipboard fade).
     pub opacity: f32,
     pub paper_motion: Option<(usize, PaperMotion)>,
@@ -110,7 +110,7 @@ impl ModelProp {
             model: model_id,
             transform,
             visible: true,
-            glow: [0.0; 4],
+            hover_fade: Default::default(),
             opacity: 1.0,
             paper_motion: None,
             parts,
@@ -652,7 +652,7 @@ impl ModelProp {
             return;
         }
         let rim = if self.outlines.is_empty() {
-            self.glow
+            self.hover_fade.rim()
         } else {
             [0.0; 4]
         };
@@ -700,14 +700,15 @@ impl ModelProp {
             object.motion_id = Some(part.motion_id);
             out.push(object);
         }
-        if self.glow[3] > 0.001 {
+        if self.hover_fade.alpha() > 0.001 {
             out.extend(
                 self.outlines
                     .iter()
                     .filter(|(node, _, _)| !self.hidden_nodes.contains(node))
                     .map(|&(node, mesh, material)| {
                         PbrObject::new(mesh, material, self.node_world_transform(node))
-                            .with_glow(crate::interaction_outline::COLOR)
+                            .with_glow(self.hover_fade.outline())
+                            .with_opacity(self.opacity)
                             .as_outline()
                     }),
             );

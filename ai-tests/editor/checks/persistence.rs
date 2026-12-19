@@ -259,6 +259,32 @@ fn dirty_tab_uses_a_stable_close_slot_and_shows_the_cross_on_hover() {
     assert!(!saved_dot);
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn closing_a_scene_does_not_flash_a_red_outline_on_the_next_tab() {
+    let (project, _) = project();
+    let mut editor = Editor::new(project.path(), "astrae.exe".into()).unwrap();
+    editor.create();
+    let ctx = egui::Context::default();
+    crate::theme::style(&ctx);
+    let draw = |editor: &Editor| {
+        ctx.run_ui(Default::default(), |ui| {
+            ui.horizontal(|ui| {
+                for (index, tab) in editor.tabs.iter().enumerate() {
+                    let _ = crate::ui::scene_tab(ui, tab, index == editor.active);
+                }
+            });
+        })
+    };
+    let _ = draw(&editor);
+    editor.close(0);
+    let output = draw(&editor);
+    assert!(!output.shapes.iter().any(|entry| {
+        matches!(&entry.shape, egui::Shape::Rect(rect) if rect.stroke.color == egui::Color32::RED)
+    }));
+    assert!(ctx.options(|options| options.warn_on_id_clash));
+}
+
 #[test]
 fn undo_to_saved_content_clears_the_native_dirty_marker_after_save_as() {
     let (project, _) = project();

@@ -179,6 +179,7 @@ dependencies = [
  "astrae-assets",
  "astrae-clinic",
  "astrae-ecs",
+ "astrae-physics",
  "astrae-platform",
  "astrae-render",
  "glam 0.30.10",
@@ -225,6 +226,7 @@ dependencies = [
  "anyhow",
  "astrae-assets",
  "astrae-audio",
+ "astrae-physics",
  "astrae-platform",
  "astrae-render",
  "bevy-scene-format",
@@ -280,6 +282,20 @@ dependencies = [
  "astrae-assets",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "astrae-physics"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "astrae-assets",
+ "astrae-ecs",
+ "bytemuck",
+ "glam 0.30.10",
+ "pollster",
+ "rapier3d",
+ "wgpu",
 ]
 
 [[package]]

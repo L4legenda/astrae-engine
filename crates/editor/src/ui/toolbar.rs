@@ -113,7 +113,8 @@ pub(super) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor, view: &mut Vie
                         }
                     });
                 });
-            if !has_scene && !editor.playing() {
+            let playing = editor.playing();
+            if !has_scene && !playing {
                 ui.label(
                     RichText::new("Откройте сцену в файловом менеджере")
                         .size(12.)
@@ -121,10 +122,10 @@ pub(super) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor, view: &mut Vie
                 );
                 return;
             }
-            let (glyph, label) = if editor.playing() {
-                (Icon::Stop, "Остановить")
+            let (glyph, label, tint) = if playing {
+                (Icon::Stop, "Остановить", Color32::from_rgb(255, 112, 94))
             } else {
-                (Icon::Play, "Запустить")
+                (Icon::Play, "Запустить", Color32::from_rgb(115, 219, 102))
             };
             let galley = ui.painter().layout_no_wrap(
                 label.to_owned(),
@@ -139,7 +140,7 @@ pub(super) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor, view: &mut Vie
             icon::paint(
                 ui,
                 glyph,
-                Color32::from_rgb(115, 219, 102),
+                tint,
                 egui::pos2(rect.left() + 19., rect.center().y),
                 16.,
             );

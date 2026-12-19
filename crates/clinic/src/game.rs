@@ -25,7 +25,7 @@ use crate::locations::{
     TOILET_ARRIVAL_YAW,
 };
 use crate::menu::{self, MenuActions};
-use crate::office::{HOVER_GLOW, Hover, Office, PLAYER_SCALE, Patients, SPAWN, SPAWN_YAW, Stress};
+use crate::office::{Hover, Office, PLAYER_SCALE, Patients, SPAWN, SPAWN_YAW, Stress};
 use crate::paper::PaperAction;
 use crate::rooms::Room;
 use crate::scene::{self, Level};
@@ -1225,14 +1225,17 @@ impl Game {
             crate::markers::draw(ctx, view_projection, destination, time);
         }
         self.handbook.show(ctx);
-        if self.injection.is_open() {
+        if self.injection.is_open()
+            && let Some(office) = &self.office
+        {
             let size = ctx.content_rect().size();
-            let guide = self
-                .office
-                .as_ref()
-                .and_then(|office| office.injection_guide(Vec2::new(size.x, size.y)));
-            if self.injection.show(ctx, guide) {
-                self.injection.close();
+            if let Some(guide) = office.injection_guide(Vec2::new(size.x, size.y)) {
+                // Paint the stopper ring without creating a pointer-catching UI area.
+                ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("vial_stopper_guide"),
+                ))
+                .add(guide);
             }
         }
         if let Some(ending) = &self.ending {
@@ -1288,7 +1291,7 @@ impl Game {
         let office = self.office.as_ref()?;
         if self.room == Room::Office {
             crate::frame_objects(&office.level, objects);
-            if office.hover() == Hover::Book
+            if office.book_fade.alpha() > 0.001
                 && !office.handbook_open
                 && let Some(parts) = office.level.groups.get("Book")
             {
@@ -1296,20 +1299,26 @@ impl Game {
                     .filter(|index| !office.level.hidden_objects.contains(index));
                 for (index, object) in indices.zip(objects.iter_mut()) {
                     if parts.contains(&index) {
-                        object.glow = HOVER_GLOW;
+                        object.glow = office.book_fade.rim();
                         object.outline = true;
                     }
                 }
             }
             office.door_highlight.append(objects);
-            if matches!(office.hover(), Hover::Chair | Hover::Desk) {
+            if office.workstation_fade.alpha() > 0.001 {
                 if !office.seated
                     && let Some(desk) = office.workstation_outlines[0]
                 {
-                    objects.push(crate::interaction_outline::render(desk));
+                    objects.push(crate::interaction_outline::render(
+                        desk,
+                        office.workstation_fade,
+                    ));
                 }
                 if let Some(chair) = office.workstation_outlines[1] {
-                    objects.push(crate::interaction_outline::render(chair));
+                    objects.push(crate::interaction_outline::render(
+                        chair,
+                        office.workstation_fade,
+                    ));
                 }
             }
             office.player.append_objects(objects);
@@ -1341,9 +1350,9 @@ impl Game {
             if let Some(book) = &office.book_prop {
                 let start = objects.len();
                 book.append_objects(objects);
-                if matches!(office.hover(), Hover::Book) {
+                if office.book_fade.alpha() > 0.001 {
                     for object in &mut objects[start..] {
-                        object.glow = HOVER_GLOW;
+                        object.glow = office.book_fade.rim();
                         object.outline = true;
                     }
                 }
@@ -1382,10 +1391,12 @@ impl Game {
         let location = self.location.as_ref()?;
         crate::frame_objects(&location.level, objects);
         location.door_highlight.append(objects);
-        if let LocationHover::Seat(index) = location.hover()
-            && let Some(outline) = location.seat_outlines.get(index).copied().flatten()
-        {
-            objects.push(crate::interaction_outline::render(outline));
+        for (outline, fade) in location.seat_outlines.iter().zip(location.seat_fades) {
+            if let Some(object) = outline
+                && fade.alpha() > 0.001
+            {
+                objects.push(crate::interaction_outline::render(*object, fade));
+            }
         }
         office.player.append_objects(objects);
         for prop in &location.props {
@@ -1816,6 +1827,60 @@ mod tests {
         let clip = view_projection * world.extend(1.0);
         let ndc = clip.truncate() / clip.w;
         Vec2::new((ndc.x * 0.5 + 0.5) * width, (0.5 - ndc.y * 0.5) * height)
+    }
+
+    #[test]
+    fn desk_and_chair_share_one_fade_while_picking_stays_immediate() {
+        let mut game = Game::silent(root());
+        game.start_game().unwrap();
+        let mut input = Input {
+            screen_size: Vec2::new(1280.0, 720.0),
+            ..Default::default()
+        };
+        let dt = 1.0 / 60.0;
+        for _ in 0..300 {
+            input.pressed.clear();
+            input.pressed.extend(dialogue_key(&game));
+            game.update(dt, &input);
+        }
+        input.pressed.clear();
+        let strengths = |game: &Game| {
+            let mut objects = Vec::new();
+            game.prepare_frame(1280.0 / 720.0, &mut objects).unwrap();
+            objects
+                .iter()
+                .filter(|o| o.outline_only)
+                .map(|o| o.glow[3])
+                .collect::<Vec<_>>()
+        };
+        assert!(strengths(&game).is_empty());
+        let office = game.office.as_ref().unwrap();
+        let point = |world| office.camera.project_to_screen(world, input.screen_size);
+        let desk = point(Vec3::new(-2.25, 0.90, -2.4));
+        let chair = point(crate::office::SEAT + Vec3::Y * 0.45);
+        input.mouse_position = desk;
+        game.update(dt, &input);
+        assert_eq!(game.office.as_ref().unwrap().hover(), Hover::Desk);
+        let first = strengths(&game);
+        assert_eq!(first.len(), 2);
+        assert!(first[0] > 0.0 && first[0] < 1.0 && first[0] == first[1]);
+        for _ in 0..8 {
+            game.update(dt, &input);
+        }
+        input.mouse_position = chair;
+        game.update(dt, &input);
+        assert_eq!(game.office.as_ref().unwrap().hover(), Hover::Chair);
+        assert_eq!(strengths(&game), [1.0, 1.0]);
+
+        input.mouse_position = None;
+        game.update(dt, &input);
+        assert_eq!(game.office.as_ref().unwrap().hover(), Hover::None);
+        let tail = strengths(&game);
+        assert!(tail[0] > 0.0 && tail[0] < 1.0 && tail[0] == tail[1]);
+        for _ in 0..12 {
+            game.update(dt, &input);
+        }
+        assert!(strengths(&game).is_empty());
     }
 
     fn complete_shift(game: &mut Game, input: &mut Input) {
@@ -2658,6 +2723,41 @@ mod tests {
             game.update(dt, &input);
         }
         assert!(!game.injection.docked, "the plunger starts locked");
+
+        // The vial ring is drawn directly. The former dose panel and its
+        // buttons must not intercept drags across the lower part of the table.
+        let context = egui::Context::default();
+        crate::ui::setup_fonts(&context, &root());
+        let guide = game
+            .office
+            .as_ref()
+            .unwrap()
+            .injection_guide(input.screen_size)
+            .unwrap();
+        for pos in [
+            egui::pos2(640.0, 360.0),
+            egui::pos2(640.0, 620.0),
+            egui::pos2(446.0, 672.0),
+            egui::pos2(834.0, 672.0),
+        ] {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let output = context.run_ui(raw, |ui| {
+                game.ui(ui.ctx(), &mut UiActions::default(), &mut Vec::new());
+            });
+            assert!(
+                output.shapes.iter().any(|s| s.shape == guide),
+                "missing vial ring"
+            );
+            assert!(!context.egui_wants_pointer_input(), "blocked at {pos:?}");
+        }
+
         // Grip the visible barrel and guide the physical needle to the port.
         let office = game.office.as_ref().unwrap();
         let grip = office.props[1].transform.transform_point3(Vec3::Y * 0.065);

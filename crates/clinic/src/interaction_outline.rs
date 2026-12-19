@@ -1,4 +1,4 @@
-//! Dedicated interaction outlines, with the seams welded independently of the visible mesh.
+//! Shared hover transitions and compact silhouette meshes for grouped props.
 
 use std::collections::HashMap;
 
@@ -9,7 +9,30 @@ use glam::{Mat4, Vec3};
 
 use crate::scene::{Level, SceneObject};
 
-pub const COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// Keep the interaction immediate while the visible highlight eases in and out.
+#[derive(Default, Clone, Copy)]
+pub struct HoverFade(f32);
+
+impl HoverFade {
+    pub fn update(&mut self, hovered: bool, dt: f32) {
+        let target = f32::from(hovered);
+        let duration = if hovered { 0.12 } else { 0.18 };
+        let limit = dt.max(0.0) / duration;
+        self.0 += (target - self.0).clamp(-limit, limit);
+    }
+
+    pub fn alpha(self) -> f32 {
+        self.0 * self.0 * (3.0 - 2.0 * self.0)
+    }
+
+    pub fn rim(self) -> [f32; 4] {
+        [0.11, 0.62, 0.48, self.alpha() * 0.75]
+    }
+
+    pub fn outline(self) -> [f32; 4] {
+        [0.0, 0.0, 0.0, self.alpha()]
+    }
+}
 
 pub fn for_group(assets: &mut Assets, level: &Level, name: &str) -> Option<SceneObject> {
     let mut objects = level
@@ -37,19 +60,20 @@ pub fn for_group(assets: &mut Assets, level: &Level, name: &str) -> Option<Scene
     })
 }
 
-pub fn render(object: SceneObject) -> PbrObject<'static> {
+pub fn render(object: SceneObject, fade: HoverFade) -> PbrObject<'static> {
     PbrObject::new(object.mesh, object.material, object.transform)
-        .with_glow(COLOR)
+        .with_glow(fade.outline())
         .as_outline()
 }
 
+/// Batch static parts into one mask draw. The silhouette pass is two-sided
+/// and uses positions and height only, so hard normal seams can share a vertex.
 pub fn weld(
     assets: &mut Assets,
     sources: impl IntoIterator<Item = (ModelMeshId, Mat4)>,
 ) -> Option<ModelMeshId> {
     let mut welded = HashMap::new();
     let mut positions = Vec::new();
-    let mut normals = Vec::new();
     let mut indices = Vec::new();
     for (mesh, transform) in sources {
         let source = assets.model_mesh(mesh);
@@ -64,32 +88,15 @@ pub fn weld(
                 *welded.entry(key).or_insert_with(|| {
                     let index = positions.len() as u32;
                     positions.push(position);
-                    normals.push(Vec3::ZERO);
                     index
                 })
             })
             .collect();
-        let reverse = transform.determinant() < 0.0;
         for triangle in source.indices.chunks_exact(3) {
-            let a = remap[triangle[0] as usize];
-            let mut b = remap[triangle[1] as usize];
-            let mut c = remap[triangle[2] as usize];
-            if reverse {
-                std::mem::swap(&mut b, &mut c);
+            let [a, b, c] = [0, 1, 2].map(|i| remap[triangle[i] as usize]);
+            if a != b && a != c && b != c {
+                indices.extend([a, b, c]);
             }
-            let triangle = [a, b, c];
-            let [pa, pb, pc] = triangle.map(|index| positions[index as usize]);
-            let Some(normal) = (pb - pa).cross(pc - pa).try_normalize() else {
-                continue;
-            };
-            for (corner, index) in triangle.into_iter().enumerate() {
-                let pivot = positions[index as usize];
-                let left = positions[triangle[(corner + 1) % 3] as usize] - pivot;
-                let right = positions[triangle[(corner + 2) % 3] as usize] - pivot;
-                let angle = left.cross(right).length().atan2(left.dot(right));
-                normals[index as usize] += normal * angle;
-            }
-            indices.extend([a, b, c]);
         }
     }
     if indices.is_empty() {
@@ -102,15 +109,11 @@ pub fn weld(
     let height = (top - bottom).max(0.0001);
     let vertices = positions
         .into_iter()
-        .zip(normals)
-        .map(|(p, n)| {
-            let normal = n.try_normalize().unwrap_or(Vec3::Y);
-            ModelVertex {
-                position: p.to_array(),
-                normal: normal.to_array(),
-                color: [((p.y - bottom) / height).clamp(0.0, 1.0), 0.0, 0.0, 1.0],
-                ..Default::default()
-            }
+        .map(|p| ModelVertex {
+            position: p.to_array(),
+            normal: Vec3::Y.to_array(),
+            color: [((p.y - bottom) / height).clamp(0.0, 1.0), 0.0, 0.0, 1.0],
+            ..Default::default()
         })
         .collect();
     Some(assets.add_model_mesh(ModelMesh {
@@ -126,7 +129,7 @@ pub fn weld(
 #[derive(Default)]
 pub struct DoorHighlight {
     panels: Vec<SceneObject>,
-    amount: f32,
+    fade: HoverFade,
 }
 
 impl DoorHighlight {
@@ -144,20 +147,17 @@ impl DoorHighlight {
                     panel(assets, level, name, clearance, width)
                 })
                 .collect(),
-            amount: 0.0,
+            fade: HoverFade::default(),
         }
     }
 
     pub fn update(&mut self, hovered: bool, dt: f32) {
-        let target = f32::from(hovered);
-        let duration = if target > self.amount { 0.12 } else { 0.18 };
-        let limit = dt.max(0.0) / duration;
-        self.amount += (target - self.amount).clamp(-limit, limit);
+        self.fade.update(hovered, dt);
     }
 
     pub fn append<'a>(&self, objects: &mut Vec<PbrObject<'a>>) {
-        if self.amount > 0.0 {
-            let alpha = self.amount * self.amount * (3.0 - 2.0 * self.amount);
+        let alpha = self.fade.alpha();
+        if alpha > 0.0 {
             objects.extend(self.panels.iter().map(|panel| {
                 PbrObject::new(panel.mesh, panel.material, panel.transform).with_opacity(alpha)
             }));
@@ -258,7 +258,7 @@ mod tests {
     use crate::rooms::Room;
 
     #[test]
-    fn weld_keeps_source_surfaces_and_averages_normals_at_material_seams() {
+    fn weld_preserves_the_visible_mesh_and_builds_one_height_range_across_seams() {
         let mut assets = Assets::default();
         let add_quad = |assets: &mut Assets, normal: Vec3, u: Vec3, v: Vec3| {
             assets.add_model_mesh(ModelMesh {
@@ -290,7 +290,6 @@ mod tests {
         assert_eq!(mesh.indices.len(), 36);
         for v in &mesh.vertices {
             let pos = Vec3::from(v.position);
-            assert!(Vec3::from(v.normal).dot(pos.normalize()) > 0.999);
             assert_eq!(v.color[0], (pos.y + 1.0) * 0.5);
         }
         assert_eq!(

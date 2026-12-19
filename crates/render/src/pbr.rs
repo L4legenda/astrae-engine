@@ -17,6 +17,7 @@ use wgpu::util::DeviceExt;
 mod instances;
 #[path = "motion.rs"]
 mod motion;
+mod outline;
 use instances::InstanceBuffers;
 pub use motion::MotionId;
 
@@ -256,7 +257,7 @@ pub struct PbrObject<'a> {
     pub joints: Option<&'a [Mat4]>,
     /// Optional rim highlight: linear rgb colour and amount (0 = off).
     pub glow: [f32; 4],
-    /// Draw the three-layer interaction outline around this object.
+    /// Include this object in the interaction silhouette. Glow alpha sets the strength.
     pub outline: bool,
     /// Draw a dedicated welded mesh in the outline pass only.
     pub outline_only: bool,
@@ -445,6 +446,19 @@ const INSTANCE_ATTRS: [wgpu::VertexAttribute; 10] = wgpu::vertex_attr_array![
     12 => Float32x4, 13 => Float32x4, 14 => Float32x4, 15 => Float32x3
 ];
 
+const MODEL_BUFFERS: [wgpu::VertexBufferLayout<'static>; 2] = [
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<astrae_assets::model::ModelVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &MODEL_VERTEX_ATTRS,
+    },
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<InstanceData>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &INSTANCE_ATTRS,
+    },
+];
+
 struct GpuTexture {
     view: wgpu::TextureView,
     version: u64,
@@ -482,23 +496,37 @@ struct Pipelines {
 
 /// The two projections agree on the glass. Bound all mirror pixels, including
 /// the linear sampling footprint, and skip a view with no on-screen glass.
-fn mirror_rect(
+fn mirror_rect(assets: &Assets, frame: &PbrFrame<'_>, size: [u32; 2]) -> Option<[u32; 4]> {
+    // A caller may already have removed the mirror from the reflection list.
+    let mut glass = frame.objects.iter().filter(|o| o.mirror).peekable();
+    if glass.peek().is_none() {
+        return Some([0, 0, size[0], size[1]]);
+    }
+    projected_rect(assets, frame.view_projection, glass, size, 2.0)
+}
+
+/// Conservative pixel bounds for a group of objects plus the filter footprint.
+/// Fall back to the full target for unknown bounds or a near-eye crossing.
+fn projected_rect<'a>(
     assets: &Assets,
-    frame: &PbrFrame<'_>,
+    view_projection: Mat4,
+    objects: impl Iterator<Item = &'a PbrObject<'a>>,
     [width, height]: [u32; 2],
+    padding: f32,
 ) -> Option<[u32; 4]> {
     use glam::Vec2;
     let size = Vec2::new(width as f32, height as f32);
     let full = Some([0, 0, width, height]);
     let mut min = Vec2::splat(f32::INFINITY);
     let mut max = Vec2::splat(f32::NEG_INFINITY);
-    let mut glass = false;
-    for object in frame.objects.iter().filter(|o| o.mirror) {
-        glass = true;
+    for object in objects {
+        if object.billboards || object.paper_motion.is_some() || object.indent.is_some() {
+            return full;
+        }
         let Some(bounds) = assets.model_mesh_bounds(object.mesh, object.joints) else {
             return full;
         };
-        let mvp = frame.view_projection * object.transform;
+        let mvp = view_projection * object.transform;
         for mask in 0..8 {
             let corner = Vec3::new(
                 if mask & 1 == 0 {
@@ -518,7 +546,7 @@ fn mirror_rect(
                 },
             );
             let clip = mvp * corner.extend(1.0);
-            if clip.w <= 0.0 {
+            if !clip.is_finite() || clip.w <= 0.0 {
                 return full;
             }
             let ndc = clip.truncate().truncate() / clip.w;
@@ -527,15 +555,9 @@ fn mirror_rect(
             max = max.max(pixel);
         }
     }
-    // A caller may already have removed the mirror from the reflection list.
-    if !glass {
-        return full;
-    }
-    if max.x < -2.0 || max.y < -2.0 || min.x > size.x + 2.0 || min.y > size.y + 2.0 {
-        return None;
-    }
-    let start = (min.floor() - Vec2::splat(2.0)).max(Vec2::ZERO).as_uvec2();
-    let end = (max.ceil() + Vec2::splat(2.0)).min(size).as_uvec2();
+    let pad = Vec2::splat(padding);
+    let start = (min.floor() - pad).max(Vec2::ZERO).as_uvec2();
+    let end = (max.ceil() + pad).min(size).as_uvec2();
     (start.x < end.x && start.y < end.y)
         .then(|| [start.x, start.y, end.x - start.x, end.y - start.y])
 }
@@ -597,7 +619,8 @@ fn object_bounds(
     object: &PbrObject<'_>,
     joints: Option<&[Mat4]>,
 ) -> Option<MeshBounds> {
-    // Hull expansion and paper waves are applied procedurally in the vertex shader.
+    // Outlines have their own padded screen bounds. Vertex deformations can
+    // move paper and billboard vertices outside the source mesh bounds.
     if object.billboards || object.outline_only || object.outline || object.paper_motion.is_some() {
         return None;
     }
@@ -622,7 +645,7 @@ struct AuthoredEnvironment {
 pub struct PbrRenderer {
     pipelines: Pipelines,
     reflection_pipelines: Pipelines,
-    outline_pipelines: [wgpu::RenderPipeline; 3],
+    outline: outline::OutlinePass,
     contact_prepass: [wgpu::RenderPipeline; 2],
     contact_depth: Option<wgpu::TextureView>,
     contact_fallback: wgpu::TextureView,
@@ -945,18 +968,7 @@ impl PbrRenderer {
                     module: &shader,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
-                    buffers: &[
-                        wgpu::VertexBufferLayout {
-                            array_stride: size_of::<astrae_assets::model::ModelVertex>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &MODEL_VERTEX_ATTRS,
-                        },
-                        wgpu::VertexBufferLayout {
-                            array_stride: size_of::<InstanceData>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &INSTANCE_ATTRS,
-                        },
-                    ],
+                    buffers: &MODEL_BUFFERS,
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1049,74 +1061,7 @@ impl PbrRenderer {
             blend: reflection_pair("PBR blend", Some(wgpu::BlendState::ALPHA_BLENDING), false),
             additive: reflection_pair("PBR additive", Some(additive), false),
         };
-        let outline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("PBR outline pipeline layout"),
-            bind_group_layouts: &[Some(&frame_layout)],
-            immediate_size: 0,
-        });
-        let outline_pipeline = |label: &str, width: f64, alpha: f64, intensity: f64| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&outline_layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_outline"),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &[
-                            ("OUTLINE_WIDTH", width),
-                            ("OUTLINE_ALPHA", alpha),
-                            ("OUTLINE_INTENSITY", intensity),
-                        ],
-                        ..Default::default()
-                    },
-                    buffers: &[
-                        wgpu::VertexBufferLayout {
-                            array_stride: size_of::<astrae_assets::model::ModelVertex>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &MODEL_VERTEX_ATTRS,
-                        },
-                        wgpu::VertexBufferLayout {
-                            array_stride: size_of::<InstanceData>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &INSTANCE_ATTRS,
-                        },
-                    ],
-                },
-                primitive: wgpu::PrimitiveState {
-                    topology: wgpu::PrimitiveTopology::TriangleList,
-                    cull_mode: Some(wgpu::Face::Front),
-                    ..Default::default()
-                },
-                depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                    stencil: Default::default(),
-                    bias: wgpu::DepthBiasState {
-                        constant: -(width.round() as i32),
-                        ..Default::default()
-                    },
-                }),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs_outline"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: HDR_FORMAT,
-                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let outline_pipelines = [
-            outline_pipeline("PBR outline wide", 6.0, 0.09, 1.75),
-            outline_pipeline("PBR outline mid", 4.5, 0.26, 1.75),
-            outline_pipeline("PBR outline inner", 3.0, 0.96, 1.75),
-        ];
+        let outline = outline::OutlinePass::new(device, &shader, &frame_layout);
         let contact_frame_layout =
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
                 label: Some("PBR depth prepass frame layout"),
@@ -1157,18 +1102,7 @@ impl PbrRenderer {
                     module: &shader,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
-                    buffers: &[
-                        wgpu::VertexBufferLayout {
-                            array_stride: size_of::<astrae_assets::model::ModelVertex>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &MODEL_VERTEX_ATTRS,
-                        },
-                        wgpu::VertexBufferLayout {
-                            array_stride: size_of::<InstanceData>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &INSTANCE_ATTRS,
-                        },
-                    ],
+                    buffers: &MODEL_BUFFERS,
                 },
                 primitive: wgpu::PrimitiveState {
                     cull_mode,
@@ -1205,18 +1139,7 @@ impl PbrRenderer {
                 module: &shader,
                 entry_point: Some("vs_shadow"),
                 compilation_options: Default::default(),
-                buffers: &[
-                    wgpu::VertexBufferLayout {
-                        array_stride: size_of::<astrae_assets::model::ModelVertex>() as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &MODEL_VERTEX_ATTRS,
-                    },
-                    wgpu::VertexBufferLayout {
-                        array_stride: size_of::<InstanceData>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &INSTANCE_ATTRS,
-                    },
-                ],
+                buffers: &MODEL_BUFFERS,
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1412,7 +1335,7 @@ impl PbrRenderer {
             motion: None,
             motion_shader: shader,
             reflection_pipelines,
-            outline_pipelines,
+            outline,
             contact_prepass,
             contact_depth: None,
             contact_fallback: super::buffers::depth_view(device, 1, 1),
@@ -1473,6 +1396,7 @@ impl PbrRenderer {
         self.size = [width, height];
         self.depth = super::buffers::depth_view(&gpu.device, width, height);
         self.contact_depth = None;
+        self.outline.reset_targets();
         self.forward_group = None;
     }
 
@@ -2525,52 +2449,19 @@ impl PbrRenderer {
         }
         self.draw_objects(&mut pass, frame, &self.geometry, &visible, &self.pipelines);
         drop(pass);
-        // Three-layer inverted-hull outline for highlighted objects.
-        let highlighted: Vec<usize> = frame
-            .objects
-            .iter()
-            .enumerate()
-            .filter(|(index, object)| visible[*index] && object.glow[3] > 0.001 && object.outline)
-            .map(|(index, _)| index)
-            .collect();
-        if !highlighted.is_empty() {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("PBR outline pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: self.post.scene_view(),
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                ..Default::default()
-            });
-            pass.set_bind_group(0, frame_group, &[]);
-            pass.set_vertex_buffer(1, self.geometry.instances.slice(..));
-            for pipeline in &self.outline_pipelines {
-                pass.set_pipeline(pipeline);
-                for &index in &highlighted {
-                    let object = &frame.objects[index];
-                    let Some(mesh) = self.meshes.get(&object.mesh) else {
-                        continue;
-                    };
-                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..mesh.index_count, 0, index as u32..index as u32 + 1);
-                }
-            }
-        }
+        self.outline.encode(
+            gpu,
+            encoder,
+            assets,
+            frame,
+            &visible,
+            frame_group,
+            &self.geometry.instances,
+            &self.meshes,
+            self.post.scene_view(),
+            &self.depth,
+            render_size,
+        );
         let motion = if frame.post.anti_aliasing == AntiAliasing::Taa
             && !frame.post.transparent_background
         {

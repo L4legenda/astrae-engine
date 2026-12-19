@@ -278,8 +278,8 @@ impl DialogueView {
                                     ui.add_space(20.0 * scale);
                                     ui.spacing_mut().item_spacing.y = 4.0 * scale;
                                     if phase == DialoguePhase::Continue {
-                                        let caption = format!("1. —  {}", state.continue_caption());
-                                        let response = response_button(ui, &caption, scale);
+                                        let response =
+                                            response_button(ui, 1, state.continue_caption(), scale);
                                         if response.hovered() {
                                             self.hovered = Some(response.id);
                                         }
@@ -288,9 +288,8 @@ impl DialogueView {
                                         }
                                     } else {
                                         for (index, choice) in state.choices().iter().enumerate() {
-                                            let caption =
-                                                format!("{}. —  {}", index + 1, choice.text);
-                                            let response = response_button(ui, &caption, scale);
+                                            let response =
+                                                response_button(ui, index + 1, &choice.text, scale);
                                             if response.hovered() {
                                                 self.hovered = Some(response.id);
                                             }
@@ -321,13 +320,13 @@ fn history_caption(speaker: &str, text: &str) -> String {
     format!("{name} —  {text}")
 }
 
-fn response_button(ui: &mut Ui, caption: &str, scale: f32) -> Response {
+fn response_button(ui: &mut Ui, number: usize, text: &str, scale: f32) -> Response {
     let padding = ui.spacing().button_padding;
     let font = FontId::proportional(17.0 * scale);
     let wrap_width = (ui.available_width() - 2.0 * padding.x).max(1.0);
     let galley = ui
         .painter()
-        .layout(caption.to_owned(), font, OPTION, wrap_width);
+        .layout(format!("{number}. {text}"), font, OPTION, wrap_width);
     let size = galley.size() + 2.0 * padding;
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(size.x, size.y.max(ui.spacing().interact_size.y)),
@@ -335,7 +334,7 @@ fn response_button(ui: &mut Ui, caption: &str, scale: f32) -> Response {
     );
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), caption)
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), galley.text())
     });
     let painter = ui.painter();
     let highlight_alpha = if response.is_pointer_button_down_on() {
@@ -477,10 +476,10 @@ mod tests {
     #[test]
     fn choice_geometry_stays_fixed_on_hover_and_click() {
         let context = egui::Context::default();
-        let first_caption = "1. —  Продолжить";
+        let texts = ["Продолжить", "Решить — и перейти к следующему пациенту"];
         let captions = [
-            first_caption,
-            "2. —  Длинная реплика, которая переносится на следующую строку",
+            "1. Продолжить",
+            "2. Решить — и перейти к следующему пациенту",
         ];
         let frame = |events| {
             let mut responses = Vec::new();
@@ -492,8 +491,8 @@ mod tests {
                 |ui| {
                     ui.vertical(|ui| {
                         ui.set_max_width(190.0);
-                        for caption in captions {
-                            responses.push(response_button(ui, caption, 1.0));
+                        for (index, text) in texts.iter().enumerate() {
+                            responses.push(response_button(ui, index + 1, text, 1.0));
                         }
                     });
                 },
@@ -576,7 +575,7 @@ mod tests {
             .shapes
             .iter()
             .find_map(|entry| match &entry.shape {
-                Shape::Text(text) if text.galley.text().contains("Продолжить") => {
+                Shape::Text(text) if text.galley.text() == "1. Продолжить" => {
                     Some(text.pos + text.galley.size() * 0.5)
                 }
                 _ => None,

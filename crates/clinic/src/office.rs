@@ -15,6 +15,7 @@ use crate::injection::{CAPACITY, Injection, PLUNGER_TRAVEL};
 use crate::injection_physics::{
     KitPhysics, NEEDLE_OFFSET, NEEDLE_STRETCH, PORT_Y, Part, TIP_Y, syringe_start, vial_start,
 };
+use crate::interaction_outline::HoverFade;
 use crate::navigation::{ObstacleKind, OfficeNav, ray_box};
 use crate::paper::{self, PaperAction, PaperContent, PaperFonts, PaperRow};
 use crate::pill_physics::{BoxPick, PillPhysics};
@@ -1012,8 +1013,6 @@ pub enum Hover {
     Clipboard,
 }
 
-pub const HOVER_GLOW: [f32; 4] = [0.11, 0.62, 0.48, 0.75];
-
 #[derive(Clone, Copy)]
 struct PillDrag {
     start_mouse: Vec2,
@@ -1084,6 +1083,8 @@ pub struct Office {
     pub level: Level,
     pub door_highlight: crate::interaction_outline::DoorHighlight,
     pub workstation_outlines: [Option<crate::scene::SceneObject>; 2],
+    pub workstation_fade: HoverFade,
+    pub book_fade: HoverFade,
     pub player: Character,
     pub seated: bool,
     walk: OfficeWalk,
@@ -1137,6 +1138,8 @@ impl Office {
             nav: OfficeNav::from_edits(&level.edits),
             level,
             workstation_outlines: [None; 2],
+            workstation_fade: HoverFade::default(),
+            book_fade: HoverFade::default(),
             door_highlight: Default::default(),
             player,
             seated: false,
@@ -1584,12 +1587,22 @@ impl Office {
         }
     }
 
-    fn update_hover(&mut self, input: &crate::game::Input, dialogue_busy: bool, assets: &Assets) {
+    fn update_hover(
+        &mut self,
+        dt: f32,
+        input: &crate::game::Input,
+        dialogue_busy: bool,
+        assets: &Assets,
+    ) {
         self.hovered = if self.controls_locked(dialogue_busy) {
             Hover::None
         } else {
             self.hover_target(input, assets)
         };
+        self.workstation_fade
+            .update(matches!(self.hovered, Hover::Chair | Hover::Desk), dt);
+        self.book_fade.update(self.hovered == Hover::Book, dt);
+        self.door_highlight.update(self.hovered == Hover::Door, dt);
         for (index, prop) in self.props.iter_mut().enumerate() {
             let lit = matches!(
                 (self.hovered, index),
@@ -1598,7 +1611,7 @@ impl Office {
                     | (Hover::Clipboard, CLIPBOARD_PROP)
                     | (Hover::RobeRack, 4)
             );
-            prop.glow = if lit { HOVER_GLOW } else { [0.0; 4] };
+            prop.hover_fade.update(lit, dt);
         }
     }
 
@@ -1745,9 +1758,7 @@ impl Office {
             self.dismiss_patient_if_standing();
         }
         self.update_clipboard();
-        self.update_hover(input, dialogue_busy, assets);
-        self.door_highlight
-            .update(matches!(self.hovered, Hover::Door), dt);
+        self.update_hover(dt, input, dialogue_busy, assets);
         if !self.controls_locked(dialogue_busy) {
             self.handle_pointer(input, assets);
         }

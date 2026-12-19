@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/ecs",
+    "crates/physics",
     "crates/assets",
     "crates/audio",
     "crates/render",
@@ -21,6 +22,8 @@ rust-version = "1.97.1"
 
 [workspace.dependencies]
 astrae = { path = "crates/app" }
+astrae-physics = { path = "crates/physics" }
+rapier3d = "0.36.1"
 astrae-ecs = { path = "crates/ecs" }
 astrae-assets = { path = "crates/assets" }
 astrae-render = { path = "crates/render" }

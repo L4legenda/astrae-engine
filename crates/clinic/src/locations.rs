@@ -196,6 +196,7 @@ pub struct Location {
     pub props: Vec<ModelProp>,
     pub door_highlight: crate::interaction_outline::DoorHighlight,
     pub seat_outlines: [Option<crate::scene::SceneObject>; 2],
+    pub seat_fades: [crate::interaction_outline::HoverFade; 2],
     doors: Vec<DoorRig>,
     seats: [ToiletSeat; 2],
     hovered: LocationHover,
@@ -231,6 +232,7 @@ impl Location {
             intruder: None,
             props: Vec::new(),
             seat_outlines: [None; 2],
+            seat_fades: Default::default(),
             door_highlight: Default::default(),
             doors: Vec::new(),
             hovered: LocationHover::None,
@@ -245,6 +247,7 @@ impl Location {
         self.arrival = Arrival::Idle;
         self.hovered = LocationHover::None;
         self.door_highlight.update(false, 1.0);
+        self.seat_fades = Default::default();
         self.pending_travel = None;
         self.upcoming_travel = None;
     }
@@ -471,6 +474,9 @@ impl Location {
         }
         self.door_highlight
             .update(self.hovered == LocationHover::Door, dt);
+        for (index, fade) in self.seat_fades.iter_mut().enumerate() {
+            fade.update(self.hovered == LocationHover::Seat(index), dt);
+        }
         if self.seated.is_some() {
             player.advance(dt, assets);
             return;
