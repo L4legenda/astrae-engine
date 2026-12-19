@@ -50,7 +50,6 @@ impl Placement {
                 (nodes[anchor].parent, Some(anchor))
             }
         };
-
         let mut node = original.clone();
         if parent != original.parent {
             let mut cursor = parent;

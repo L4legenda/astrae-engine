@@ -1,3 +1,4 @@
+use astrae_assets::lighting::LightKind;
 use egui::{
     Frame, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2,
     scroll_area::{ScrollBarVisibility, ScrollSource},
@@ -31,7 +32,8 @@ const MIN_INSPECTOR: f32 = 160.;
 
 enum AddChoice {
     Folder,
-    Light,
+    Light(LightKind),
+    Camera,
 }
 
 mod inspector;
@@ -115,7 +117,7 @@ impl Sidebar {
         {
             self.tree_collapsed = false;
         }
-        let root_target = self.header(ui, editor, header);
+        let root_target = self.header(ui, editor, view, header);
 
         let available = (body.bottom() - header.bottom()).max(0.);
         let collapsed = self.tree_collapsed;
@@ -159,7 +161,7 @@ impl Sidebar {
         }
     }
 
-    fn header(&mut self, ui: &mut Ui, editor: &mut Editor, rect: Rect) -> Rect {
+    fn header(&mut self, ui: &mut Ui, editor: &mut Editor, view: &View, rect: Rect) -> Rect {
         let painter = ui.painter_at(rect);
         PanelBackground::chrome().paint(ui, rect);
         horizon(
@@ -209,8 +211,13 @@ impl Sidebar {
                 if add_choice(ui, Icon::Folder, "Папка", true) {
                     return Some(AddChoice::Folder);
                 }
-                if add_choice(ui, Icon::Lightbulb, "Свет", true) {
-                    return Some(AddChoice::Light);
+                if add_choice(ui, Icon::Camera, "Камера", true) {
+                    return Some(AddChoice::Camera);
+                }
+                for kind in inspector::LIGHT_KINDS {
+                    if add_choice(ui, Icon::Lightbulb, inspector::light_label(kind), true) {
+                        return Some(AddChoice::Light(kind));
+                    }
                 }
                 add_choice(ui, Icon::Fog, "Туман", false);
                 None
@@ -222,9 +229,17 @@ impl Sidebar {
                 tab.insert("Папка".into(), None, Vec3::ZERO);
                 self.tree_collapsed = false;
             }
-            Some(AddChoice::Light) => {
+            Some(AddChoice::Light(kind)) => {
+                let name = inspector::light_label(kind);
+                editor.tab().insert_light(name.into(), kind, Vec3::Y * 2.);
+                self.tree_collapsed = false;
+            }
+            Some(AddChoice::Camera) => {
                 let tab = editor.tab();
-                tab.selection.replace(Some(Target::Environment));
+                let mut camera = tab.document.camera;
+                view.camera().write_pose(&mut camera);
+                tab.insert_camera(camera);
+                self.tree_collapsed = false;
             }
             None => {}
         }
@@ -439,7 +454,7 @@ impl Sidebar {
                 .scroll_source(ScrollSource::MOUSE_WHEEL)
                 .show(&mut region_ui::top_down(ui, "inspector", fields), |ui| {
                     if editor.dialog.is_none()
-                        && editor.tab().selection.active() == Some(Target::Camera)
+                        && editor.tab().selected_camera().is_some()
                         && self.query.is_empty()
                     {
                         ui.horizontal_wrapped(|ui| {
@@ -459,7 +474,44 @@ impl Sidebar {
                             }
                         });
                     }
-                    edit_properties(ui, editor.tab(), &self.query.trim().to_lowercase());
+                    if self.query.is_empty()
+                        && let Some((target, _)) = editor.tab().selected_camera()
+                    {
+                        let tab = editor.tab();
+                        let id = match target {
+                            Target::Node(id) => Some(id),
+                            _ => None,
+                        };
+                        if tab.document.play_camera == id {
+                            ui.label(egui::RichText::new("Камера запуска · F5").color(FOCUS));
+                        } else if editor.dialog.is_none()
+                            && ui.add(Button::action("Использовать для F5")).clicked()
+                        {
+                            let tab = editor.tab();
+                            let before = tab.document.clone();
+                            tab.document.play_camera = id;
+                            tab.checkpoint(before);
+                        }
+                    }
+                    edit_properties(
+                        ui,
+                        &mut editor.tabs[editor.active],
+                        &self.query.trim().to_lowercase(),
+                        &editor.browser.entries,
+                    );
+                    if self.query.is_empty()
+                        && let Some(id) = editor.tab().selected_node()
+                        && editor.tab().document.native.as_ref().is_some_and(|source| {
+                            source.is_inherited(id) || source.instance_path(id).is_some()
+                        })
+                    {
+                        ui.label(egui::RichText::new("Узел вложенной сцены").color(MUTED));
+                        if ui.add(Button::action("Сбросить переопределения")).clicked()
+                        {
+                            let result = editor.reset_scene_override(id);
+                            editor.report(result);
+                        }
+                    }
                 });
         }
     }

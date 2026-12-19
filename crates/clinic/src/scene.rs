@@ -369,8 +369,7 @@ pub fn load(path: &Path, root: &Path, assets: &mut Assets) -> Result<Level> {
                         Vec3::from_array(color),
                         intensity,
                         light.range,
-                        light.inner_angle.to_radians(),
-                        light.outer_angle.to_radians(),
+                        [light.inner_angle, light.outer_angle],
                     );
                     source.shadows = light.shadows;
                     source.contact_shadows = light.contact_shadows;
@@ -421,6 +420,7 @@ pub fn kind_name(kind: LightKind) -> &'static str {
     match kind {
         LightKind::Directional => "directional",
         LightKind::Point => "point",
-        LightKind::Spot => "spot",
+        LightKind::Spot { .. } => "spot",
+        LightKind::Rect { .. } => "rect",
     }
 }

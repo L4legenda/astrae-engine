@@ -105,6 +105,7 @@ fn picking_reveals_the_tree_row_and_visibility_updates_the_live_viewport() {
             scene: &scene,
             viewport: None,
             camera: None,
+            placement: None,
         };
         time += 0.1;
         ctx.run_ui(

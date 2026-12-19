@@ -16,7 +16,7 @@ use crate::{
     theme::{FOLDER as GOLD, Icon, TEXT},
 };
 
-use super::{Action, filename, menu};
+use super::{Action, filename, folder_drop, menu};
 
 pub(super) fn folder_rows(
     children: &HashMap<PathBuf, Vec<PathBuf>>,
@@ -78,8 +78,9 @@ pub(super) fn folder_row(
         *action = Some(Action::Expand(path.to_owned()));
     }
     let response = ui.interact(item, ui.id().with(path), Sense::click());
+    let drop_target = folder_drop(&response, path, action);
     Surface::new(4.)
-        .active(active)
+        .active(active || drop_target)
         .effect(Effect::Editor { strength: 1. })
         .paint(ui, &response);
     let icon_rect =

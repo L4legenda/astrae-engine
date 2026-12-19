@@ -109,7 +109,8 @@ pub(super) fn shortcuts(
         return;
     }
     if ctrl(Key::D) {
-        editor.tab().clone_selected();
+        let result = editor.duplicate_selection();
+        editor.report(result);
     }
     if clicked(Key::Delete) {
         editor.tab().delete_selected();

@@ -41,8 +41,12 @@ impl SceneRenderer {
     ) -> Result<()> {
         runtime.extract(self.aspect());
         if !runtime.playing() {
-            self.materials
-                .prepare(assets, &runtime.frame, runtime.lighting.is_some());
+            self.materials.prepare_with_legacy(
+                assets,
+                &runtime.frame,
+                &runtime.lighting,
+                runtime.legacy_lighting.is_some(),
+            );
         }
         if !self.materials.active() {
             self.renderer.upload_static(gpu, assets, &runtime.frame)?;
@@ -80,11 +84,13 @@ impl SceneRenderer {
                     target,
                     self.size,
                     &runtime.frame,
+                    &runtime.lighting,
                     self.format,
                     runtime.camera().position.into(),
-                    runtime.lighting.as_ref(),
+                    runtime.legacy_lighting.as_ref(),
                     wgpu::Color::BLACK,
                     astrae_render::EditorShading::Lit,
+                    true,
                 )?;
             } else {
                 self.renderer.prepare_static(gpu, &runtime.frame)?;

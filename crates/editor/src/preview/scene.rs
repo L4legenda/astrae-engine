@@ -7,8 +7,9 @@ use anyhow::Result;
 #[cfg(test)]
 use astrae_assets::authoring::Node;
 use astrae_assets::{
-    Assets, DirectionalLight, Material, MaterialId, MeshId, SceneLighting,
+    Assets, Camera, DirectionalLight, Material, MaterialId, MeshId, SceneLighting,
     authoring::{Document, SCENE_LIGHT_PROBE, native::Source},
+    lighting::Lighting,
 };
 use astrae_render::{Frame, RenderObject, SceneMaterials};
 use egui::Rect;
@@ -32,7 +33,9 @@ struct RenderNode {
 /// CPU-side geometry and the indices used for viewport selection.
 pub struct PreviewScene {
     pub(super) assets: Assets,
-    pub(super) frame: Frame,
+    pub(crate) frame: Frame,
+    pub(crate) lighting: Lighting,
+    pub cameras: Vec<(u64, Camera)>,
     pub(super) materials_main: SceneMaterials,
     pub(super) materials_camera: SceneMaterials,
     pub(super) revision: u64,
@@ -49,8 +52,10 @@ pub struct PreviewScene {
     #[cfg(test)]
     last: Option<Vec<Node>>,
     last_source: Option<Source>,
+    #[cfg(test)]
+    last_environment: Option<astrae_assets::lighting::Environment>,
     bounds: HashMap<MeshId, (Vec3, Vec3)>,
-    pub(super) lighting: Option<SceneLighting>,
+    pub(crate) legacy_lighting: Option<SceneLighting>,
 }
 
 impl Default for PreviewScene {
@@ -63,6 +68,8 @@ impl Default for PreviewScene {
                 objects: Vec::new(),
             },
             assets: Assets::default(),
+            lighting: Lighting::default(),
+            cameras: Vec::new(),
             materials_main: SceneMaterials::default(),
             materials_camera: SceneMaterials::default(),
             materials: HashMap::new(),
@@ -78,8 +85,10 @@ impl Default for PreviewScene {
             #[cfg(test)]
             last: None,
             last_source: None,
+            #[cfg(test)]
+            last_environment: None,
             bounds: HashMap::new(),
-            lighting: None,
+            legacy_lighting: None,
             revision: 0,
         }
     }
@@ -101,13 +110,19 @@ impl PreviewScene {
                     files.contains(&root.join(resolved)) || files.contains(&root.join(hint))
                 })
             });
-        let probe_changed = self.last_source.is_some()
-            && (files.contains(&root.join(SCENE_LIGHT_PROBE))
-                || self
-                    .lighting
-                    .as_ref()
-                    .and_then(|light| light.probe.as_ref())
-                    .is_some_and(|probe| files.contains(probe)));
+        let probe_changed = self
+            .lighting
+            .environment
+            .map
+            .as_ref()
+            .is_some_and(|path| files.contains(path))
+            || (self.last_source.is_some()
+                && (files.contains(&root.join(SCENE_LIGHT_PROBE))
+                    || self
+                        .legacy_lighting
+                        .as_ref()
+                        .and_then(|light| light.probe.as_ref())
+                        .is_some_and(|probe| files.contains(probe))));
         if probe_changed {
             self.materials_main.invalidate_probe();
             self.materials_camera.invalidate_probe();
@@ -155,7 +170,11 @@ impl PreviewScene {
             (None, None) => true,
             _ => false,
         };
-        if !reload && same_source && self.last.as_deref() == Some(doc.nodes.as_slice()) {
+        if !reload
+            && same_source
+            && self.last.as_deref() == Some(doc.nodes.as_slice())
+            && self.last_environment.as_ref() == Some(&doc.environment)
+        {
             return Ok(());
         }
         self.rebuild(doc, root, reload)?;
@@ -165,6 +184,7 @@ impl PreviewScene {
 
     fn rebuild(&mut self, doc: &Document, root: &Path, reload: bool) -> Result<()> {
         let poses = doc.world_poses()?;
+        self.lighting = doc.lighting(&poses);
         if reload {
             self.assets = Assets::default();
             self.materials_main = SceneMaterials::default();
@@ -174,17 +194,21 @@ impl PreviewScene {
             self.resolved_models.clear();
         }
         self.nodes.clear();
+        self.cameras.clear();
         self.node_meshes.clear();
         self.model_paths.clear();
         self.model_refs.clear();
         self.frame.objects.clear();
-        self.lighting = doc.scene_lighting_with_poses(root, &poses);
+        self.legacy_lighting = doc.scene_lighting_with_poses(root, &poses);
         let mut errors = Vec::new();
         let mut models = HashMap::new();
         for node in &doc.nodes {
             let (model, visible) = poses[&node.id];
             if !visible {
                 continue;
+            }
+            if let Some(lens) = node.camera {
+                self.cameras.push((node.id, lens.at(model)));
             }
             let Some(path) = &node.mesh else {
                 continue;
@@ -250,13 +274,25 @@ impl PreviewScene {
                 .objects
                 .push(RenderObject::new(mesh, material, model, radius));
         }
-        self.materials_main
-            .prepare(&mut self.assets, &self.frame, self.lighting.is_some());
+        if let Err(error) = self.lighting.resolve_environment(root) {
+            self.lighting.environment.map = None;
+            errors.push(format!("Окружение: {error:#}"));
+        }
+        self.materials_main.prepare_with_legacy(
+            &mut self.assets,
+            &self.frame,
+            &self.lighting,
+            self.legacy_lighting.is_some(),
+        );
         self.materials_camera.share_geometry(&self.materials_main);
         self.error = (!errors.is_empty()).then(|| errors.join("\n"));
         self.poses = poses;
         self.children = selection_outline::children(&doc.nodes);
         self.last_source.clone_from(&doc.native);
+        #[cfg(test)]
+        {
+            self.last_environment = Some(doc.environment.clone());
+        }
         self.revision += 1;
         Ok(())
     }
@@ -271,7 +307,24 @@ impl PreviewScene {
     }
 
     pub fn pick(&self, origin: Vec3, ray: Vec3) -> Option<u64> {
-        let mut best = f32::INFINITY;
+        self.hit(origin, ray, f32::INFINITY).map(|(id, _)| id)
+    }
+
+    pub fn lights(&self) -> &[astrae_assets::lighting::WorldLight] {
+        &self.lighting.lights
+    }
+
+    pub fn render_error(&self) -> Option<&str> {
+        self.error
+            .as_deref()
+            .or_else(|| self.materials_main.environment_error())
+    }
+
+    pub fn surface_distance(&self, origin: Vec3, ray: Vec3, limit: f32) -> Option<f32> {
+        self.hit(origin, ray, limit).map(|(_, distance)| distance)
+    }
+
+    fn hit(&self, origin: Vec3, ray: Vec3, mut best: f32) -> Option<(u64, f32)> {
         let mut selected = None;
         for node in &self.nodes {
             let inverse = node.model.inverse();
@@ -303,7 +356,7 @@ impl PreviewScene {
                 }
             }
         }
-        selected
+        selected.map(|id| (id, best))
     }
 
     pub fn paint_selection(

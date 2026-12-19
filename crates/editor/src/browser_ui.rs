@@ -238,6 +238,8 @@ enum Action {
     Open(PathBuf),
     Drag(PathBuf),
     Move(PathBuf),
+    DropIn(PathBuf, PathBuf),
+    Duplicate(PathBuf),
     Delete(PathBuf),
     NewFolder,
     NewScene,
@@ -281,13 +283,87 @@ impl Action {
                     old: path,
                 })
             }
-            Self::Delete(path) => {
-                let result = editor.request_delete_file(&path);
+            Self::DropIn(path, folder) => {
+                editor.dragged_model = None;
+                if let Some(name) = path.file_name() {
+                    let result = editor.move_file(&path, &folder.join(name));
+                    editor.report(result);
+                }
+            }
+            Self::Duplicate(path) => {
+                let result = editor.duplicate_file(&path);
                 editor.report(result);
             }
+            Self::Delete(path) => editor.dialog = Some(Dialog::DeleteFile(path)),
             Self::NewFolder => editor.request_new_folder(),
             Self::NewScene => editor.request_new_scene_in_folder(),
         }
+    }
+}
+
+fn folder_drop(response: &egui::Response, folder: &Path, action: &mut Option<Action>) -> bool {
+    let accepts = |path: &Path| !folder.starts_with(path) && path.parent() != Some(folder);
+    let hovered = response
+        .dnd_hover_payload::<PathBuf>()
+        .is_some_and(|path| accepts(&path));
+    if hovered && let Some(path) = response.dnd_release_payload::<PathBuf>() {
+        *action = Some(Action::DropIn(path.as_ref().clone(), folder.to_owned()));
+    }
+    hovered
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_file_on_a_folder_moves_it() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().join("assets");
+        std::fs::create_dir_all(root.join("Archive")).unwrap();
+        std::fs::write(root.join("notes.txt"), b"test asset").unwrap();
+        let mut editor = Editor::new(project.path(), PathBuf::new()).unwrap();
+        let ctx = egui::Context::default();
+        let position = pos2(24., 24.);
+        let frame = |pressed, action: &mut Option<Action>| {
+            let events = vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 240.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.interact(
+                        Rect::from_min_size(egui::Pos2::ZERO, vec2(112., 48.)),
+                        ui.id().with("folder"),
+                        Sense::click(),
+                    );
+                    folder_drop(&response, Path::new("Archive"), action);
+                },
+            );
+        };
+        let mut action = None;
+        frame(true, &mut action);
+        assert!(action.is_none());
+        egui::DragAndDrop::set_payload(&ctx, PathBuf::from("notes.txt"));
+        frame(false, &mut action);
+        let action = action.expect("folder drop should produce an action");
+        assert!(matches!(action, Action::DropIn(..)));
+        action.apply(&mut editor, &View::default());
+        assert!(!root.join("notes.txt").exists());
+        assert_eq!(
+            std::fs::read(root.join("Archive/notes.txt")).unwrap(),
+            b"test asset"
+        );
     }
 }
 
@@ -599,8 +675,13 @@ fn menu(
             {
                 *action = Some(Action::Move(path.to_owned()));
             }
-            if !directory && menu::item(ui, Icon::Trash, "Удалить файл", "Delete") {
-                *action = Some(Action::Delete(path.to_owned()));
+            if !directory {
+                if menu::item(ui, Icon::Copy, "Дублировать", "") {
+                    *action = Some(Action::Duplicate(path.to_owned()));
+                }
+                if menu::item(ui, Icon::Trash, "Удалить…", "") {
+                    *action = Some(Action::Delete(path.to_owned()));
+                }
             }
         }
         if menu::item(ui, Icon::Folder, "Создать папку", "Ctrl+Shift+N") {

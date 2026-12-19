@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod authoring;
 pub mod files;
+pub mod lighting;
 pub mod model;
 pub mod registry;
 mod static_mesh;
@@ -330,8 +331,9 @@ impl Assets {
         Ok(Scene {
             camera: document.camera,
             light: document.light,
+            lighting: Default::default(),
             objects,
-            lighting: None,
+            legacy_lighting: None,
         })
     }
 }
@@ -402,6 +404,12 @@ pub struct Camera {
 }
 
 impl Camera {
+    pub fn forward(&self) -> Vec3 {
+        let (sin_yaw, cos_yaw) = self.yaw_degrees.to_radians().sin_cos();
+        let (sin_pitch, cos_pitch) = self.pitch_degrees.to_radians().sin_cos();
+        Vec3::new(sin_yaw * cos_pitch, sin_pitch, -cos_yaw * cos_pitch)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.position.into_iter().all(f32::is_finite)
@@ -448,8 +456,9 @@ pub struct Object {
 pub struct Scene {
     pub camera: Camera,
     pub light: DirectionalLight,
+    pub lighting: lighting::Lighting,
     pub objects: Vec<Object>,
-    pub lighting: Option<SceneLighting>,
+    pub legacy_lighting: Option<SceneLighting>,
 }
 
 /// Authored lights, exposure and image-based lighting for the scene renderer.

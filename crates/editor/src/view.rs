@@ -5,6 +5,7 @@ use glam::Vec3;
 
 mod camera;
 mod interaction;
+mod placement;
 
 use crate::{
     editor::{Editor, Tab},
@@ -26,6 +27,7 @@ pub enum Tool {
 
 struct Pilot {
     tab: u64,
+    target: Target,
     camera: CameraView,
     before: Option<Document>,
 }
@@ -38,6 +40,10 @@ pub struct View {
     pub local_space: bool,
     pub snap: bool,
     free: CameraView,
+    viewed_tab: Option<u64>,
+    pub(crate) placement_preview: Option<placement::PlacementPreview>,
+    placement_job: Option<placement::PlacementJob>,
+    placement_drops: std::collections::VecDeque<(Vec3, placement::PlacementJob)>,
     pilot: Option<Pilot>,
     toggle_pilot_next_frame: bool,
     navigation: Option<Navigation>,
@@ -59,6 +65,10 @@ impl Default for View {
             local_space: false,
             snap: false,
             free: CameraView::default(),
+            viewed_tab: None,
+            placement_preview: None,
+            placement_job: None,
+            placement_drops: Default::default(),
             pilot: None,
             toggle_pilot_next_frame: false,
             navigation: None,
@@ -83,8 +93,30 @@ impl View {
         view
     }
 
+    pub fn bind_tab(&mut self, editor: &mut Editor) {
+        let tab = editor.active_tab().map(|tab| tab.id);
+        if self.viewed_tab == tab {
+            return;
+        }
+        self.clear_interaction(editor);
+        self.viewed_tab = tab;
+        self.free = editor
+            .active_tab()
+            .and_then(|tab| tab.free_view)
+            .unwrap_or_else(|| {
+                if editor.active_tab().is_some_and(|tab| tab.is_model) {
+                    Self::model_view().free
+                } else {
+                    CameraView::default()
+                }
+            });
+    }
+
     pub fn clear_interaction(&mut self, editor: &mut Editor) {
         self.toggle_pilot_next_frame = false;
+        self.placement_preview = None;
+        self.placement_job = None;
+        self.placement_drops.clear();
         self.finish_editing(editor);
         self.stop_pilot(editor);
         self.camera_card_visible = false;
@@ -132,15 +164,14 @@ impl View {
     pub fn toggle_pilot(&mut self, editor: &mut Editor) {
         if self.piloting() {
             self.stop_pilot(editor);
-        } else if editor
-            .active_scene()
-            .is_some_and(|tab| tab.selection.active() == Some(Target::Camera))
+        } else if let Some((target, camera)) = editor.active_scene().and_then(Tab::selected_camera)
         {
             self.cancel_gesture(editor);
             let tab = editor.tab();
             self.pilot = Some(Pilot {
                 tab: tab.id,
-                camera: CameraView::from_camera(tab.document.camera, 3.),
+                target,
+                camera: CameraView::from_camera(camera, 3.),
                 before: None,
             });
         }
@@ -159,8 +190,12 @@ impl View {
 
     pub fn camera_from_view(&mut self, editor: &mut Editor) {
         let tab = editor.tab();
+        let Some((target, mut camera)) = tab.selected_camera() else {
+            return;
+        };
         let before = tab.document.clone();
-        self.free.write_pose(&mut tab.document.camera);
+        self.free.write_pose(&mut camera);
+        tab.write_camera(target, camera);
         tab.checkpoint(before);
     }
 
@@ -179,11 +214,19 @@ impl View {
     }
 
     fn track_camera(&mut self, editor: &mut Editor) {
-        if let Some(pilot) = &mut self.pilot {
+        if let Some(pilot) = &mut self.pilot
+            && let Some((target, mut camera)) = editor.active_scene().and_then(Tab::selected_camera)
+            && target == pilot.target
+        {
             let tab = editor.tab();
             pilot.before.get_or_insert_with(|| tab.document.clone());
-            pilot.camera.write_pose(&mut tab.document.camera);
-            tab.mark_document_changed();
+            pilot.camera.write_pose(&mut camera);
+            tab.write_camera(target, camera);
+            if matches!(target, Target::Node(_)) {
+                tab.mark_scene_changed();
+            } else {
+                tab.mark_document_changed();
+            }
         }
     }
 }
@@ -206,6 +249,54 @@ mod tests {
         dpi::PhysicalPosition,
         event::{DeviceId, ElementState, MouseButton, WindowEvent},
     };
+
+    #[test]
+    fn each_scene_tab_retains_its_free_camera() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir(project.path().join("assets")).unwrap();
+        let mut editor = Editor::new(project.path(), Default::default()).unwrap();
+        let mut view = View::default();
+        let scene = crate::preview::PreviewScene::default();
+        let ctx = egui::Context::default();
+        let draw = |view: &mut View, editor: &mut Editor| {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    view.show(
+                        ui,
+                        editor,
+                        ViewportContent {
+                            scene: &scene,
+                            viewport: None,
+                            camera: None,
+                            placement: None,
+                        },
+                        None,
+                        &SceneInput::default(),
+                        false,
+                    );
+                },
+            );
+        };
+        draw(&mut view, &mut editor);
+        let first = editor.active;
+        view.free.pivot = Vec3::new(10., 1., 2.);
+        draw(&mut view, &mut editor);
+        editor.create();
+        draw(&mut view, &mut editor);
+        let second = editor.active;
+        view.free.pivot = Vec3::new(-4., 3., 9.);
+        draw(&mut view, &mut editor);
+        editor.activate(first);
+        draw(&mut view, &mut editor);
+        assert_eq!(view.camera().pivot, Vec3::new(10., 1., 2.));
+        editor.activate(second);
+        draw(&mut view, &mut editor);
+        assert_eq!(view.camera().pivot, Vec3::new(-4., 3., 9.));
+    }
 
     #[test]
     fn viewport_camera_rotates_only_during_a_right_drag_started_inside() {
@@ -252,6 +343,7 @@ mod tests {
                         scene: &scene,
                         viewport: None,
                         camera: None,
+                        placement: None,
                     },
                     None,
                     &keys,

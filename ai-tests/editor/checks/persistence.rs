@@ -14,6 +14,46 @@ use crate::{editor::Editor, files};
 use super::project;
 
 #[test]
+fn asset_copies_get_distinct_scene_ids_and_referenced_files_cannot_be_deleted() {
+    use astrae_assets::authoring::native;
+    let (project, root) = project();
+    let mut editor = Editor::new(project.path(), "astrae.exe".into()).unwrap();
+    let mesh = Path::new("models/crate.glb");
+    editor.add_model(mesh.into(), Vec3::ZERO).unwrap();
+    assert!(
+        editor
+            .delete_file(mesh)
+            .unwrap_err()
+            .to_string()
+            .contains("открытая сцена")
+    );
+    editor.save(editor.active, "Child.scene".into()).unwrap();
+    editor.duplicate_file(Path::new("Child.scene")).unwrap();
+    let copy = editor.browser.selected.clone().unwrap();
+    let original = native::read_source(&root.join("Child.scene")).unwrap();
+    let duplicated = native::read_source(&root.join(&copy)).unwrap();
+    assert_ne!(original.id, duplicated.id);
+    assert_eq!(original.resources, duplicated.resources);
+    assert_eq!(original.entities, duplicated.entities);
+    editor.duplicate_file(Path::new("Child.scene")).unwrap();
+    let second_copy = editor.browser.selected.clone().unwrap();
+    assert_ne!(second_copy, copy);
+
+    editor.create();
+    editor
+        .add_scene_instance(Path::new("Child.scene"), Vec3::ZERO)
+        .unwrap();
+    editor.save(editor.active, "Parent.scene".into()).unwrap();
+    let mut reopened = Editor::new(project.path(), "astrae.exe".into()).unwrap();
+    let error = reopened.delete_file(Path::new("Child.scene")).unwrap_err();
+    assert!(error.to_string().contains("Parent.scene"));
+    assert!(root.join("Child.scene").is_file());
+    reopened.delete_file(&copy).unwrap();
+    assert!(!root.join(copy).exists());
+    assert!(root.join(second_copy).is_file());
+}
+
+#[test]
 fn edit_save_and_reopen_a_scene() {
     let (project, root) = project();
     let mut editor = Editor::new(project.path(), PathBuf::from("astrae.exe")).unwrap();

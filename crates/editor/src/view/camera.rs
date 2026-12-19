@@ -23,7 +23,12 @@ pub(super) fn camera_card_rect(outer: Rect, drawer: Option<Rect>) -> Rect {
     ))
 }
 
-pub(super) fn paint_camera_card(ui: &mut egui::Ui, rect: Rect, image: Option<TextureId>) -> bool {
+pub(super) fn paint_camera_card(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    image: Option<TextureId>,
+    name: &str,
+) -> bool {
     let painter = ui.painter_at(rect);
     painter.rect(
         rect,
@@ -32,12 +37,13 @@ pub(super) fn paint_camera_card(ui: &mut egui::Ui, rect: Rect, image: Option<Tex
         Stroke::new(1.0_f32, theme::EDGE),
         egui::StrokeKind::Inside,
     );
-    painter.text(
-        rect.min + egui::vec2(9., 9.),
-        egui::Align2::LEFT_TOP,
-        "Главная камера",
-        egui::FontId::proportional(13.),
+    crate::components::text::paint(
+        ui,
+        Rect::from_min_size(rect.min + egui::vec2(9., 6.), egui::vec2(288., 21.)),
+        name,
+        13.,
         theme::TEXT,
+        crate::components::text::TextWrap::SingleLine,
     );
     let preview = Rect::from_min_size(rect.min + egui::vec2(9., 32.), egui::vec2(288., 162.));
     painter.rect_filled(preview, 0., Color32::BLACK);

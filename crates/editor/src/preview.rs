@@ -1,7 +1,7 @@
 mod scene;
 
 use anyhow::Result;
-use astrae_assets::{Camera, DirectionalLight, SceneLighting};
+use astrae_assets::{Camera, DirectionalLight, SceneLighting, lighting::Lighting};
 use astrae_render::{EditorShading, Frame, Gpu, Renderer, SceneMaterials};
 use egui::{Rect, TextureId};
 
@@ -20,12 +20,14 @@ pub struct ViewportContent<'a> {
     pub scene: &'a PreviewScene,
     pub viewport: Option<TextureId>,
     pub camera: Option<TextureId>,
+    pub placement: Option<TextureId>,
 }
 
 pub struct Preview {
     viewport: PreviewTarget,
     last_viewport: Option<ViewportFrame>,
     camera_image: Option<CameraImage>,
+    placement: Option<PlacementImage>,
 }
 
 impl Preview {
@@ -34,6 +36,7 @@ impl Preview {
             viewport: PreviewTarget::new(gpu, ui, [1, 1]),
             last_viewport: None,
             camera_image: None,
+            placement: None,
         }
     }
 
@@ -42,6 +45,7 @@ impl Preview {
             scene,
             viewport: Some(self.viewport.texture),
             camera: self.camera_image.as_ref().map(|image| image.target.texture),
+            placement: self.placement.as_ref().map(|image| image.texture),
         }
     }
 
@@ -55,6 +59,19 @@ impl Preview {
         if self.viewport.size != size {
             self.last_viewport = None;
             self.viewport.resize(gpu, ui, size);
+        }
+        if let Some(image) = &mut self.placement
+            && image.size != size
+        {
+            let (target, display) = texture(gpu, size);
+            image.size = size;
+            image.target = target;
+            ui.update_egui_texture_from_wgpu_texture(
+                &gpu.device,
+                &display,
+                wgpu::FilterMode::Linear,
+                image.texture,
+            );
         }
     }
 
@@ -73,8 +90,9 @@ impl Preview {
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         scene: &mut PreviewScene,
-        view: &View,
+        view: &mut View,
     ) -> Result<()> {
+        let camera = view.camera();
         let frame = ViewportFrame {
             revision: scene.revision,
             light_direction: scene.frame.light_direction,
@@ -86,22 +104,50 @@ impl Preview {
                 grid: view.grid && !view.piloting(),
             },
         };
-        if self.last_viewport == Some(frame) {
-            return Ok(());
+        if self.last_viewport != Some(frame) {
+            self.viewport.encode(
+                gpu,
+                encoder,
+                &scene.assets,
+                &scene.frame,
+                &scene.lighting,
+                scene.revision,
+                &mut scene.materials_main,
+                scene.legacy_lighting.as_ref(),
+                &self.viewport.target.clone(),
+                frame.settings,
+            )?;
+            self.last_viewport = Some(frame);
         }
-        self.viewport.encode(
-            gpu,
-            encoder,
-            &scene.assets,
-            &scene.frame,
-            scene.revision,
-            &mut scene.materials_main,
-            scene.lighting.as_ref(),
-            &self.viewport.target.clone(),
-            frame.settings,
-        )?;
-        self.last_viewport = Some(frame);
+        if let (Some(image), Some(placement)) = (&self.placement, &mut view.placement_preview)
+            && placement.visible
+        {
+            placement.encode(
+                gpu,
+                encoder,
+                &image.target,
+                image.size,
+                FORMAT,
+                camera,
+                view.rect,
+                scene,
+            )?;
+        }
         Ok(())
+    }
+
+    pub fn init_placement(&mut self, gpu: &Gpu, ui: &mut egui_wgpu::Renderer) {
+        self.placement.get_or_insert_with(|| {
+            let size = self.viewport.size;
+            let (target, display) = texture(gpu, size);
+            let texture =
+                ui.register_native_texture(&gpu.device, &display, wgpu::FilterMode::Linear);
+            PlacementImage {
+                size,
+                target,
+                texture,
+            }
+        });
     }
 
     pub fn init_camera_image(&mut self, gpu: &Gpu, ui: &mut egui_wgpu::Renderer) {
@@ -131,9 +177,10 @@ impl Preview {
             encoder,
             &scene.assets,
             &scene.frame,
+            &scene.lighting,
             scene.revision,
             &mut scene.materials_camera,
-            scene.lighting.as_ref(),
+            scene.legacy_lighting.as_ref(),
             &image.target.target.clone(),
             ViewSettings {
                 camera: CameraView::from_camera(camera, 3.),
@@ -150,6 +197,12 @@ impl Preview {
 struct CameraImage {
     target: PreviewTarget,
     last: Option<(Camera, DirectionalLight, u64)>,
+}
+
+struct PlacementImage {
+    size: [u32; 2],
+    target: wgpu::TextureView,
+    texture: TextureId,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -218,9 +271,10 @@ impl PreviewTarget {
         encoder: &mut wgpu::CommandEncoder,
         assets: &astrae_assets::Assets,
         source: &Frame,
+        lighting: &Lighting,
         revision: u64,
         materials: &mut SceneMaterials,
-        lighting: Option<&SceneLighting>,
+        legacy_lighting: Option<&SceneLighting>,
         target: &wgpu::TextureView,
         settings: ViewSettings,
     ) -> Result<()> {
@@ -244,11 +298,13 @@ impl PreviewTarget {
                 target,
                 self.size,
                 &frame,
+                lighting,
                 FORMAT,
                 settings.camera.eye(),
-                lighting,
+                legacy_lighting,
                 wgpu::Color::TRANSPARENT,
                 settings.shading,
+                true,
             )?;
         } else {
             if self.geometry_revision != Some(revision) {
@@ -325,7 +381,7 @@ mod tests {
         scene.sync(&document, root.path(), false).unwrap();
         scene
             .materials_main
-            .prepare(&mut scene.assets, &scene.frame, true);
+            .prepare_all(&mut scene.assets, &scene.frame);
 
         let gpu = gpu();
         let mut ui = egui_wgpu::Renderer::new(&gpu.device, FORMAT, Default::default());
@@ -340,6 +396,7 @@ mod tests {
                     &mut encoder,
                     &scene.assets,
                     &scene.frame,
+                    &scene.lighting,
                     scene.revision,
                     &mut scene.materials_main,
                     None,
@@ -412,9 +469,10 @@ mod tests {
                 &mut encoder,
                 &scene.assets,
                 &scene.frame,
+                &scene.lighting,
                 scene.revision,
                 &mut scene.materials_main,
-                scene.lighting.as_ref(),
+                scene.legacy_lighting.as_ref(),
                 &capture.view,
                 settings,
             )

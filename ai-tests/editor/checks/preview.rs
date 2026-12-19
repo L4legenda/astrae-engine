@@ -7,6 +7,55 @@ use crate::editor::Editor;
 use super::project;
 
 #[test]
+fn launch_camera_is_stable_in_source_packed_and_snapshot_scenes() {
+    use crate::selection::Target;
+    use astrae_assets::{
+        Assets,
+        authoring::{Document, native},
+    };
+
+    let (project, root) = project();
+    let mut editor = Editor::new(project.path(), "astrae.exe".into()).unwrap();
+    let tab = editor.tab();
+    let mut first = tab.document.camera;
+    first.position = [2., 3., 4.];
+    let mut second = first;
+    second.position = [-3., 5., 7.];
+    second.yaw_degrees = 31.;
+    second.pitch_degrees = -37.;
+    second.fov_degrees = 72.;
+    tab.insert_camera(first);
+    let first_id = tab.selected_node().unwrap();
+    tab.insert_camera(second);
+    let second_id = tab.selected_node().unwrap();
+    assert_eq!(tab.selected_camera().unwrap().0, Target::Node(second_id));
+    tab.document.play_camera = Some(second_id);
+    tab.selection.replace(Some(Target::Node(first_id)));
+    assert_eq!(tab.selected_camera().unwrap().1.position, first.position);
+    tab.document.nodes.reverse();
+    let (_directory, snapshot) = editor.preview_snapshot().unwrap();
+    editor.save(editor.active, "Camera.scene".into()).unwrap();
+    let file = root.join("Camera.scene");
+    let packed = root.join("Camera.sceneb");
+    native::cook_to(&file, &packed).unwrap();
+    for scene_file in [snapshot, file, packed] {
+        let document = Document::open(&scene_file, &root).unwrap();
+        let actual = document.load(&root, &mut Assets::default()).unwrap().camera;
+        assert_eq!(actual.position, second.position);
+        assert_eq!(actual.fov_degrees, second.fov_degrees);
+        assert!(actual.forward().abs_diff_eq(second.forward(), 1e-5));
+    }
+    editor
+        .tab()
+        .selection
+        .replace(Some(Target::Node(second_id)));
+    editor.tab().delete_selected();
+    assert_eq!(editor.tab().document.play_camera, None);
+    editor.tab().undo();
+    assert_eq!(editor.tab().document.play_camera, Some(second_id));
+}
+
+#[test]
 fn preview_snapshots_are_removed_when_released() {
     let (project, _) = project();
     let mut editor = Editor::new(project.path(), PathBuf::from("astrae")).unwrap();

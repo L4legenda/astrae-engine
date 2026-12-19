@@ -7,6 +7,7 @@ use std::{
 use anyhow::Result;
 use astrae_assets::{
     Assets, MaterialId, MeshId, SceneLighting,
+    lighting::{LightKind, Lighting},
     model::{ModelMesh, ModelMeshId, ModelVertex, PbrMaterial, PbrMaterialId},
 };
 use glam::{Mat4, Vec3};
@@ -14,7 +15,7 @@ use glam::{Mat4, Vec3};
 use crate::pbr::StaticGeometry;
 use crate::{Frame, Gpu, Light, PbrFrame, PbrObject, PbrRenderer, PostProcess, Tonemap};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct PreparedGeometry {
     objects: Vec<PbrObject<'static>>,
     palettes: Vec<Option<Arc<[Mat4]>>>,
@@ -34,6 +35,8 @@ pub struct SceneMaterials {
     renderer: Option<PbrRenderer>,
     probe: Option<PathBuf>,
     probe_loaded: bool,
+    environment_error: Option<String>,
+    background_requested: bool,
     meshes: HashMap<MeshId, ModelMeshId>,
     reversed_meshes: HashMap<ModelMeshId, ModelMeshId>,
     materials: HashMap<MaterialId, PbrMaterialId>,
@@ -42,9 +45,17 @@ pub struct SceneMaterials {
 }
 
 impl SceneMaterials {
-    pub fn prepare(&mut self, assets: &mut Assets, frame: &Frame, authored_lighting: bool) {
-        self.revision = self.revision.wrapping_add(1);
-        if !authored_lighting
+    pub fn prepare_with_legacy(
+        &mut self,
+        assets: &mut Assets,
+        frame: &Frame,
+        lighting: &Lighting,
+        has_legacy_lighting: bool,
+    ) {
+        self.background_requested =
+            lighting.environment.background && lighting.environment.map.is_some();
+        if !lighting.needs_pbr()
+            && !has_legacy_lighting
             && !frame
                 .objects
                 .iter()
@@ -54,6 +65,11 @@ impl SceneMaterials {
             return;
         }
 
+        self.prepare_all(assets, frame);
+    }
+
+    pub fn prepare_all(&mut self, assets: &mut Assets, frame: &Frame) {
+        self.revision = self.revision.wrapping_add(1);
         let mut geometry = PreparedGeometry::default();
         for object in &frame.objects {
             let key = object.key();
@@ -128,6 +144,7 @@ impl SceneMaterials {
 
     /// Reuse CPU scene geometry while keeping an independent set of GPU targets and uniforms.
     pub fn share_geometry(&mut self, prepared: &Self) {
+        self.background_requested = prepared.background_requested;
         if !Arc::ptr_eq(&self.geometry, &prepared.geometry) {
             self.geometry = Arc::clone(&prepared.geometry);
             self.revision = self.revision.wrapping_add(1);
@@ -135,12 +152,24 @@ impl SceneMaterials {
     }
 
     pub fn active(&self) -> bool {
-        !self.geometry.objects.is_empty()
+        !self.geometry.objects.is_empty() || self.background_requested
+    }
+
+    pub fn translate(&mut self, offset: Vec3) {
+        for object in &mut Arc::make_mut(&mut self.geometry).objects {
+            object.transform.w_axis += offset.extend(0.);
+        }
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn environment_error(&self) -> Option<&str> {
+        self.environment_error.as_deref()
     }
 
     pub fn invalidate_probe(&mut self) {
         self.probe = None;
         self.probe_loaded = false;
+        self.environment_error = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -152,25 +181,60 @@ impl SceneMaterials {
         target: &wgpu::TextureView,
         size: [u32; 2],
         frame: &Frame,
+        lighting: &Lighting,
         format: wgpu::TextureFormat,
         eye: Vec3,
-        lighting: Option<&SceneLighting>,
+        legacy_lighting: Option<&SceneLighting>,
         clear: wgpu::Color,
         shading: crate::EditorShading,
+        show_background: bool,
     ) -> Result<()> {
         let lit = shading == crate::EditorShading::Lit;
-        let probe = lighting.and_then(|lighting| lighting.probe.as_deref());
+        let environment = &lighting.environment;
+        let authored_probe = environment.map.as_deref();
+        let probe =
+            authored_probe.or_else(|| legacy_lighting.and_then(|light| light.probe.as_deref()));
         let renderer = self
             .renderer
             .get_or_insert_with(|| PbrRenderer::new(gpu, format, size[0], size[1]));
         if lit && self.probe.as_deref() != probe {
             self.probe = probe.map(Path::to_path_buf);
-            self.probe_loaded = probe
-                .and_then(|path| std::fs::read(path).ok())
-                .is_some_and(|bytes| renderer.load_environment_ktx2(gpu, &bytes).is_ok());
+            self.environment_error = probe.and_then(|path| {
+                let result = if path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("hdr") || ext.eq_ignore_ascii_case("exr")
+                }) {
+                    renderer.load_environment_panorama(gpu, path)
+                } else {
+                    std::fs::read(path)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|bytes| renderer.load_environment_ktx2(gpu, &bytes))
+                };
+                result
+                    .err()
+                    .map(|error| format!("{}: {error:#}", path.display()))
+            });
+            self.probe_loaded = probe.is_some() && self.environment_error.is_none();
         }
-        let (lights, ambient, post) = if lit {
-            lighting_settings(frame, lighting)
+        let (lights, ambient, post) = if lit && lighting.needs_pbr() {
+            (
+                authored_lights(frame, lighting),
+                environment
+                    .ambient_color
+                    .map(|channel| channel * environment.ambient),
+                PostProcess {
+                    exposure: environment.exposure.exp2(),
+                    skybox: show_background
+                        && environment.background
+                        && authored_probe.is_some()
+                        && self.probe_loaded,
+                    transparent_background: clear.a == 0.0 && !show_background,
+                    ..Default::default()
+                },
+            )
+        } else if lit {
+            let (lights, ambient, mut post) = lighting_settings(frame, legacy_lighting);
+            post.transparent_background = clear.a == 0.0 && !show_background;
+            (lights, ambient, post)
         } else {
             (
                 Vec::new(),
@@ -197,7 +261,16 @@ impl SceneMaterials {
                 clip_plane: [0., 0., 0., 1.],
                 time: 0.,
                 post,
-                environment: [if lit && self.probe_loaded { 0.32 } else { 0. }, 0.],
+                environment: [
+                    if !lit || !self.probe_loaded {
+                        0.
+                    } else if authored_probe.is_some() {
+                        environment.intensity
+                    } else {
+                        0.32
+                    },
+                    environment.rotation_degrees.to_radians(),
+                ],
             },
             lit,
             Some(StaticGeometry {
@@ -206,6 +279,54 @@ impl SceneMaterials {
             }),
         )
     }
+}
+
+fn authored_lights(frame: &Frame, lighting: &Lighting) -> Vec<Light> {
+    let mut lights = Vec::new();
+    if !lighting
+        .lights
+        .iter()
+        .any(|light| light.light.kind == LightKind::Directional)
+    {
+        lights.push(Light::directional(
+            frame.light_direction,
+            frame.light_color,
+            3.,
+        ));
+    }
+    lights.extend(lighting.lights.iter().map(|world| {
+        let source = world.light;
+        let color = source.color.into();
+        let light = match source.kind {
+            LightKind::Directional => Light::directional(world.direction, color, source.intensity),
+            LightKind::Point => Light::point(world.position, color, source.intensity, source.range),
+            LightKind::Spot => Light::spot(
+                world.position,
+                world.direction,
+                color,
+                source.intensity,
+                source.range,
+                [source.inner_angle_degrees, source.outer_angle_degrees],
+            ),
+            LightKind::Rect => Light::rect(
+                world.position,
+                world.direction,
+                color,
+                source.intensity,
+                source.range,
+                [
+                    world.right * source.width * 0.5,
+                    world.up * source.height * 0.5,
+                ],
+            ),
+        };
+        if source.shadows {
+            light.with_shadows()
+        } else {
+            light
+        }
+    }));
+    lights
 }
 
 fn lighting_settings(

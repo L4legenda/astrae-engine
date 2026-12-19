@@ -18,12 +18,14 @@ struct Camera {
 struct Light {
     // xyz = position, w = range (point/spot)
     position_range: vec4<f32>,
-    // xyz = direction (for directional lights, the direction the light travels), w = kind (0 directional, 1 point, 2 spot, -1 unused)
+    // xyz = emission direction, w = type (0 directional, 1 point, 2 spot, 3 rect, -1 unused)
     direction_kind: vec4<f32>,
     // rgb = colour, w = intensity
     color_intensity: vec4<f32>,
-    // x = first shadow-map layer or -1, y = contacts enabled, zw = spot cone cosines
+    // x = shadow-map index, y/z = inner/outer cone cosines for a spotlight, w = contacts enabled
     shadow: vec4<f32>,
+    half_width: vec4<f32>,
+    half_height: vec4<f32>,
 };
 
 struct Lights {
@@ -586,59 +588,63 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         if (kind < 0.0) {
             continue;
         }
-        var l: vec3<f32>;
-        var radiance: vec3<f32>;
-        var contact_length = camera.contact_shadows.x;
-        if (kind < 0.5) {
-            l = normalize(-light.direction_kind.xyz);
-            radiance = light.color_intensity.rgb * light.color_intensity.w;
-            radiance *= directional_shadow_visibility(input.world_position, light.shadow.x);
-        } else {
-            let offset = light.position_range.xyz - input.world_position;
-            let distance = length(offset);
-            let range = light.position_range.w;
-            if (distance >= range) {
-                continue;
-            }
-            l = offset / max(distance, 1e-5);
-            contact_length = min(contact_length, distance);
-            var cone = 1.0;
-            if (kind > 1.5) {
-                let angle = dot(-l, light.direction_kind.xyz);
-                if (angle <= light.shadow.w) {
+        let rect = kind > 2.5;
+        let sample_count = select(1u, 4u, rect);
+        for (var sample_index = 0u; sample_index < sample_count; sample_index += 1u) {
+            var l: vec3<f32>;
+            var contact_length = camera.contact_shadows.x;
+            var radiance = light.color_intensity.rgb * light.color_intensity.w;
+            if (kind < 0.5) {
+                l = normalize(-light.direction_kind.xyz);
+                radiance *= directional_shadow_visibility(input.world_position, light.shadow.x);
+            } else {
+                var emitter = light.position_range.xyz;
+                if (rect) {
+                    // Two-point Gaussian quadrature along each dimension of the emitter.
+                    let u = select(-0.5773503, 0.5773503, (sample_index & 1u) != 0u);
+                    let v = select(-0.5773503, 0.5773503, (sample_index & 2u) != 0u);
+                    emitter += u * light.half_width.xyz + v * light.half_height.xyz;
+                }
+                let offset = emitter - input.world_position;
+                let distance = length(offset);
+                let range = light.position_range.w;
+                if (distance >= range) {
                     continue;
                 }
-                cone = clamp((angle - light.shadow.w) / max(light.shadow.z - light.shadow.w, 1e-4), 0.0, 1.0);
-                cone *= cone;
+                l = offset / max(distance, 1e-5);
+                contact_length = min(contact_length, distance);
+                let falloff = clamp(1.0 - pow(distance / max(range, 1e-4), 4.0), 0.0, 1.0);
+                radiance *= falloff * falloff / (distance * distance + 0.25);
+                if (rect) {
+                    radiance *= max(dot(-l, light.direction_kind.xyz), 0.0) * 0.25;
+                } else {
+                    if (kind > 1.5) {
+                        let angle = dot(-l, light.direction_kind.xyz);
+                        let cone = (angle - light.shadow.z) / max(light.shadow.y - light.shadow.z, 1e-5);
+                        radiance *= smoothstep(0.0, 1.0, cone);
+                    }
+                    radiance *= point_shadow(light.position_range.xyz, light.shadow.x, range, input.world_position);
+                }
             }
-            let falloff = clamp(1.0 - pow(distance / max(range, 1e-4), 4.0), 0.0, 1.0);
-            radiance = light.color_intensity.rgb * light.color_intensity.w * falloff * falloff * cone
-                / (distance * distance + 0.25);
-            radiance *= point_shadow(
-                light.position_range.xyz,
-                light.shadow.x,
-                range,
-                input.world_position,
-            );
+            let n_dot_l = max(dot(n, l), 0.0);
+            if (n_dot_l <= 0.0) {
+                continue;
+            }
+            if (camera.contact_shadows.z > 0.0 && light.shadow.w > 0.5
+                && contact_length > 0.002 && any(radiance > vec3<f32>(0.0))) {
+                radiance *= contact_shadow(input.world_position, input.clip_position.xy, n, l, contact_length);
+            }
+            let h = normalize(v + l);
+            let n_dot_v = max(dot(n, v), 1e-4);
+            let n_dot_h = max(dot(n, h), 0.0);
+            let h_dot_v = max(dot(h, v), 0.0);
+            let distribution = distribution_ggx(n_dot_h, roughness);
+            let geometry = geometry_smith(n_dot_v, n_dot_l, roughness);
+            let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - h_dot_v, 5.0);
+            let specular = distribution * geometry * fresnel / max(4.0 * n_dot_v * n_dot_l, 1e-4);
+            let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
+            color += (kd * diffuse_color / PI + specular) * radiance * n_dot_l;
         }
-        let n_dot_l = max(dot(n, l), 0.0);
-        if (n_dot_l <= 0.0) {
-            continue;
-        }
-        if (camera.contact_shadows.z > 0.0 && light.shadow.y > 0.5
-            && contact_length > 0.002 && any(radiance > vec3<f32>(0.0))) {
-            radiance *= contact_shadow(input.world_position, input.clip_position.xy, n, l, contact_length);
-        }
-        let h = normalize(v + l);
-        let n_dot_v = max(dot(n, v), 1e-4);
-        let n_dot_h = max(dot(n, h), 0.0);
-        let h_dot_v = max(dot(h, v), 0.0);
-        let distribution = distribution_ggx(n_dot_h, roughness);
-        let geometry = geometry_smith(n_dot_v, n_dot_l, roughness);
-        let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - h_dot_v, 5.0);
-        let specular = distribution * geometry * fresnel / max(4.0 * n_dot_v * n_dot_l, 1e-4);
-        let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
-        color += (kd * diffuse_color / PI + specular) * radiance * n_dot_l;
     }
     color += emissive;
     // Optional image-based lighting from an installed environment cubemap.
@@ -652,7 +658,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         let env_fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - env_ndv, 5.0);
         let env_specular = env_fresnel * (1.0 - roughness * 0.75);
         color += env * env_specular * env_intensity;
-        let irradiance_direction = select(n, environment_direction(n), authored);
+        let irradiance_direction = environment_direction(n);
         let irradiance = textureSampleLevel(environment_diffuse, environment_sampler, irradiance_direction, 0.0).rgb;
         color += albedo * (1.0 - metallic) * irradiance * env_intensity * select(0.12, 1.0, authored);
     }

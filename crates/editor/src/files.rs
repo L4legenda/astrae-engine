@@ -10,6 +10,7 @@ use astrae_assets::{
 };
 use bevy_scene_format::Revision;
 
+pub mod operations;
 pub mod transfer;
 pub mod trash;
 
@@ -89,6 +90,7 @@ pub fn save_scene(
     }
     let (bytes, source) = if native::is_source(path) {
         let (bytes, source) = native::save(&snapshot, mode == SaveMode::Copy)?;
+        source.validate_instances(root)?;
         (bytes, Some(source))
     } else {
         (snapshot.bytes()?, None)
@@ -113,6 +115,9 @@ pub fn mapped(path: &Path, old: &Path, new: &Path) -> PathBuf {
 pub fn remap(doc: &mut Document, old: &Path, new: &Path) {
     if let Some(source) = &mut doc.native {
         source.remap(|path| mapped(path, old, new));
+    }
+    if let Some(path) = &mut doc.environment.map {
+        *path = mapped(path, old, new);
     }
     for node in &mut doc.nodes {
         if let Some(mesh) = &mut node.mesh {
@@ -187,14 +192,10 @@ fn reference_writes(root: &Path, old: &Path, new: &Path) -> Result<Vec<PendingWr
 
 fn rewrite_native_source(bytes: &[u8], old: &Path, new: &Path) -> Result<Option<Vec<u8>>> {
     match bevy_scene_format::Scene::from_slice(bytes) {
-        Ok(mut scene) => {
-            let original = scene.resources.clone();
-            native::remap_source(&mut scene, |path| mapped(path, old, new));
-            (scene.resources != original)
-                .then(|| scene.to_source())
-                .transpose()
-                .map_err(Into::into)
-        }
+        Ok(mut scene) => native::remap_source(&mut scene, |path| mapped(path, old, new))
+            .then(|| scene.to_source())
+            .transpose()
+            .map_err(Into::into),
         Err(error) => {
             let mut scene = native::legacy_json_from_slice(bytes)
                 .ok()

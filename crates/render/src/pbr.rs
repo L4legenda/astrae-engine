@@ -3,7 +3,7 @@
 //! Unlike the simple flat-colour [`Renderer`](crate::Renderer) used by the
 //! editor and benchmarks, this renderer consumes the model assets from
 //! `astrae_assets::model` and supports PBR materials, textures, multiple
-//! directional/point lights, alpha blending and GPU skinning.
+//! directional, point, spot and rectangular lights, alpha blending and GPU skinning.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -32,26 +32,25 @@ const DIRECTIONAL_SHADOW_LAYER: usize = MAX_SHADOW_LIGHTS * SHADOW_FACES;
 const SHADOW_MAP_SIZE: u32 = 512;
 const JOINT_CAPACITY: usize = 8192;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LightKind {
     Directional,
     Point,
-    Spot,
+    Spot { inner_cos: f32, outer_cos: f32 },
+    Rect { half_width: Vec3, half_height: Vec3 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Light {
     pub kind: LightKind,
     pub position: Vec3,
-    /// For directional lights: the direction the light travels.
+    /// The direction the light travels for directional, spot and rectangular lights.
     pub direction: Vec3,
     pub color: Vec3,
     pub intensity: f32,
-    /// Local light cutoff distance; ignored for directional lights.
+    /// Local light cutoff distance.
     pub range: f32,
-    /// Cosines of the inner and outer edges of a spot light.
-    pub spot_cone: [f32; 2],
-    /// Local lights with this flag get a cube shadow map (up to four lights).
+    /// Point and spot lights with this flag get a cube shadow map.
     pub shadows: bool,
     /// The light can cast short screen-space shadows when the camera enables them.
     pub contact_shadows: bool,
@@ -66,7 +65,6 @@ impl Light {
             color,
             intensity,
             range: 0.0,
-            spot_cone: [0.0; 2],
             shadows: false,
             contact_shadows: false,
         }
@@ -80,7 +78,6 @@ impl Light {
             color,
             intensity,
             range,
-            spot_cone: [0.0; 2],
             shadows: false,
             contact_shadows: false,
         }
@@ -92,15 +89,34 @@ impl Light {
         color: Vec3,
         intensity: f32,
         range: f32,
-        inner_angle: f32,
-        outer_angle: f32,
+        angles: [f32; 2],
     ) -> Self {
-        let outer = outer_angle.clamp(0.001, std::f32::consts::FRAC_PI_2);
-        let inner = inner_angle.clamp(0.0, outer);
+        let [inner_cos, outer_cos] = angles.map(|angle| angle.to_radians().cos());
         Self {
-            kind: LightKind::Spot,
+            kind: LightKind::Spot {
+                inner_cos,
+                outer_cos,
+            },
             direction: direction.normalize_or_zero(),
-            spot_cone: [inner.cos(), outer.cos()],
+            ..Self::point(position, color, intensity, range)
+        }
+    }
+
+    pub fn rect(
+        position: Vec3,
+        direction: Vec3,
+        color: Vec3,
+        intensity: f32,
+        range: f32,
+        axes: [Vec3; 2],
+    ) -> Self {
+        let [half_width, half_height] = axes;
+        Self {
+            kind: LightKind::Rect {
+                half_width,
+                half_height,
+            },
+            direction: direction.normalize_or_zero(),
             ..Self::point(position, color, intensity, range)
         }
     }
@@ -359,6 +375,8 @@ struct LightSlot {
     direction_kind: [f32; 4],
     color_intensity: [f32; 4],
     shadow: [f32; 4],
+    half_width: [f32; 4],
+    half_height: [f32; 4],
 }
 
 #[repr(C)]
@@ -1361,6 +1379,17 @@ impl PbrRenderer {
 
     /// Install the default IBL cubemap in +X, -X, +Y, -Y, +Z, -Z order.
     pub fn set_environment_cubemap(&mut self, gpu: &Gpu, size: u32, faces: &[f32]) -> Result<()> {
+        ensure!(size > 0, "environment cubemap size must be positive");
+        ensure!(
+            size <= gpu.device.limits().max_texture_dimension_2d,
+            "environment cubemap exceeds GPU texture limits"
+        );
+        ensure!(
+            faces.len() == 6 * size as usize * size as usize * 4,
+            "environment cubemap data has {} floats, expected {}",
+            faces.len(),
+            6 * size as usize * size as usize * 4
+        );
         let mut bytes = Vec::with_capacity(faces.len() * 2);
         for value in faces {
             bytes.extend_from_slice(&half::f16::from_f32(*value).to_bits().to_le_bytes());
@@ -1383,6 +1412,38 @@ impl PbrRenderer {
             Some(maps) => [&maps.specular, &maps.diffuse, &maps.skybox],
             None => [&self.environment_view; 3],
         }
+    }
+
+    pub fn load_environment_panorama(&mut self, gpu: &Gpu, path: &std::path::Path) -> Result<()> {
+        let image = image::ImageReader::open(path)?.decode()?.into_rgb32f();
+        let size = (image.height() / 2).clamp(1, 256);
+        let mut faces = Vec::with_capacity((6 * size * size * 4) as usize);
+        for face in 0..6 {
+            for y in 0..size {
+                for x in 0..size {
+                    let u = (x as f32 + 0.5) / size as f32 * 2. - 1.;
+                    let v = (y as f32 + 0.5) / size as f32 * 2. - 1.;
+                    let direction = match face {
+                        0 => Vec3::new(1., -v, -u),
+                        1 => Vec3::new(-1., -v, u),
+                        2 => Vec3::new(u, 1., v),
+                        3 => Vec3::new(u, -1., -v),
+                        4 => Vec3::new(u, -v, 1.),
+                        _ => Vec3::new(-u, -v, -1.),
+                    }
+                    .normalize();
+                    let longitude = direction.z.atan2(direction.x) / std::f32::consts::TAU;
+                    let latitude = direction.y.asin() / std::f32::consts::PI;
+                    let column = ((longitude + 0.5).rem_euclid(1.) * image.width() as f32) as u32;
+                    let row = ((0.5 - latitude) * image.height() as f32) as u32;
+                    let [r, g, b] = image
+                        .get_pixel(column.min(image.width() - 1), row.min(image.height() - 1))
+                        .0;
+                    faces.extend([r, g, b, 1.]);
+                }
+            }
+        }
+        self.set_environment_cubemap(gpu, size, &faces)
     }
 
     /// Upload new and modified assets.
@@ -1730,7 +1791,7 @@ impl PbrRenderer {
                 f32::from(self.authored_environment.is_some()),
                 0.0,
             ],
-            inverse_view_projection: if frame.post.skybox && self.authored_environment.is_some() {
+            inverse_view_projection: if frame.post.skybox {
                 frame.view_projection.inverse()
             } else {
                 Mat4::IDENTITY
@@ -1827,7 +1888,7 @@ impl PbrRenderer {
         });
         pass.set_vertex_buffer(1, self.reflection_instances.slice(..));
         pass.set_bind_group(0, &reflection_group, &[]);
-        if frame.post.skybox && self.authored_environment.is_some() {
+        if frame.post.skybox {
             pass.set_pipeline(&self.skybox_pipeline);
             pass.draw(0..3, 0..1);
         }
@@ -2180,9 +2241,7 @@ impl PbrRenderer {
                 f32::from(self.authored_environment.is_some()),
                 0.0,
             ],
-            inverse_view_projection: if contact_shadows.is_some()
-                || (frame.post.skybox && self.authored_environment.is_some())
-            {
+            inverse_view_projection: if contact_shadows.is_some() || (frame.post.skybox) {
                 frame.view_projection.inverse()
             } else {
                 Mat4::IDENTITY
@@ -2202,7 +2261,7 @@ impl PbrRenderer {
         let frame_group = self.forward_group.as_ref().unwrap();
         let mut shadow_lights: Vec<(usize, Light)> = Vec::new();
         for (index, light) in frame.lights.iter().take(MAX_LIGHTS).enumerate() {
-            if matches!(light.kind, LightKind::Point | LightKind::Spot)
+            if matches!(light.kind, LightKind::Point | LightKind::Spot { .. })
                 && light.shadows
                 && light.range > 0.0
                 && shadow_lights.len() < MAX_SHADOW_LIGHTS
@@ -2232,31 +2291,50 @@ impl PbrRenderer {
             direction_kind: [0.0, 0.0, 0.0, -1.0],
             color_intensity: [0.0; 4],
             shadow: [-1.0, 0.0, 0.0, 0.0],
+            half_width: [0.; 4],
+            half_height: [0.; 4],
         }; MAX_LIGHTS];
         for (index, (slot, light)) in lights
             .iter_mut()
             .zip(frame.lights.iter().take(MAX_LIGHTS))
             .enumerate()
         {
-            let (position, direction, kind) = match light.kind {
-                LightKind::Directional => (
-                    [0.0; 3],
-                    light.direction.normalize_or_zero().to_array(),
-                    0.0,
-                ),
-                LightKind::Point => (light.position.to_array(), [0.0; 3], 1.0),
-                LightKind::Spot => (light.position.to_array(), light.direction.to_array(), 2.0),
+            let mut shadow = [
+                shadow_bases[index],
+                0.,
+                0.,
+                f32::from(light.contact_shadows),
+            ];
+            let mut axes = [[0.; 4]; 2];
+            let kind = match light.kind {
+                LightKind::Directional => 0.,
+                LightKind::Point => 1.,
+                LightKind::Spot {
+                    inner_cos,
+                    outer_cos,
+                } => {
+                    shadow[1] = inner_cos;
+                    shadow[2] = outer_cos;
+                    2.
+                }
+                LightKind::Rect {
+                    half_width,
+                    half_height,
+                } => {
+                    axes = [
+                        half_width.extend(0.).to_array(),
+                        half_height.extend(0.).to_array(),
+                    ];
+                    3.
+                }
             };
             *slot = LightSlot {
-                position_range: [position[0], position[1], position[2], light.range],
-                direction_kind: [direction[0], direction[1], direction[2], kind],
+                position_range: light.position.extend(light.range).to_array(),
+                direction_kind: light.direction.extend(kind).to_array(),
                 color_intensity: [light.color.x, light.color.y, light.color.z, light.intensity],
-                shadow: [
-                    shadow_bases[index],
-                    f32::from(light.contact_shadows),
-                    light.spot_cone[0],
-                    light.spot_cone[1],
-                ],
+                shadow,
+                half_width: axes[0],
+                half_height: axes[1],
             };
         }
         let lights = LightsUniform { lights };
@@ -2415,7 +2493,7 @@ impl PbrRenderer {
         });
         pass.set_vertex_buffer(1, self.instances.slice(..));
         pass.set_bind_group(0, frame_group, &[]);
-        if frame.post.skybox && lit && self.authored_environment.is_some() {
+        if frame.post.skybox && lit {
             pass.set_pipeline(&self.skybox_pipeline);
             pass.draw(0..3, 0..1);
         }

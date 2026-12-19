@@ -128,12 +128,13 @@ impl Room {
         let scene = Scene {
             camera: self.camera,
             light: self.light,
+            lighting: Default::default(),
             objects: self
                 .solids
                 .iter()
                 .map(|solid| solid.object(assets))
                 .collect(),
-            lighting: None,
+            legacy_lighting: None,
         };
         let mut runtime = Runtime::new(scene, assets);
         let door_object = self.door.body.object(assets);

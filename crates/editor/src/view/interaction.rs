@@ -28,6 +28,10 @@ impl View {
             ui.available_size().max(Vec2::splat(1.)),
             egui::Sense::click_and_drag(),
         );
+        self.bind_tab(editor);
+        if let Some(placement) = &mut self.placement_preview {
+            placement.visible = false;
+        }
         let model = editor.active_tab().is_some_and(|tab| tab.is_model);
         let tab_id = editor.tab().id;
         if std::mem::take(&mut self.toggle_pilot_next_frame) {
@@ -37,7 +41,7 @@ impl View {
             self.panel.finish(editor);
         }
         if self.pilot.as_ref().is_some_and(|pilot| {
-            pilot.tab != tab_id || editor.tab().selection.active() != Some(Target::Camera)
+            pilot.tab != tab_id || editor.tab().selection.active() != Some(pilot.target)
         }) {
             self.stop_pilot(editor);
         }
@@ -60,9 +64,9 @@ impl View {
         if let Some(pilot) = &mut self.pilot
             && pilot.before.is_none()
             && self.navigation.is_none()
+            && let Some((_, camera)) = editor.tab().selected_camera()
         {
-            pilot.camera =
-                CameraView::from_camera(editor.tab().document.camera, pilot.camera.distance);
+            pilot.camera = CameraView::from_camera(camera, pilot.camera.distance);
         }
 
         self.rect = if self.piloting() {
@@ -82,7 +86,7 @@ impl View {
         let navigator = Navigator::rect(outer, panel.shift);
         let card = (!model
             && !self.piloting()
-            && editor.tab().selection.active() == Some(Target::Camera)
+            && editor.tab().selected_camera().is_some()
             && outer.width() >= 330.
             && outer.height() >= 270.)
             .then(|| camera_card_rect(outer, drawer));
@@ -183,12 +187,22 @@ impl View {
         if let Some(texture) = preview.viewport {
             painter.image(texture, self.rect, uv(), Color32::WHITE);
         }
+        editor.tab().free_view = Some(self.free);
         if model {
             return;
         }
 
         let rect = self.rect;
         if !self.piloting() {
+            self.place_asset(
+                ui,
+                editor,
+                preview.scene,
+                &pointer,
+                inside && !resizing,
+                camera,
+                preview.placement,
+            );
             let make_gizmo = |tab: &crate::editor::Tab| {
                 Gizmo::new(
                     tab,
@@ -237,11 +251,30 @@ impl View {
                 }
                 gizmo = make_gizmo(editor.tab());
             }
-            let marker = editor
-                .tab()
-                .camera_visible
-                .then(|| CameraMarker::new(editor.tab().document.camera, matrix, rect))
-                .flatten();
+            let tab = editor.tab();
+            let camera_markers: Vec<_> = preview
+                .scene
+                .cameras
+                .iter()
+                .map(|&(id, camera)| (Target::Node(id), camera))
+                .chain(
+                    tab.camera_visible
+                        .then_some((Target::Camera, tab.document.camera)),
+                )
+                .filter_map(|(target, camera)| {
+                    CameraMarker::new(camera, matrix, rect).map(|marker| (target, marker))
+                })
+                .collect();
+            let light_markers: Vec<_> = preview
+                .scene
+                .lights()
+                .iter()
+                .filter_map(|light| {
+                    let point = navigation::project(matrix, rect, light.position)?;
+                    rect.contains(point)
+                        .then_some((Target::Node(light.id), point))
+                })
+                .collect();
             if let Some(start) = self.marquee
                 && let Some(cursor) = pointer.pos
             {
@@ -255,18 +288,32 @@ impl View {
                 if pointer.released[0] {
                     if boxed {
                         let mut hits = preview.scene.pick_box(matrix, rect, area);
-                        if marker
-                            .as_ref()
-                            .is_some_and(|marker| marker.bounds().intersects(area))
-                        {
-                            hits.push(Target::Camera);
-                        }
+                        hits.extend(camera_markers.iter().filter_map(|(target, marker)| {
+                            marker.bounds().intersects(area).then_some(*target)
+                        }));
+                        hits.extend(
+                            light_markers.iter().filter_map(|&(target, point)| {
+                                area.contains(point).then_some(target)
+                            }),
+                        );
                         editor
                             .tab()
                             .select_in_viewport(hits, pointer.modifiers, false);
                     } else if inside {
-                        let hit = if marker.as_ref().is_some_and(|marker| marker.hit(cursor)) {
-                            Some(Target::Camera)
+                        let hit = if let Some((target, _)) = camera_markers
+                            .iter()
+                            .rev()
+                            .find(|(_, marker)| marker.hit(cursor))
+                        {
+                            Some(*target)
+                        } else if let Some(&(target, _)) = light_markers
+                            .iter()
+                            .filter(|(_, point)| point.distance_sq(cursor) <= 100.)
+                            .min_by(|(_, a), (_, b)| {
+                                a.distance_sq(cursor).total_cmp(&b.distance_sq(cursor))
+                            })
+                        {
+                            Some(target)
                         } else {
                             let (origin, ray) = camera.ray(rect, cursor);
                             preview.scene.pick(origin, ray).map(Target::Node)
@@ -289,33 +336,25 @@ impl View {
             if !pointer.down[0] {
                 self.marquee = None;
             }
-            if let Some(marker) = marker {
-                marker.paint(&painter, editor.tab().selection.contains(Target::Camera));
+            for (target, marker) in camera_markers {
+                marker.paint(&painter, editor.tab().selection.contains(target));
+            }
+            for (target, point) in light_markers {
+                let selected = editor.tab().selection.contains(target);
+                painter.circle_filled(point, 10., Color32::from_black_alpha(160));
+                crate::components::icon::paint(
+                    ui,
+                    theme::Icon::Lightbulb,
+                    if selected { theme::FOCUS } else { theme::AMBER },
+                    point,
+                    15.,
+                );
             }
             preview
                 .scene
                 .paint_selection(&painter, editor.tab(), camera, rect);
             if let Some(gizmo) = gizmo {
                 gizmo.paint(&painter, hot);
-            }
-            if pointer.released[0]
-                && pointer.focused
-                && !resizing
-                && inside
-                && editor.dialog.is_none()
-                && !egui::Popup::is_any_open(ui.ctx())
-                && let Some(cursor) = pointer.pos
-                && let Some(path) = editor.dragged_model.take()
-            {
-                let (start, ray) = camera.ray(rect, cursor);
-                let distance = -start.y / ray.y;
-                let point = if ray.y.abs() > 0.02 && (0.0..1000.).contains(&distance) {
-                    start + ray * distance
-                } else {
-                    camera.pivot
-                };
-                let result = editor.add_model(path, point);
-                editor.report(result);
             }
             self.navigator.paint(
                 &painter,
@@ -338,7 +377,12 @@ impl View {
             && self.camera_card_visible
             && ui
                 .add_enabled_ui(overlay_enabled, |ui| {
-                    paint_camera_card(ui, card, preview.camera)
+                    let tab = editor.active_scene().unwrap();
+                    let name = tab
+                        .selected_node()
+                        .and_then(|id| tab.document.nodes.iter().find(|node| node.id == id))
+                        .map_or("Главная камера", |node| node.name.as_str());
+                    paint_camera_card(ui, card, preview.camera, name)
                 })
                 .inner
         {
@@ -355,7 +399,7 @@ impl View {
         {
             self.toggle_pilot_next_frame = true;
         }
-        if let Some(error) = &preview.scene.error {
+        if let Some(error) = preview.scene.render_error() {
             painter.text(
                 rect.left_bottom() + egui::vec2(12., -12.),
                 egui::Align2::LEFT_BOTTOM,

@@ -47,8 +47,9 @@ pub struct Runtime {
     update_stage: Stage<Update>,
     simulation: Option<RoomSimulation>,
     pub frame: Frame,
+    pub lighting: astrae_assets::lighting::Lighting,
     pub moving: Vec<RenderObject>,
-    pub(crate) lighting: Option<SceneLighting>,
+    pub(crate) legacy_lighting: Option<SceneLighting>,
 }
 
 impl Runtime {
@@ -90,6 +91,7 @@ impl Runtime {
             light,
             update_stage: Stage::new(vec![update_camera]),
             simulation: None,
+            lighting: scene.lighting,
             frame: Frame {
                 view_projection: Mat4::IDENTITY,
                 light_direction: Vec3::ZERO,
@@ -97,7 +99,7 @@ impl Runtime {
                 objects: Vec::with_capacity(count),
             },
             moving: Vec::new(),
-            lighting: scene.lighting,
+            legacy_lighting: scene.legacy_lighting,
         }
     }
 
@@ -243,9 +245,7 @@ impl Runtime {
 }
 
 pub(crate) fn forward(camera: &Camera) -> Vec3 {
-    let (sin_yaw, cos_yaw) = camera.yaw_degrees.to_radians().sin_cos();
-    let (sin_pitch, cos_pitch) = camera.pitch_degrees.to_radians().sin_cos();
-    Vec3::new(sin_yaw * cos_pitch, sin_pitch, -cos_yaw * cos_pitch)
+    camera.forward()
 }
 
 pub(crate) fn turn(camera: &mut Camera, yaw: f32, pitch: f32) {

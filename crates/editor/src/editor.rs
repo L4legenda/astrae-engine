@@ -21,7 +21,7 @@ use bevy_scene_format::Revision;
 use glam::Vec3;
 
 use crate::{
-    files::{self, SaveMode, transfer},
+    files::{self, SaveMode, operations, transfer},
     project_manager::Project,
     project_manifest::Manifest,
 };
@@ -73,6 +73,7 @@ pub enum Dialog {
         old: PathBuf,
         path: String,
     },
+    DeleteFile(PathBuf),
     Import(String),
     Report(Vec<String>),
 }
@@ -310,6 +311,11 @@ impl Editor {
         );
         ensure!(project_files::is_model(&path), "поддерживаются GLB и FBX");
         Assets::default().load_mesh(&resolve_asset(&self.root, &path)?)?;
+        self.add_loaded_model(path, point)
+    }
+
+    pub(crate) fn add_loaded_model(&mut self, path: PathBuf, point: Vec3) -> Result<()> {
+        resolve_asset(&self.root, &path)?;
         let name = path
             .file_stem()
             .unwrap_or_default()
@@ -317,6 +323,44 @@ impl Editor {
             .into_owned();
         self.tab().insert(name, Some(path), point);
         self.tabs[self.active].document.bind_assets(&self.root)?;
+        Ok(())
+    }
+
+    pub fn add_scene_instance(&mut self, path: &Path, point: Vec3) -> Result<()> {
+        let tab = self
+            .active_scene()
+            .context("Откройте сцену для добавления экземпляра")?;
+        let (document, id) = native::instantiate(&tab.document, &self.root, path, point)?;
+        self.tab().replace_scene(document, id);
+        Ok(())
+    }
+
+    pub fn reset_scene_override(&mut self, id: u64) -> Result<()> {
+        let tab = self.active_scene().context("Сцена не открыта")?;
+        let document = native::reset_override(&tab.document, &self.root, id)?;
+        self.tab().replace_scene(document, id);
+        Ok(())
+    }
+
+    pub fn duplicate_selection(&mut self) -> Result<()> {
+        let tab = self.active_scene().context("Сцена не открыта")?;
+        if tab.document.native.is_none() {
+            self.tab().clone_selected();
+            return Ok(());
+        }
+        let roots = tab.selection.roots(&tab.document);
+        if roots.is_empty() {
+            return Ok(());
+        }
+        let (document, copies) = native::duplicate_branches(&tab.document, &self.root, &roots)?;
+        self.tab().replace_with_copies(document, &copies);
+        Ok(())
+    }
+
+    pub fn unpack_scene_instance(&mut self, id: u64) -> Result<()> {
+        let tab = self.active_scene().context("Сцена не открыта")?;
+        let document = native::unpack_instance(&tab.document, &self.root, id)?;
+        self.tab().replace_scene(document, id);
         Ok(())
     }
 
@@ -425,7 +469,20 @@ impl Editor {
         tab.mark_saved(path, source, revision);
         let scan = self.scanner.lock().unwrap().run(Some(&scope));
         self.refresh_status("Сцена сохранена", scan.map(drop), None);
+        self.refresh_scene_instances(Some(index));
         Ok(())
+    }
+
+    fn refresh_scene_instances(&mut self, skip: Option<usize>) {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if skip == Some(index) {
+                continue;
+            }
+            if let Err(error) = tab.refresh_instances(&self.root) {
+                self.status
+                    .push_str(&format!(" · {}: {error:#}", tab.document.name));
+            }
+        }
     }
 
     pub fn refresh(&mut self) -> Result<()> {
@@ -438,6 +495,7 @@ impl Editor {
             self.scanner.lock().unwrap().run(None)?;
             self.refresh_browser(None, true)?;
         }
+        self.refresh_scene_instances(None);
         Ok(())
     }
 
@@ -488,6 +546,45 @@ impl Editor {
             return Ok(());
         }
         self.status = "Файл и ссылки обновлены".into();
+        Ok(())
+    }
+
+    pub fn duplicate_file(&mut self, path: &Path) -> Result<()> {
+        let _lock = transfer::Lock::idle(&self.root)?;
+        let copy = operations::duplicate(&self.root, path)?;
+        self.refresh_after_change("Копия файла создана");
+        self.browser.selected = Some(copy);
+        Ok(())
+    }
+
+    pub fn delete_file(&mut self, path: &Path) -> Result<()> {
+        let _lock = transfer::Lock::idle(&self.root)?;
+        let absolute = resolve_asset(&self.root, path)?;
+        ensure!(absolute.is_file(), "Выберите файл для удаления");
+        let index = registry::index(&self.root)?;
+        let mut references = Vec::new();
+        for tab in &self.tabs {
+            if tab.path.as_deref() == Some(path) {
+                references.push(format!("открытая вкладка «{}»", tab.document.name));
+            } else if operations::document_references(&tab.document, &index, &self.root, path) {
+                references.push(format!("открытая сцена «{}»", tab.document.name));
+            }
+        }
+        references.extend(
+            operations::references(&self.root, path)?
+                .into_iter()
+                .map(|reference| reference.display().to_string()),
+        );
+        ensure!(
+            references.is_empty(),
+            "Файл используется: {}",
+            references.join(", ")
+        );
+        std::fs::remove_file(&absolute)?;
+        if self.browser.selected.as_deref() == Some(path) {
+            self.browser.selected = None;
+        }
+        self.refresh_after_change("Файл удалён");
         Ok(())
     }
 

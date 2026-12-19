@@ -44,6 +44,7 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor) {
     let title = match dialog {
         Dialog::Save { .. } | Dialog::ConfirmClose { .. } | Dialog::Folder { .. } => unreachable!(),
         Dialog::Move { .. } => "Переименование / перенос",
+        Dialog::DeleteFile(_) => "Удалить файл",
         Dialog::Import(_) => "Импорт из Bevy",
         Dialog::Report(_) => "Результат импорта",
         Dialog::Rename { .. } => "Переименовать объект",
@@ -64,6 +65,14 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor) {
                     ui.add(TextInput::new(path, ""));
                     if ui.add(Button::action("Применить")).clicked() {
                         result = editor.move_file(old, Path::new(path.trim()));
+                        keep = result.is_err();
+                    }
+                }
+                Dialog::DeleteFile(path) => {
+                    ui.label(path.display().to_string());
+                    ui.label("Редактор проверит ссылки перед удалением.");
+                    if ui.add(Button::action("Удалить")).clicked() {
+                        result = editor.delete_file(path);
                         keep = result.is_err();
                     }
                 }

@@ -4,7 +4,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use astrae_assets::authoring::{Document, Node, native};
+use astrae_assets::{
+    Camera,
+    authoring::{Document, Node, native},
+};
 use bevy_scene_format::Revision;
 use glam::Vec3;
 
@@ -23,6 +26,7 @@ pub struct Tab {
     pub folded: HashSet<u64>,
     pub camera_visible: bool,
     pub is_model: bool,
+    pub free_view: Option<crate::navigation::CameraView>,
     saved: Option<Document>,
     undo: VecDeque<Document>,
     redo: Vec<Document>,
@@ -58,6 +62,7 @@ impl Tab {
             folded: HashSet::new(),
             camera_visible: true,
             is_model: false,
+            free_view: None,
             saved,
             undo: VecDeque::new(),
             redo: Vec::new(),
@@ -129,8 +134,15 @@ impl Tab {
                 current.version != saved.version
                     || current.name != saved.name
                     || current.camera != saved.camera
+                    || current.play_camera != saved.play_camera
                     || current.light != saved.light
+                    || current.environment != saved.environment
                     || current.nodes != saved.nodes
+                    || match (&current.native, &saved.native) {
+                        (Some(a), Some(b)) => !a.same_instance_overrides(b),
+                        (Some(source), None) | (None, Some(source)) => source.has_instances(),
+                        (None, None) => false,
+                    }
             })
     }
 
@@ -176,7 +188,10 @@ impl Tab {
         {
             self.tree_revision = self.tree_revision.wrapping_add(1);
         }
-        if current != old || self.document.native != before.native {
+        if current != old
+            || self.document.native != before.native
+            || self.document.environment != before.environment
+        {
             self.mark_scene_changed();
         } else {
             self.mark_document_changed();
@@ -216,14 +231,105 @@ impl Tab {
         }
     }
     pub fn insert(&mut self, name: String, mesh: Option<PathBuf>, position: Vec3) {
-        let before = self.document.clone();
-        let id = self.next_id;
-        self.next_id += 1;
-        let mut node = Node::new(id, name, mesh);
+        let mut node = Node::new(self.next_id, name, mesh);
         node.transform.translation = position.into();
-        self.document.nodes.push(node);
-        self.selection.replace(Some(Target::Node(id)));
+        let before = self.document.clone();
+        self.insert_node(node);
         self.checkpoint(before);
+    }
+
+    pub fn insert_light(
+        &mut self,
+        name: String,
+        kind: astrae_assets::lighting::LightKind,
+        position: Vec3,
+    ) {
+        let mut node = Node::new(self.next_id, name, None);
+        node.transform.translation = position.into();
+        node.light = Some(astrae_assets::lighting::SceneLight::new(kind));
+        let before = self.document.clone();
+        self.insert_node(node);
+        self.checkpoint(before);
+    }
+
+    pub fn insert_camera(&mut self, camera: Camera) {
+        let id = self.next_id;
+        let mut node = Node::new(id, format!("Камера {id}"), None);
+        node.camera = Some(camera.into());
+        let before = self.document.clone();
+        self.insert_node(node);
+        self.document.set_node_camera_pose(id, camera);
+        self.checkpoint(before);
+    }
+
+    fn insert_node(&mut self, node: Node) {
+        self.next_id += 1;
+        let target = Target::Node(node.id);
+        self.document.nodes.push(node);
+        self.selection.replace(Some(target));
+        self.reveal_in_tree = Some(target);
+    }
+
+    pub fn selected_camera(&self) -> Option<(Target, Camera)> {
+        let target = self.selection.active()?;
+        let camera = match target {
+            Target::Camera => self.document.camera,
+            Target::Node(id) => self.document.camera_for_node(id)?,
+            Target::Environment => return None,
+        };
+        Some((target, camera))
+    }
+
+    pub fn write_camera(&mut self, target: Target, camera: Camera) {
+        match target {
+            Target::Camera => self.document.camera = camera,
+            Target::Node(id) => {
+                self.document.set_node_camera_pose(id, camera);
+            }
+            Target::Environment => {}
+        }
+    }
+    pub(super) fn replace_scene(&mut self, document: Document, selected: u64) {
+        let before = self.install_document(document);
+        self.selection.replace(Some(Target::Node(selected)));
+        self.selection.prune(&self.document);
+        self.reveal_in_tree = self.selection.active();
+        self.checkpoint(before);
+    }
+
+    pub(super) fn replace_with_copies(&mut self, document: Document, copies: &HashMap<u64, u64>) {
+        let before = self.install_document(document);
+        self.selection.remap(copies);
+        self.reveal_in_tree = self.selection.active();
+        self.checkpoint(before);
+    }
+
+    fn install_document(&mut self, document: Document) -> Document {
+        self.next_id = self
+            .next_id
+            .max(document.nodes.iter().map(|node| node.id).max().unwrap_or(0) + 1);
+        self.selection.prune(&document);
+        std::mem::replace(&mut self.document, document)
+    }
+
+    pub(super) fn refresh_instances(&mut self, root: &Path) -> anyhow::Result<()> {
+        let Some(document) = native::refresh_instances(&self.document, root)? else {
+            return Ok(());
+        };
+        let saved = if self.dirty() {
+            self.saved
+                .as_ref()
+                .map(|saved| native::refresh_instances(saved, root))
+                .transpose()?
+                .flatten()
+        } else {
+            Some(document.clone())
+        };
+        if let Some(saved) = saved {
+            self.saved = Some(saved);
+        }
+        self.install_document(document);
+        Ok(())
     }
     pub fn select_in_viewport(
         &mut self,
@@ -281,6 +387,13 @@ impl Tab {
         self.document
             .nodes
             .retain(|node| !removed.contains(&node.id));
+        if self
+            .document
+            .play_camera
+            .is_some_and(|id| removed.contains(&id))
+        {
+            self.document.play_camera = None;
+        }
         self.selection.prune(&self.document);
         let folded = self.folded.len();
         self.folded.retain(|id| !removed.contains(id));

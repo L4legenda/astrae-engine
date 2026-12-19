@@ -19,7 +19,7 @@ use crate::{
         Action, Manager,
         window::{ChromeInput, Placement},
     },
-    selection, theme, ui,
+    theme, ui,
     view::View,
 };
 pub(super) struct Display {
@@ -151,11 +151,18 @@ impl Display {
             |s| &mut s.scene_sync,
             || self.sync_preview(editor),
         )?;
+        if editor
+            .dragged_model
+            .as_ref()
+            .is_some_and(|path| astrae_assets::files::is_model(path))
+        {
+            self.preview.init_placement(&self.surface.gpu, &mut self.ui);
+        }
 
         if !view.piloting()
             && editor
                 .active_scene()
-                .is_some_and(|tab| tab.selection.active() == Some(selection::Target::Camera))
+                .is_some_and(|tab| tab.selected_camera().is_some())
         {
             self.preview
                 .init_camera_image(&self.surface.gpu, &mut self.ui);
@@ -262,7 +269,7 @@ impl Display {
     fn present(
         &mut self,
         mut output: egui::FullOutput,
-        scene: Option<(&Editor, &View)>,
+        scene: Option<(&Editor, &mut View)>,
         capture: Option<CaptureRequest>,
         mut sample: Option<Sample>,
     ) -> Result<()> {
@@ -336,12 +343,13 @@ impl Display {
                         )?;
                         if view.camera_card_visible
                             && let Some(tab) = editor.active_scene()
+                            && let Some((_, camera)) = tab.selected_camera()
                         {
                             self.preview.encode_camera(
                                 &self.surface.gpu,
                                 &mut encoder,
                                 &mut self.scene,
-                                tab.document.camera,
+                                camera,
                                 tab.document.light,
                             )?;
                         }
