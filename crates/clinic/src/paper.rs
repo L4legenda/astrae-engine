@@ -6,14 +6,21 @@ use ab_glyph::{Font, FontArc, PxScale, ScaleFont, point};
 use astrae_assets::model::{ModelMesh, ModelVertex};
 use glam::{Vec3, Vec3Swizzles};
 
-pub const WIDTH: u32 = 1024;
-pub const HEIGHT: u32 = 1448;
+// Original 768 x 1086 form at twice the layout resolution.
+pub const WIDTH: u32 = 1536;
+pub const HEIGHT: u32 = 2172;
 
-const PAPER: [u8; 3] = [242, 237, 223];
-const INK: [u8; 3] = [43, 43, 38];
-const ACCENT: [u8; 3] = [140, 58, 47];
-const MUTED: [u8; 3] = [126, 124, 113];
-const RULE: [u8; 3] = [190, 183, 164];
+const MARGIN: f32 = 76.0;
+const CHOICE_SIZE: f32 = 67.0;
+const CHOICE_LINE: f32 = 76.0;
+const ROW_PADDING: f32 = 76.0;
+const ROW_GAP: f32 = 28.0;
+
+const PAPER: [u8; 3] = [247, 246, 240];
+const INK: [u8; 3] = [2, 3, 3];
+const BORDER: [u8; 3] = [128, 156, 133];
+const MUTED: [u8; 3] = [9, 14, 11];
+const RULE: [u8; 3] = [107, 128, 110];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaperAction {
@@ -25,11 +32,69 @@ pub struct PaperRow {
     pub min: glam::Vec2,
     pub max: glam::Vec2,
     pub action: PaperAction,
+    lines: Vec<String>,
 }
 
 impl PaperRow {
+    fn draw(&self, fonts: &PaperFonts, pixels: &mut [u8], first_row: f32, hovered: bool) {
+        let y = self.min.y - first_row;
+        let size = self.max - self.min;
+        let x = self.min.x;
+        let fill = if hovered {
+            [166, 209, 173]
+        } else {
+            [235, 241, 232]
+        };
+        fill_rect(pixels, x, y, size.x, size.y, BORDER);
+        fill_rect(pixels, x + 2.0, y + 2.0, size.x - 4.0, size.y - 4.0, fill);
+        let font = if self.action == PaperAction::Close {
+            &fonts.regular
+        } else {
+            &fonts.bold
+        };
+        for (index, line) in self.lines.iter().enumerate() {
+            draw_text(
+                pixels,
+                font,
+                CHOICE_SIZE,
+                INK,
+                x + 30.0,
+                y + 97.0 + index as f32 * CHOICE_LINE,
+                line,
+            );
+        }
+    }
+
     pub fn contains(&self, point: glam::Vec2) -> bool {
         point.cmpge(self.min).all() && point.cmplt(self.max).all()
+    }
+}
+
+/// Repaint only the old and new response. Upload one range so a renderer
+/// that skipped an intermediate revision can still recover the full image.
+pub fn update_hover(
+    assets: &mut astrae_assets::Assets,
+    texture: astrae_assets::model::TextureId,
+    fonts: &PaperFonts,
+    rows: &[PaperRow],
+    previous: Option<PaperAction>,
+    hovered: Option<PaperAction>,
+) {
+    if previous == hovered {
+        return;
+    }
+    let changed = || {
+        rows.iter()
+            .filter(|row| Some(row.action) == previous || Some(row.action) == hovered)
+    };
+    let Some(first) = changed().next() else {
+        return;
+    };
+    let last = changed().next_back().unwrap_or(first);
+    if let Some(pixels) = assets.edit_texture_rows(texture, first.min.y as u32..last.max.y as u32) {
+        for row in changed() {
+            row.draw(fonts, pixels, first.min.y, Some(row.action) == hovered);
+        }
     }
 }
 
@@ -40,7 +105,10 @@ pub struct PaperFonts {
 
 impl PaperFonts {
     pub fn load(root: &Path) -> Option<Self> {
-        let load = |path| FontArc::try_from_vec(std::fs::read(root.join(path)).ok()?).ok();
+        let load = |path| {
+            FontArc::try_from_vec(std::fs::read(crate::asset_paths::file(root, path).ok()?).ok()?)
+                .ok()
+        };
         Some(Self {
             regular: load("dialogue/font/LiberationSans.ttf")?,
             bold: load("dialogue/font/LiberationSans-Bold.ttf")?,
@@ -49,8 +117,6 @@ impl PaperFonts {
 }
 
 pub struct PaperContent<'a> {
-    pub name: &'a str,
-    pub age: u16,
     pub notes: &'a [String],
     pub diagnosis: Option<&'a str>,
     pub choices: Option<&'a [(usize, &'a str)]>,
@@ -59,8 +125,6 @@ pub struct PaperContent<'a> {
 
 pub fn render_paper(fonts: &PaperFonts, content: PaperContent<'_>) -> (Vec<u8>, Vec<PaperRow>) {
     let PaperContent {
-        name,
-        age,
         notes,
         diagnosis,
         choices,
@@ -68,36 +132,19 @@ pub fn render_paper(fonts: &PaperFonts, content: PaperContent<'_>) -> (Vec<u8>, 
     } = content;
     let regular = &fonts.regular;
     let bold = &fonts.bold;
-    let margin = 72.0;
-    let body_size = 40.0;
-    let choice_size = 46.0;
-    let choice_line = 57.0;
+    let margin = MARGIN;
+    let body_size = 71.5;
     let width = WIDTH as f32 - margin * 2.0;
     let mut buffer = [PAPER[0], PAPER[1], PAPER[2], 255].repeat((WIDTH * HEIGHT) as usize);
-    let age_label = match age {
-        11..=14 => "лет",
-        _ if age % 10 == 1 && age % 100 != 11 => "год",
-        _ if (2..=4).contains(&(age % 10)) && !(12..=14).contains(&(age % 100)) => "года",
-        _ => "лет",
-    };
-    draw_text(&mut buffer, bold, 54.0, INK, margin, 186.0, "Карта приёма");
-    draw_text(
-        &mut buffer,
-        regular,
-        37.0,
-        INK,
-        margin,
-        231.0,
-        &format!("{name}, {age} {age_label}"),
-    );
-    fill_rect(&mut buffer, margin, 257.0, width, 2.0, RULE);
+    draw_text(&mut buffer, bold, 103.0, INK, margin, 368.0, "Карта приёма");
+    fill_rect(&mut buffer, margin, 416.0, width, 2.0, RULE);
     draw_text(
         &mut buffer,
         bold,
-        29.0,
+        49.0,
         MUTED,
         margin,
-        310.0,
+        486.0,
         "ЖАЛОБЫ · СО СЛОВ ПАЦИЕНТА",
     );
 
@@ -106,17 +153,17 @@ pub fn render_paper(fonts: &PaperFonts, content: PaperContent<'_>) -> (Vec<u8>, 
     if let Some(choices) = choices {
         for &(index, text) in choices {
             let text = format!("□  {}  {text}", index + 1);
-            let lines = wrap_text(bold, choice_size, width - 42.0, &text);
+            let lines = wrap_text(bold, CHOICE_SIZE, width - 60.0, &text);
             answers.push((PaperAction::Choose(index), lines));
         }
         answers.push((PaperAction::Close, vec!["К общему виду стола · Esc".into()]));
     }
     let answer_height: f32 = answers
         .iter()
-        .map(|(_, lines)| lines.len() as f32 * choice_line + 17.0)
+        .map(|(_, lines)| lines.len() as f32 * CHOICE_LINE + ROW_PADDING + ROW_GAP)
         .sum();
-    let notes_end = (1290.0 - answer_height).min(1000.0);
-    let mut y = 372.0;
+    let notes_end = (1930.0 - answer_height).min(1500.0);
+    let mut y = 580.0;
     if notes.is_empty() {
         draw_text(
             &mut buffer,
@@ -127,63 +174,51 @@ pub fn render_paper(fonts: &PaperFonts, content: PaperContent<'_>) -> (Vec<u8>, 
             y,
             "Заполняется после беседы.",
         );
-        y += 50.0;
+        y += 77.0;
     } else {
         'notes: for note in notes {
             for line in wrap_text(regular, body_size, width, note) {
                 if y > notes_end {
                     draw_text(&mut buffer, regular, body_size, MUTED, margin, y, "…");
-                    y += 40.0;
+                    y += 60.0;
                     break 'notes;
                 }
                 draw_text(&mut buffer, regular, body_size, INK, margin, y, &line);
-                y += 50.0;
+                y += 77.0;
             }
-            y += 12.0;
+            y += 26.0;
         }
     }
-    fill_rect(&mut buffer, margin, y + 4.0, width, 2.0, RULE);
-    y += 64.0;
+    fill_rect(&mut buffer, margin, y - 46.0, width, 2.0, RULE);
+    y -= 14.0;
     if choices.is_none() {
-        draw_text(&mut buffer, bold, 23.0, MUTED, margin, y, "ДИАГНОЗ");
-        for (index, line) in wrap_text(regular, 36.0, width, diagnosis.unwrap_or("Не выбран"))
+        draw_text(&mut buffer, bold, 49.0, MUTED, margin, y + 40.0, "ДИАГНОЗ");
+        for (index, line) in wrap_text(regular, body_size, width, diagnosis.unwrap_or("Не выбран"))
             .iter()
             .enumerate()
         {
             draw_text(
                 &mut buffer,
                 regular,
-                36.0,
+                body_size,
                 INK,
                 margin,
-                y + 55.0 + index as f32 * 46.0,
+                y + 130.0 + index as f32 * 77.0,
                 line,
             );
         }
     }
     for (action, lines) in answers {
-        let height = lines.len() as f32 * choice_line + 13.0;
-        if hovered == Some(action) {
-            fill_rect(&mut buffer, margin, y, width, height, [227, 214, 190]);
-            fill_rect(&mut buffer, margin, y, 5.0, height, ACCENT);
-        }
-        for (index, line) in lines.iter().enumerate() {
-            draw_text(
-                &mut buffer,
-                bold,
-                choice_size,
-                INK,
-                margin + 20.0,
-                y + 51.0 + index as f32 * choice_line,
-                line,
-            );
-        }
-        rows.push(PaperRow {
+        let height = lines.len() as f32 * CHOICE_LINE + ROW_PADDING;
+        let row = PaperRow {
             min: glam::Vec2::new(margin, y),
             max: glam::Vec2::new(margin + width, y + height),
             action,
-        });
-        y += height + 4.0;
+            lines,
+        };
+        row.draw(fonts, &mut buffer, 0.0, hovered == Some(action));
+        rows.push(row);
+        y += height + ROW_GAP;
     }
     (buffer, rows)
 }
@@ -268,7 +303,7 @@ fn fill_rect(buffer: &mut [u8], x: f32, y: f32, width: f32, height: f32, color: 
     let x0 = x.max(0.0) as u32;
     let y0 = y.max(0.0) as u32;
     let x1 = ((x + width).min(WIDTH as f32)) as u32;
-    let y1 = ((y + height).min(HEIGHT as f32)) as u32;
+    let y1 = ((y + height).min((buffer.len() / (WIDTH as usize * 4)) as f32)) as u32;
     for py in y0..y1 {
         for px in x0..x1 {
             let index = ((py * WIDTH + px) * 4) as usize;
@@ -300,7 +335,11 @@ fn draw_text(
             outlined.draw(|gx, gy, coverage| {
                 let px = bounds.min.x as i32 + gx as i32;
                 let py = bounds.min.y as i32 + gy as i32;
-                if px >= 0 && py >= 0 && (px as u32) < WIDTH && (py as u32) < HEIGHT {
+                if px >= 0
+                    && py >= 0
+                    && (px as u32) < WIDTH
+                    && (py as usize) < buffer.len() / (WIDTH as usize * 4)
+                {
                     blend(buffer, px as u32, py as u32, color, coverage);
                 }
             });
@@ -385,6 +424,57 @@ mod tests {
     }
 
     #[test]
+    fn incremental_row_highlights_match_a_full_reprint() {
+        let mut assets = astrae_assets::Assets::default();
+        let fonts = PaperFonts::load(&crate::test_assets_root()).unwrap();
+        let choices = [
+            (0, "Синдром гиперчувствительной кожи"),
+            (1, "Синдром переполнения"),
+            (2, "Синдром врача-зависимости"),
+            (3, "Вернуться к справочнику"),
+        ];
+        let notes = ["От лёгкого касания меня бросает в жар.".to_owned()];
+        let render = |hovered| {
+            render_paper(
+                &fonts,
+                PaperContent {
+                    notes: &notes,
+                    diagnosis: None,
+                    choices: Some(&choices),
+                    hovered,
+                },
+            )
+        };
+        let (rgba, rows) = render(None);
+        let id = assets.add_texture(astrae_assets::model::Texture {
+            label: "form".into(),
+            width: WIDTH,
+            height: HEIGHT,
+            srgb: true,
+            rgba,
+        });
+        assert_eq!(rows.len(), 5);
+        assert!(rows.last().unwrap().max.y < HEIGHT as f32);
+        let mut current = None;
+        for next in [
+            Some(PaperAction::Choose(0)),
+            Some(PaperAction::Choose(1)),
+            Some(PaperAction::Close),
+            None,
+        ] {
+            let before = assets.texture_version(id);
+            update_hover(&mut assets, id, &fonts, &rows, current, next);
+            let changed = assets.texture_changed_rows(id, before);
+            assert!(!changed.is_empty() && changed.len() < HEIGHT as usize / 2);
+            assert!(assets.texture(id).rgba == render(next).0);
+            current = next;
+        }
+        let version = assets.texture_version(id);
+        update_hover(&mut assets, id, &fonts, &rows, current, current);
+        assert_eq!(assets.texture_version(id), version);
+    }
+
+    #[test]
     fn paper_texture_contains_ink_and_wraps_notes() {
         let root = crate::test_assets_root();
         let notes = vec![
@@ -396,8 +486,6 @@ mod tests {
         let (rgba, _) = render_paper(
             &fonts,
             PaperContent {
-                name: "Пациентка",
-                age: 19,
                 notes: &notes,
                 diagnosis: None,
                 choices: None,

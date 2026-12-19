@@ -5,7 +5,7 @@ use std::{collections::HashMap, path::Path};
 
 use anyhow::{Context, Result, bail};
 use astrae_assets::Assets;
-use astrae_assets::model::{Model, ModelId, ModelMeshId, ModelVertex, NodePose, PbrMaterialId};
+use astrae_assets::model::{Model, ModelId, ModelMeshId, NodePose, PbrMaterialId};
 use astrae_render::PbrObject;
 use glam::{Mat4, Quat, Vec3};
 
@@ -23,6 +23,7 @@ pub enum Motion {
 pub struct MeshHit {
     pub point: Vec3,
     pub normal: Vec3,
+    #[cfg(test)]
     pub distance: f32,
     /// Skeleton node of the dominant skin joint at the hit (or the mesh node).
     pub joint_node: Option<usize>,
@@ -166,6 +167,20 @@ fn robe_pose_links(hero: &Model, robe: &Model) -> Option<Vec<(usize, usize)>> {
     Some(links)
 }
 
+#[derive(Clone, Copy)]
+struct ContactLeg {
+    toe: usize,
+    heel: usize,
+    joints: [usize; 3],
+}
+
+#[derive(Clone, Copy)]
+struct FloorProbe {
+    height: f32,
+    minimum: f32,
+    joints: [usize; 3],
+}
+
 pub struct Character {
     pub model: ModelId,
     pub position: Vec3,
@@ -186,7 +201,8 @@ pub struct Character {
     joint_sets: Vec<Vec<Mat4>>,
     robe: Option<RobeAttachment>,
     feet: Option<FootRig>,
-    reaction_contacts: Option<[(usize, usize); 2]>,
+    chest: Option<(usize, usize)>,
+    reaction_contacts: Option<[ContactLeg; 2]>,
     ground_seated: bool,
     reaction: Option<TouchReaction>,
 }
@@ -226,6 +242,9 @@ impl Character {
         let mut skin_slots = std::collections::HashMap::new();
         let mut parts = Vec::new();
         for (node_index, node) in model.nodes.iter().enumerate() {
+            if !node.visible {
+                continue;
+            }
             for primitive in &node.primitives {
                 let skin = node.skin.map(|skin| {
                     if let Some(&slot) = skin_slots.get(&skin) {
@@ -268,8 +287,17 @@ impl Character {
             })
         })();
         let reaction_contacts = (|| {
-            let pair = |[toe, heel]: [&str; 2]| Some((find_node(toe)?, find_node(heel)?));
-            Some([pair(["toe_L", "heel_02_L"])?, pair(["toe_R", "heel_02_R"])?])
+            let leg = |[toe, heel, thigh, shin, foot]: [&str; 5]| {
+                Some(ContactLeg {
+                    toe: find_node(toe)?,
+                    heel: find_node(heel)?,
+                    joints: [find_node(thigh)?, find_node(shin)?, find_node(foot)?],
+                })
+            };
+            Some([
+                leg(["toe_L", "heel_02_L", "thigh_L", "shin_L", "foot_L"])?,
+                leg(["toe_R", "heel_02_R", "thigh_R", "shin_R", "foot_R"])?,
+            ])
         })();
         let count = model.nodes.len();
         let skeleton_count = model.skins.len();
@@ -295,6 +323,7 @@ impl Character {
             joint_sets,
             robe: None,
             feet,
+            chest: find_node("spine_003").zip(find_node("spine_005")),
             reaction_contacts,
             ground_seated: false,
             reaction: None,
@@ -310,19 +339,15 @@ impl Character {
         self.robe.is_some()
     }
 
-    /// Apply a touch reaction to a seated character. Springs persist between
-    /// frames; pass `contact = None` or `pressing = false` to let them settle.
-    /// Height of each leg's floor contacts in world space and the joints used
-    /// by the two-bone floor solver. Captured before springs are applied.
-    fn leg_floor_probes(&self, assets: &Assets) -> [(Option<f32>, Option<[usize; 3]>, f32); 2] {
-        let model = assets.model(self.model);
+    /// Measure the currently evaluated skeleton. Patients have toe/heel
+    /// contacts, while the main character uses a weighted foot/ball sole.
+    fn leg_floor_probes(&self) -> [Option<FloorProbe>; 2] {
         let root = self.root_matrix();
-        let world = model.world_matrices(&self.poses);
-        let mut probes = [(None, None, 0.0); 2];
-        if let Some(rig) = &self.feet {
-            for (index, leg) in rig.legs.iter().enumerate() {
-                let foot = root * world[leg.foot];
-                let ball = root * world[leg.ball];
+        std::array::from_fn(|index| {
+            let (height, minimum, joints) = if let Some(rig) = &self.feet {
+                let leg = &rig.legs[index];
+                let foot = root * self.world[leg.foot];
+                let ball = root * self.world[leg.ball];
                 let mut lowest = f32::INFINITY;
                 for point in leg.sole {
                     let position = foot
@@ -330,35 +355,19 @@ impl Character {
                         .lerp(ball.transform_point3(point.ball), point.ball_weight);
                     lowest = lowest.min(position.y);
                 }
-                if lowest.is_finite() {
-                    probes[index] = (Some(lowest), Some([leg.thigh, leg.calf, leg.foot]), SOLE_Y);
-                }
-            }
-            return probes;
-        }
-        if let Some(contacts) = self.reaction_contacts {
-            for (index, (toe, heel)) in contacts.into_iter().enumerate() {
-                let mut lowest = f32::INFINITY;
-                for node in [toe, heel] {
-                    let position = root.transform_point3(world[node].w_axis.truncate());
-                    lowest = lowest.min(position.y);
-                }
-                let suffix = if index == 0 { "L" } else { "R" };
-                let names = [
-                    format!("thigh_{suffix}"),
-                    format!("shin_{suffix}"),
-                    format!("foot_{suffix}"),
-                ];
-                let find = |name: &str| model.nodes.iter().position(|node| node.name == name);
-                if let (Some(thigh), Some(calf), Some(foot)) =
-                    (find(&names[0]), find(&names[1]), find(&names[2]))
-                    && lowest.is_finite()
-                {
-                    probes[index] = (Some(lowest), Some([thigh, calf, foot]), 0.0);
-                }
-            }
-        }
-        probes
+                (lowest, SOLE_Y, [leg.thigh, leg.calf, leg.foot])
+            } else {
+                let leg = self.reaction_contacts?[index];
+                let height =
+                    |node: usize| root.transform_point3(self.world[node].w_axis.truncate()).y;
+                (height(leg.toe).min(height(leg.heel)), FLOOR_Y, leg.joints)
+            };
+            height.is_finite().then_some(FloorProbe {
+                height,
+                minimum,
+                joints,
+            })
+        })
     }
 
     /// Two-bone floor solve ported from the original `floor_rotations`: lift
@@ -368,10 +377,10 @@ impl Character {
         &mut self,
         model: &astrae_assets::model::Model,
         root: Mat4,
-        world: &[Mat4],
         joints: [usize; 3],
         lift: f32,
     ) -> bool {
+        let world = &self.world;
         let [thigh, calf, foot] = joints;
         let thigh_m = root * world[thigh];
         let calf_m = root * world[calf];
@@ -427,71 +436,75 @@ impl Character {
     pub fn touch_reaction(
         &mut self,
         assets: &Assets,
-        contact: Option<(Vec3, Vec3)>,
-        touched_bone: Option<usize>,
+        contact: Option<crate::office::PatientContact>,
         pressing: bool,
         started: bool,
         strength: f32,
         dt: f32,
     ) {
-        if !matches!(self.motion, Motion::Sit) && contact.is_none() {
+        if !matches!(self.motion, Motion::Sit) {
+            self.reaction = None;
             return;
         }
-        if self.reaction.is_none() {
-            self.reaction = TouchReaction::bind(assets, self.model);
+        let floors = self.leg_floor_probes();
+        if !pressing
+            && self.reaction.as_ref().is_none_or(TouchReaction::settled)
+            && floors
+                .iter()
+                .flatten()
+                .all(|foot| foot.height >= foot.minimum - 0.001)
+        {
+            return;
         }
-        let root = self.root_matrix();
-        let scale = self.scale;
-        let sitting = matches!(self.motion, Motion::Sit);
-        let Some(mut reaction) = self.reaction.take() else {
+        let Some(mut reaction) = self
+            .reaction
+            .take()
+            .or_else(|| TouchReaction::bind(assets, self.model))
+        else {
             return;
         };
-        let floors = self.leg_floor_probes(assets);
+        let root = self.root_matrix();
         reaction.step(
             &mut self.poses,
             &self.world,
             root,
-            scale,
-            contact.filter(|_| sitting),
-            touched_bone.filter(|_| sitting),
-            pressing && sitting,
-            started && sitting,
+            self.scale,
+            contact.map(|hit| (hit.point, hit.normal)),
+            contact.and_then(|hit| hit.bone),
+            pressing,
+            started,
             strength,
             dt,
         );
-        self.rebuild(assets);
-        // Resolve floor contact through the knee, preserving lateral recoil
-        // and the foot's orientation instead of freezing the entire leg.
+        // Measure again *after* the springs and keep each foot at least at its
+        // animated height. Only upload the final corrected skinning palette.
+        assets.write_world_matrices(self.model, &self.poses, &mut self.world);
+        let mut solved = false;
+        for (before, after) in floors.into_iter().zip(self.leg_floor_probes()) {
+            let (Some(before), Some(after)) = (before, after) else {
+                continue;
+            };
+            let lift = before.height.max(before.minimum) - after.height;
+            if lift > 0.001 {
+                solved |=
+                    self.solve_floor_lift(assets.model(self.model), root, before.joints, lift);
+            }
+        }
+        if solved {
+            assets.write_world_matrices(self.model, &self.poses, &mut self.world);
+        }
+        // Fall back to the original animation if a degenerate chain cannot
+        // be solved. Ordinary contact leaves the leg springs active.
+        if self
+            .leg_floor_probes()
+            .iter()
+            .flatten()
+            .any(|p| p.height < p.minimum - 0.002)
         {
-            let model = assets.model(self.model);
-            let world = model.world_matrices(&self.poses);
-            let root = self.root_matrix();
-            let mut solved = false;
-            for (height, joints, target) in floors {
-                let (Some(height), Some(joints)) = (height, joints) else {
-                    continue;
-                };
-                let lift = target - height;
-                if lift > 0.001 && self.solve_floor_lift(model, root, &world, joints, lift) {
-                    solved = true;
-                }
-            }
-            if solved {
-                self.rebuild(assets);
-            }
-        }
-        // Safety net: if springs still push the feet through the floor, drop
-        // the leg springs back to the animated pose.
-        let sole_violation = self
-            .lowest_sole(assets)
-            .is_some_and(|lowest| lowest < SOLE_Y - 0.002);
-        let contact_violation = self
-            .lowest_reaction_contact(assets)
-            .is_some_and(|lowest| lowest < -0.002);
-        if sole_violation || contact_violation {
             reaction.clear_legs(&mut self.poses);
-            self.rebuild(assets);
+            assets.write_world_matrices(self.model, &self.poses, &mut self.world);
         }
+        self.update_joints(assets);
         self.reaction = Some(reaction);
     }
 
@@ -510,116 +523,38 @@ impl Character {
         }
         let root = self.root_matrix();
         let model = assets.model(self.model);
-        let mut best: Option<MeshHit> = None;
+        let ray = crate::picking::Ray { origin, direction };
+        let mut limit = max_distance;
+        let mut best = None;
         for part in &self.parts {
-            let mesh = assets.model_mesh(part.mesh);
-            if mesh.indices.len() < 3 || mesh.vertices.is_empty() {
-                continue;
-            }
-            let palette = part.skin.and_then(|slot| self.joint_sets.get(slot));
-            let mut positions = Vec::with_capacity(mesh.vertices.len());
-            let mut normals = Vec::with_capacity(mesh.vertices.len());
-            if let Some(palette) = palette {
-                for vertex in &mesh.vertices {
-                    let mut skin = Mat4::ZERO;
-                    for slot in 0..4 {
-                        let weight = vertex.weights[slot];
-                        if weight > 0.0
-                            && let Some(matrix) = palette.get(vertex.joints[slot] as usize)
-                        {
-                            skin += *matrix * weight;
-                        }
-                    }
-                    let world = root * skin;
-                    positions.push(world.transform_point3(Vec3::from_array(vertex.position)));
-                    normals.push(world.transform_vector3(Vec3::from_array(vertex.normal)));
-                }
+            let joints = part.skin.map(|slot| self.joint_sets[slot].as_slice());
+            let transform = if joints.is_some() {
+                root
             } else {
-                let world = root * self.world[part.node];
-                for vertex in &mesh.vertices {
-                    positions.push(world.transform_point3(Vec3::from_array(vertex.position)));
-                    normals.push(world.transform_vector3(Vec3::from_array(vertex.normal)));
-                }
-            }
-            for triangle in mesh.indices.chunks_exact(3) {
-                let (i0, i1, i2) = (
-                    triangle[0] as usize,
-                    triangle[1] as usize,
-                    triangle[2] as usize,
-                );
-                let (Some(&a), Some(&b), Some(&c)) =
-                    (positions.get(i0), positions.get(i1), positions.get(i2))
-                else {
-                    continue;
-                };
-                let e1 = b - a;
-                let e2 = c - a;
-                let p = direction.cross(e2);
-                let det = e1.dot(p);
-                if det.abs() < 1e-8 {
-                    continue;
-                }
-                let inv = 1.0 / det;
-                let tvec = origin - a;
-                let u = tvec.dot(p) * inv;
-                if !(0.0..=1.0).contains(&u) {
-                    continue;
-                }
-                let q = tvec.cross(e1);
-                let v = direction.dot(q) * inv;
-                if v < 0.0 || u + v > 1.0 {
-                    continue;
-                }
-                let t = e2.dot(q) * inv;
-                if t <= 1e-4 || t > max_distance {
-                    continue;
-                }
-                if best.is_some_and(|hit| t >= hit.distance) {
-                    continue;
-                }
-                let w = 1.0 - u - v;
-                let normal = (normals[i0] * w + normals[i1] * u + normals[i2] * v)
-                    .try_normalize()
-                    .unwrap_or(Vec3::Y);
-                let normal = if normal.dot(direction) > 0.0 {
-                    -normal
-                } else {
-                    normal
-                };
-                let point = origin + direction * t;
-                let joint_node = if let Some(skin_index) = part.skin {
-                    let closest = [(i0, w), (i1, u), (i2, v)]
-                        .into_iter()
-                        .min_by(|(a, _), (b, _)| {
-                            positions[*a]
-                                .distance_squared(point)
-                                .total_cmp(&positions[*b].distance_squared(point))
-                        })
-                        .map(|(index, _)| index)
-                        .unwrap_or(i0);
-                    let vertex = &mesh.vertices[closest];
-                    let dominant = (0..4)
-                        .max_by(|a, b| vertex.weights[*a].total_cmp(&vertex.weights[*b]))
-                        .unwrap_or(0);
-                    let palette_index = vertex.joints[dominant] as usize;
-                    model
-                        .skins
-                        .get(skin_index)
-                        .and_then(|skin| skin.joints.get(palette_index).copied())
-                } else {
-                    Some(part.node)
-                };
-                best = Some(MeshHit {
-                    point,
-                    normal,
-                    distance: t,
-                    joint_node,
-                });
-            }
+                root * self.world[part.node]
+            };
+            let Some(hit) = ray.mesh(assets, part.mesh, transform, joints, true, limit) else {
+                continue;
+            };
+            limit = hit.distance;
+            let joint_node = match part.skin {
+                Some(skin) => hit
+                    .joint
+                    .and_then(|j| model.skins[skin].joints.get(j).copied()),
+                None => Some(part.node),
+            };
+            best = Some(MeshHit {
+                point: origin + direction * limit,
+                normal: hit.normal,
+                #[cfg(test)]
+                distance: limit,
+                joint_node,
+            });
         }
         best
     }
 
+    #[cfg(test)]
     pub fn max_reaction_angle(&self) -> f32 {
         self.reaction
             .as_ref()
@@ -646,6 +581,9 @@ impl Character {
             .context("the authored hero and robe skeletons do not match")?;
         let mut parts = Vec::new();
         for (node_index, node) in robe_model.nodes.iter().enumerate() {
+            if !node.visible {
+                continue;
+            }
             for primitive in &node.primitives {
                 parts.push(Part {
                     motion_id: astrae_render::MotionId::new(),
@@ -674,6 +612,7 @@ impl Character {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn motion(&self) -> Motion {
         self.motion
     }
@@ -725,9 +664,9 @@ impl Character {
                 self.time = duration;
             }
         }
-        let mut target = model.rest_pose();
-        model.sample_animation(self.animation, self.time, &mut target);
-        self.poses = if let Some(from) = self.blend_from.as_ref() {
+        model.reset_pose(&mut self.poses);
+        model.sample_animation(self.animation, self.time, &mut self.poses);
+        if let Some(from) = self.blend_from.as_ref() {
             self.blend_elapsed += dt;
             let alpha = if self.blend_duration > 0.0 {
                 (self.blend_elapsed / self.blend_duration).clamp(0.0, 1.0)
@@ -735,20 +674,15 @@ impl Character {
                 1.0
             };
             let smoothed = alpha * alpha * (3.0 - 2.0 * alpha);
-            from.iter()
-                .zip(&target)
-                .map(|(from, to)| NodePose {
-                    translation: from.translation.lerp(to.translation, smoothed),
-                    rotation: from
-                        .rotation
-                        .normalize()
-                        .slerp(to.rotation.normalize(), smoothed),
-                    scale: from.scale.lerp(to.scale, smoothed),
-                })
-                .collect()
-        } else {
-            target
-        };
+            for (from, to) in from.iter().zip(&mut self.poses) {
+                to.translation = from.translation.lerp(to.translation, smoothed);
+                to.rotation = from
+                    .rotation
+                    .normalize()
+                    .slerp(to.rotation.normalize(), smoothed);
+                to.scale = from.scale.lerp(to.scale, smoothed);
+            }
+        }
         if self.blend_from.is_some() && self.blend_elapsed >= self.blend_duration {
             self.blend_from = None;
         }
@@ -764,18 +698,14 @@ impl Character {
     /// leg IK so the supporting soles meet the floor. Ported from the original
     /// `character_feet.rs`, performed in model space scaled by `self.scale`.
     fn ground_feet(&mut self, assets: &Assets, rig: &FootRig) {
-        let model = assets.model(self.model);
         self.poses[rig.pelvis].translation = rig.pelvis_rest;
-        let world = model.world_matrices(&self.poses);
+        assets.write_world_matrices(self.model, &self.poses, &mut self.world);
+        let world = &self.world;
         let scale = self.scale.max(1e-4);
         let target = (SOLE_Y - self.position.y) / scale;
         let margin = JOINT_MARGIN / scale;
         let max_drop = MAX_PELVIS_DROP / scale;
-        let poses: Vec<LegPose> = rig
-            .legs
-            .iter()
-            .map(|leg| LegPose::read(leg, &world))
-            .collect();
+        let poses: [LegPose; 2] = std::array::from_fn(|i| LegPose::read(&rig.legs[i], world));
         let [left, right] = [&poses[0], &poses[1]];
         let lowest = left.sole_y.min(right.sole_y);
         let offsets = [left, right].map(|pose| {
@@ -810,59 +740,33 @@ impl Character {
         }
     }
 
-    /// Lowest toe/heel contact bone (for models without the hero's foot rig).
-    fn lowest_reaction_contact(&self, assets: &Assets) -> Option<f32> {
-        let contacts = self.reaction_contacts?;
-        let model = assets.model(self.model);
-        let world = model.world_matrices(&self.poses);
-        let root = self.root_matrix();
-        let mut lowest = f32::INFINITY;
-        for (toe, heel) in contacts {
-            for node in [toe, heel] {
-                let position = root.transform_point3(world.get(node)?.w_axis.truncate());
-                lowest = lowest.min(position.y);
-            }
-        }
-        lowest.is_finite().then_some(lowest)
-    }
-
-    /// Lowest sole point in world space at the current pose (test/debug).
-    pub fn lowest_sole(&self, assets: &Assets) -> Option<f32> {
-        let rig = self.feet.as_ref()?;
-        let model = assets.model(self.model);
-        let world = model.world_matrices(&self.poses);
-        let root = self.root_matrix();
-        let mut lowest = f32::INFINITY;
-        for leg in &rig.legs {
-            let foot = root * world[leg.foot];
-            let ball = root * world[leg.ball];
-            for point in leg.sole {
-                let position = foot
-                    .transform_point3(point.foot)
-                    .lerp(ball.transform_point3(point.ball), point.ball_weight);
-                lowest = lowest.min(position.y);
-            }
-        }
-        lowest.is_finite().then_some(lowest)
+    #[cfg(test)]
+    fn lowest_contact(&self) -> Option<f32> {
+        self.leg_floor_probes()
+            .into_iter()
+            .flatten()
+            .map(|p| p.height)
+            .reduce(f32::min)
     }
 
     fn rebuild(&mut self, assets: &Assets) {
+        assets.write_world_matrices(self.model, &self.poses, &mut self.world);
+        self.update_joints(assets);
+    }
+
+    fn update_joints(&mut self, assets: &Assets) {
         let model = assets.model(self.model);
-        self.world = model.world_matrices(&self.poses);
-        for set in &mut self.joint_sets {
-            set.clear();
-        }
-        for skin_index in 0..model.skins.len() {
-            self.joint_sets[skin_index] = model.joint_matrices(skin_index, &self.world);
+        for (index, set) in self.joint_sets.iter_mut().enumerate() {
+            model.write_joint_matrices(index, &self.world, set);
         }
         if let Some(robe) = self.robe.as_mut() {
             let robe_model = assets.model(robe.model);
             for &(robe_bone, hero_bone) in &robe.links {
                 robe.poses[robe_bone] = self.poses[hero_bone];
             }
-            robe.world = robe_model.world_matrices(&robe.poses);
+            assets.write_world_matrices(robe.model, &robe.poses, &mut robe.world);
             for (index, set) in robe.joint_sets.iter_mut().enumerate() {
-                *set = robe_model.joint_matrices(index, &robe.world);
+                robe_model.write_joint_matrices(index, &robe.world, set);
             }
         }
     }
@@ -875,8 +779,32 @@ impl Character {
         )
     }
 
-    pub fn world_matrix(&self) -> Mat4 {
-        self.root_matrix()
+    pub fn chest_center(&self) -> Option<Vec3> {
+        let (lower, upper) = self.chest?;
+        let center = (self.world[lower].w_axis + self.world[upper].w_axis).truncate() * 0.5;
+        Some(self.root_matrix().transform_point3(center))
+    }
+
+    /// Test in actor space so a turn, scale change or touch reaction moves the
+    /// listening region with the animated thoracic spine.
+    pub fn on_chest(&self, world_point: Vec3) -> bool {
+        let Some((lower, upper)) = self.chest else {
+            return false;
+        };
+        let point = self.root_matrix().inverse().transform_point3(world_point);
+        let lower = self.world[lower].w_axis.truncate();
+        let upper = self.world[upper].w_axis.truncate();
+        let Some(up) = (upper - lower).try_normalize() else {
+            return false;
+        };
+        let Some(right) = (Vec3::X - up * up.x).try_normalize() else {
+            return false;
+        };
+        let forward = right.cross(up);
+        let delta = point - (lower + upper) * 0.5;
+        delta.dot(right).abs() < 0.105
+            && delta.dot(up).abs() < lower.distance(upper) * 0.5 + 0.025
+            && delta.dot(forward).abs() < 0.125
     }
 
     /// Append this character's primitives to a render list. Joint palettes are
@@ -909,17 +837,6 @@ impl Character {
                 }
             }
         }
-    }
-
-    /// Debug helper for tests and tools.
-    pub fn vertex_count(&self, assets: &Assets) -> usize {
-        let model = assets.model(self.model);
-        model
-            .nodes
-            .iter()
-            .flat_map(|node| node.primitives.iter())
-            .map(|primitive| assets.model_mesh(primitive.mesh).vertices.len())
-            .sum()
     }
 }
 
@@ -1020,15 +937,39 @@ fn normalized_walk_speed(speed: f32) -> f32 {
     }
 }
 
-/// Keep ModelVertex referenced so the animation module documents the pipeline
-/// contract even when compiling without renderer features.
-const _: fn(&ModelVertex) = |vertex| {
-    let _ = (vertex.position, vertex.normal, vertex.uv);
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stethoscope_follows_the_animated_spine_and_excludes_head_and_limbs() {
+        let root = crate::test_assets_root();
+        let mut assets = Assets::default();
+        for id in [1, 4, 3] {
+            let mut actor = Character::spawn(
+                &mut assets,
+                &root.join(format!("scenes/npc/npc_{id}.glb")),
+                Vec3::new(2.0, 0.3, -1.0),
+                0.7,
+                1.7,
+            )
+            .unwrap();
+            actor.set_motion(Motion::Sit, &assets);
+            actor.advance(0.65, &assets);
+            let (lower, upper) = actor.chest.expect("patient chest bones");
+            let mid = (actor.world[lower].w_axis + actor.world[upper].w_axis).truncate() * 0.5;
+            let world = |offset| actor.root_matrix().transform_point3(mid + offset);
+            assert!(actor.on_chest(world(Vec3::new(0.06, 0.0, 0.08))));
+            for offset in [
+                Vec3::Y * 0.35,
+                Vec3::X * 0.3,
+                -Vec3::Y * 0.35,
+                Vec3::Z * 0.3,
+            ] {
+                assert!(!actor.on_chest(world(offset)));
+            }
+        }
+    }
 
     #[test]
     fn skinned_raycast_hits_the_seated_patient_and_returns_a_bone() {
@@ -1078,15 +1019,19 @@ mod tests {
         .unwrap();
         patient.set_motion(Motion::Sit, &assets);
         patient.advance(0.8, &assets);
-        let foot_node = patient.reaction_contacts.expect("toe/heel contacts")[0].0;
+        let foot_node = patient.reaction_contacts.expect("toe/heel contacts")[0].toe;
         let contact = patient
             .root_matrix()
             .transform_point3(patient.world[foot_node].w_axis.truncate());
         for _ in 0..60 {
             patient.touch_reaction(
                 &assets,
-                Some((contact, Vec3::X)),
-                None,
+                Some(crate::office::PatientContact {
+                    point: contact,
+                    normal: Vec3::X,
+                    chest: false,
+                    bone: None,
+                }),
                 true,
                 true,
                 1.0,
@@ -1094,11 +1039,60 @@ mod tests {
             );
         }
         let lowest = patient
-            .lowest_reaction_contact(&assets)
+            .lowest_contact()
             .expect("the NPC has toe/heel contact bones");
         assert!(
             lowest >= -0.003,
             "the leg reaction does not push the foot bones through the floor, lowest={lowest}"
+        );
+    }
+
+    #[test]
+    fn pressure_preserves_the_animated_foot_height_and_lateral_recoil() {
+        let mut assets = Assets::default();
+        let mut patient = Character::spawn(
+            &mut assets,
+            &crate::test_assets_root().join("scenes/npc/npc_1.glb"),
+            Vec3::Y * 0.06,
+            0.0,
+            1.7,
+        )
+        .unwrap();
+        patient.set_motion(Motion::Sit, &assets);
+        patient.advance(0.8, &assets);
+        let foot = patient.reaction_contacts.unwrap()[0];
+        let mut lateral = 0.0_f32;
+        let mut angle = 0.0_f32;
+        let contact_point = |patient: &Character| {
+            patient
+                .root_matrix()
+                .transform_point3(patient.world[foot.toe].w_axis.truncate())
+        };
+        for frame in 0..60 {
+            patient.advance(1.0 / 60.0, &assets);
+            let start = contact_point(&patient);
+            let before = patient.leg_floor_probes()[0].unwrap().height;
+            patient.touch_reaction(
+                &assets,
+                Some(crate::office::PatientContact {
+                    point: start,
+                    normal: Vec3::new(0.5, 1.0, 0.0).normalize(),
+                    chest: false,
+                    bone: Some(foot.toe),
+                }),
+                true,
+                frame == 0,
+                1.0,
+                1.0 / 60.0,
+            );
+            let after = patient.leg_floor_probes()[0].unwrap().height;
+            assert!(after > before - 0.002, "frame {frame}: {before} -> {after}");
+            angle = angle.max(patient.max_reaction_angle());
+            lateral = lateral.max((contact_point(&patient) - start).x.abs());
+        }
+        assert!(
+            angle > 0.01 && lateral > 0.001,
+            "angle {angle}, lateral {lateral}"
         );
     }
 
@@ -1116,15 +1110,15 @@ mod tests {
         .unwrap();
         patient.set_motion(Motion::Sit, &assets);
         patient.advance(0.8, &assets);
-        let before = patient.lowest_reaction_contact(&assets).unwrap();
+        let before = patient.lowest_contact().unwrap();
         assert!(
             before < -0.005,
             "the test pose starts below the floor: {before}"
         );
         for _ in 0..12 {
-            patient.touch_reaction(&assets, None, None, false, false, 0.0, 1.0 / 60.0);
+            patient.touch_reaction(&assets, None, false, false, 0.0, 1.0 / 60.0);
         }
-        let after = patient.lowest_reaction_contact(&assets).unwrap();
+        let after = patient.lowest_contact().unwrap();
         assert!(
             after > before + 0.01 && after >= -0.004,
             "the two-bone floor solve lifts the feet ({before} -> {after})"
@@ -1144,7 +1138,7 @@ mod tests {
         )
         .unwrap();
         character.advance(0.8, &assets);
-        let idle = character.lowest_sole(&assets).unwrap();
+        let idle = character.lowest_contact().unwrap();
         assert!(
             (idle - SOLE_Y).abs() < 0.004,
             "idle lowest sole {idle} should touch the floor"
@@ -1154,7 +1148,7 @@ mod tests {
         let mut highest = f32::NEG_INFINITY;
         for _ in 0..60 {
             character.advance(1.0 / 60.0, &assets);
-            let sole = character.lowest_sole(&assets).unwrap();
+            let sole = character.lowest_contact().unwrap();
             lowest = lowest.min(sole);
             highest = highest.max(sole);
         }
@@ -1246,10 +1240,10 @@ mod dump_tests {
                 let mut skin = Mat4::ZERO;
                 for slot in 0..4 {
                     let w = v.weights[slot];
-                    if w > 0.0 {
-                        if let Some(m) = palette.get(v.joints[slot] as usize) {
-                            skin += *m * w;
-                        }
+                    if w > 0.0
+                        && let Some(m) = palette.get(v.joints[slot] as usize)
+                    {
+                        skin += *m * w;
                     }
                 }
                 let p = root.transform_point3(skin.transform_point3(Vec3::from_array(v.position)));
@@ -1277,7 +1271,7 @@ mod dump_tests {
             for _i in 0..60 {
                 p.advance(0.8 / 60.0, &assets);
                 let m = skinned_min_y(&p, &assets);
-                let contacts = p.lowest_reaction_contact(&assets).unwrap();
+                let contacts = p.lowest_contact().unwrap();
                 rows.push((m, contacts));
             }
             let mesh_min = rows.iter().map(|r| r.0).fold(f32::INFINITY, f32::min);
@@ -1330,23 +1324,27 @@ mod dump_tests {
             let contact = base + Vec3::new(0.02, 0.0, 0.10);
             let mut min = f32::INFINITY;
             let mut max_angle = 0.0f32;
-            let start = c.lowest_reaction_contact(&assets).unwrap();
+            let start = c.lowest_contact().unwrap();
             for step in 0..120 {
                 c.touch_reaction(
                     &assets,
-                    Some((contact, normal)),
-                    Some(node_idx),
+                    Some(crate::office::PatientContact {
+                        point: contact,
+                        normal,
+                        chest: false,
+                        bone: Some(node_idx),
+                    }),
                     true,
                     step == 0,
                     1.0,
                     1.0 / 60.0,
                 );
-                min = min.min(c.lowest_reaction_contact(&assets).unwrap());
+                min = min.min(c.lowest_contact().unwrap());
                 max_angle = max_angle.max(c.max_reaction_angle());
             }
             println!(
                 "press {target} normal={normal:?}: start={start:.4} min={min:.4} end={:.4} max_angle={max_angle:.3}",
-                c.lowest_reaction_contact(&assets).unwrap()
+                c.lowest_contact().unwrap()
             );
         }
     }

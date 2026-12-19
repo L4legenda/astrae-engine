@@ -134,8 +134,12 @@ impl Capture {
     }
 
     pub fn copy(&self, encoder: &mut wgpu::CommandEncoder) {
+        self.copy_from(encoder, &self.texture);
+    }
+
+    pub(crate) fn copy_from(&self, encoder: &mut wgpu::CommandEncoder, texture: &wgpu::Texture) {
         encoder.copy_texture_to_buffer(
-            self.texture.as_image_copy(),
+            texture.as_image_copy(),
             wgpu::TexelCopyBufferInfo {
                 buffer: &self.readback,
                 layout: wgpu::TexelCopyBufferLayout {

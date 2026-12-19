@@ -61,6 +61,25 @@ pub fn load(
             .and_then(|value| value.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
+        // Editor presets are saved as a path to the specular cube. Use
+        // the corresponding diffuse cube when restoring the authored probe.
+        if extension == "ktx2" {
+            let specular = EnvironmentCube::from_ktx2(&bytes)?;
+            let diffuse_bytes = asset
+                .asset
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".specular.ktx2"))
+                .map(|stem| asset.asset.with_file_name(format!("{stem}.diffuse.ktx2")))
+                .map(|candidate| -> Result<_> { Ok(std::fs::read(resolve(root, &candidate)?)?) })
+                .transpose()?;
+            let diffuse = EnvironmentCube::from_ktx2(diffuse_bytes.as_deref().unwrap_or(&bytes))?;
+            return Ok(Some(EnvironmentMaps {
+                specular,
+                diffuse,
+                skybox: None,
+            }));
+        }
         let panorama = decode(&bytes, &extension)
             .with_context(|| format!("decoding HDRI {}", resolved.display()))?;
         let sky_size = (panorama.width / 4).clamp(16, 1024).next_power_of_two();

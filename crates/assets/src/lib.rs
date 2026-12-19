@@ -59,14 +59,14 @@ pub struct Assets {
     mesh_paths: HashMap<PathBuf, (MeshId, Option<Vec3>)>,
     material_paths: HashMap<PathBuf, MaterialId>,
     scene_models: HashMap<MeshId, Option<model::ModelId>>,
-    model_meshes: Vec<model::ModelMesh>,
-    model_mesh_versions: Vec<u64>,
+    model_meshes: Vec<model::StoredMesh>,
+    pbr_id: std::sync::OnceLock<u64>,
     pbr_revision: u64,
     pbr_materials: Vec<model::PbrMaterial>,
     textures: Vec<model::Texture>,
-    texture_versions: Vec<u64>,
-    models: Vec<model::Model>,
-    model_paths: HashMap<(PathBuf, model::ModelPayload), model::ModelId>,
+    texture_versions: Vec<model::TextureRevision>,
+    models: Vec<model::StoredModel>,
+    model_paths: HashMap<(PathBuf, model::ModelPayload, Option<usize>), model::ModelId>,
     model_inputs: HashMap<PathBuf, HashSet<PathBuf>>,
     texture_paths: HashMap<(PathBuf, bool), model::TextureId>,
     palettes: HashMap<(PathBuf, model::ModelPayload), model::MaterialPalette>,
@@ -100,6 +100,7 @@ impl Assets {
         for material in &mut other.pbr_materials {
             for texture in [
                 &mut material.base_color_texture,
+                &mut material.back_face_texture,
                 &mut material.metallic_roughness_texture,
                 &mut material.emissive_texture,
                 &mut material.normal_texture,
@@ -111,7 +112,7 @@ impl Assets {
             }
         }
         for model in &mut other.models {
-            for node in &mut model.nodes {
+            for node in &mut model.model.nodes {
                 for primitive in &mut node.primitives {
                     primitive.mesh.0 += offsets.model_mesh;
                     primitive.material.0 += offsets.pbr_material;
@@ -122,8 +123,6 @@ impl Assets {
         self.meshes.append(&mut other.meshes);
         self.materials.append(&mut other.materials);
         self.model_meshes.append(&mut other.model_meshes);
-        self.model_mesh_versions
-            .append(&mut other.model_mesh_versions);
         self.pbr_materials.append(&mut other.pbr_materials);
         self.textures.append(&mut other.textures);
         self.texture_versions.append(&mut other.texture_versions);
@@ -179,7 +178,7 @@ impl Assets {
             !affected
         });
         self.model_paths
-            .retain(|(path, _), _| !models.contains(path));
+            .retain(|(path, _, _), _| !models.contains(path));
         self.mesh_paths.retain(|path, _| !models.contains(path));
         self.material_paths.retain(|path, _| !files.contains(path));
         self.texture_paths
@@ -195,6 +194,16 @@ impl Assets {
 
     pub fn mesh(&self, id: MeshId) -> &Mesh {
         &self.meshes[id.0]
+    }
+
+    /// Stable across moves and imports. Independent stores may reuse the same
+    /// mesh IDs and revision numbers for completely different content.
+    pub fn pbr_id(&self) -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        *self
+            .pbr_id
+            .get_or_init(|| NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
     pub fn pbr_revision(&self) -> u64 {
@@ -489,6 +498,32 @@ struct ObjectDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_patch_revisions_recover_when_frames_are_skipped() {
+        let mut assets = Assets::default();
+        let id = assets.add_texture(model::Texture {
+            label: "rows".into(),
+            width: 3,
+            height: 4,
+            srgb: true,
+            rgba: vec![0; 48],
+        });
+        let revision = assets.pbr_revision();
+        assert!(assets.edit_texture_rows(id, 1..1).is_none());
+        assert!(assets.edit_texture_rows(id, 3..5).is_none());
+        assert_eq!(assets.pbr_revision(), revision);
+        assets.edit_texture_rows(id, 1..3).unwrap().fill(9);
+        assert_eq!(assets.texture_changed_rows(id, 0), 1..3);
+        assert!(assets.texture_changed_rows(id, 1).is_empty());
+        assert_eq!(assets.texture(id).rgba[12..36], [9; 24]);
+        assets.edit_texture_rows(id, 3..4).unwrap().fill(5);
+        assert_eq!(assets.texture_changed_rows(id, 0), 0..4);
+        assert_eq!(assets.texture_changed_rows(id, 1), 3..4);
+        assert_eq!(assets.texture(id).rgba[..12], [0; 12]);
+        assert!(assets.update_texture_pixels(id, vec![1; 48]));
+        assert_eq!(assets.texture_changed_rows(id, 2), 0..4);
+    }
 
     #[test]
     fn updating_texture_pixels_keeps_existing_handles_after_append() {

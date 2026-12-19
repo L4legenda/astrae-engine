@@ -1,7 +1,6 @@
-//! Seated patient reaction to palpation: bounded angular springs around the
-//! animated pose. Ported from the original `examination/reaction.rs`; the
-//! touched joint is approximated by the joint nearest to the capsule contact
-//! point, and the floor constraints of the original are not replicated.
+//! Seated patient reaction to palpation. The skinned triangle selects the
+//! affected bone, angular springs propagate the force up the skeleton, and
+//! Character resolves foot contact against the animated pose.
 
 use astrae_assets::Assets;
 use astrae_assets::model::{ModelId, NodePose};
@@ -151,6 +150,7 @@ impl TouchReaction {
         })
     }
 
+    #[cfg(test)]
     pub fn max_angle(&self) -> f32 {
         self.joints
             .iter()
@@ -158,8 +158,14 @@ impl TouchReaction {
             .fold(0.0, f32::max)
     }
 
-    /// Drop the leg springs back to the animated pose when a sole would sink
-    /// through the floor (simplified stand-in for the original's knee solve).
+    pub fn settled(&self) -> bool {
+        !self.pressing
+            && self.joints.iter().all(|joint| {
+                joint.spring.angle == Vec3::ZERO && joint.spring.velocity == Vec3::ZERO
+            })
+    }
+
+    /// Restore the animation if the knee solve could not prevent penetration.
     pub fn clear_legs(&mut self, poses: &mut [NodePose]) {
         for joint in &mut self.joints {
             if joint.leg {
@@ -191,12 +197,14 @@ impl TouchReaction {
     ) {
         let dt = dt.min(0.1);
         let inv_root = root.inverse();
-        let contact_model = contact.map(|(point, normal)| {
-            (
-                inv_root.transform_point3(point),
-                inv_root.transform_vector3(normal).normalize_or_zero(),
-            )
-        });
+        let contact_model = contact
+            .filter(|(p, n)| pressing && p.is_finite() && n.is_finite())
+            .map(|(point, normal)| {
+                (
+                    inv_root.transform_point3(point),
+                    inv_root.transform_vector3(normal).normalize_or_zero(),
+                )
+            });
         let selected = contact_model.and_then(|(point, _)| {
             touched_bone
                 .and_then(|bone| {
@@ -222,7 +230,7 @@ impl TouchReaction {
                         .map(|(index, _)| index)
                 })
         });
-        let mut torques = vec![Vec3::ZERO; self.joints.len()];
+        let mut torques = [Vec3::ZERO; JOINTS.len()];
         if let (Some((point, normal)), Some(mut index)) = (contact_model, selected) {
             let inward = -normal;
             let mut share = 1.0f32;
@@ -246,7 +254,7 @@ impl TouchReaction {
         }
         self.pressing = selected.is_some() && pressing;
         if dt > 0.0 {
-            let strength = if pressing {
+            let strength = if pressing && strength.is_finite() {
                 strength.clamp(0.0, 1.0)
             } else {
                 0.0

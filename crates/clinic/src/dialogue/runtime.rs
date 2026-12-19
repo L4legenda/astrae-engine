@@ -3,10 +3,13 @@
 //! while the Bevy resource/message plumbing is replaced by explicit calls.
 
 use std::collections::HashSet;
-use std::io;
 
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
+
+#[cfg(test)]
+#[path = "legacy_tests.rs"]
+mod legacy_tests;
 
 pub const CHARACTERS_PER_SECOND: f32 = 42.0;
 const HISTORY_LIMIT: usize = 12;
@@ -24,7 +27,7 @@ pub struct DialogueData {
     pub(crate) graph_defaults: Map<String, Value>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DialogueCharacter {
     pub character_name: String,
@@ -330,12 +333,6 @@ impl DialogueState {
             .map_or(0, |session| session.visible_characters)
     }
 
-    pub fn plain_text(&self) -> &str {
-        self.session
-            .as_ref()
-            .map_or("", |session| session.plain_text.as_str())
-    }
-
     pub fn history(&self) -> &[DialogueHistoryEntry] {
         self.session
             .as_ref()
@@ -353,19 +350,6 @@ impl DialogueState {
             .collect()
     }
 
-    pub fn choice_is_exit(&self, choice: &DialogueChoice) -> bool {
-        choice.next_id.is_empty()
-            || self.session.as_ref().is_some_and(|session| {
-                session
-                    .data
-                    .line_index(&choice.next_id)
-                    .is_some_and(|index| {
-                        let line = &session.data.lines[index];
-                        line.silent && line.next_id.is_empty() && line.otherwise.is_empty()
-                    })
-            })
-    }
-
     pub fn continue_caption(&self) -> &'static str {
         if self.session.as_ref().is_some_and(|session| {
             let line = session.line();
@@ -380,11 +364,6 @@ impl DialogueState {
         } else {
             "Завершить"
         }
-    }
-
-    #[cfg(test)]
-    pub fn get_variable(&self, name: &str) -> Option<&Value> {
-        self.variables.get(name)
     }
 
     pub fn set_variable(&mut self, name: impl Into<String>, value: impl Into<Value>) {
@@ -668,9 +647,4 @@ fn operand(text: &str, variables: &Map<String, Value>) -> Option<Value> {
             .ok()
             .filter(|value| !value.is_array() && !value.is_object())
     })
-}
-
-/// Error type for graph loading, kept close to the original loader.
-pub fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
 }

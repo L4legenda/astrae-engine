@@ -6,7 +6,7 @@ use std::path::Path;
 use anyhow::Result;
 use astrae_assets::Assets;
 use astrae_audio::{Audio, AudioHandle};
-use egui::{Align2, Color32, FontId, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2};
+use egui::{Color32, Pos2, Rect, Stroke, TextureHandle, TextureOptions, Vec2};
 use glam::{Mat3, Mat4, Quat, Vec3};
 
 use crate::office::PatientContact;
@@ -31,7 +31,9 @@ pub const BREATHING_RAPID: &str = "audio/examination/breathing_rapid.ogg";
 pub struct Examination {
     pub mode: ExamMode,
     textures: [Option<TextureHandle>; 3],
-    breathing: Option<(String, AudioHandle)>,
+    breathing: [Option<AudioHandle>; 2],
+    listening: Option<usize>,
+    breathing_gain: f32,
     last_patient: Option<usize>,
     pointing: Option<ModelProp>,
     relaxed: Option<ModelProp>,
@@ -53,7 +55,9 @@ impl Examination {
         Self {
             mode: ExamMode::Dialogue,
             textures: [None, None, None],
-            breathing: None,
+            breathing: [None, None],
+            listening: None,
+            breathing_gain: 0.0,
             last_patient: None,
             pointing: None,
             relaxed: None,
@@ -81,13 +85,14 @@ impl Examination {
     /// "Разговор" for every new visit.
     pub fn sync_patient(&mut self, patient: Option<usize>) {
         if self.last_patient != patient {
+            self.stop_listening();
             self.last_patient = patient;
             self.mode = ExamMode::Dialogue;
         }
     }
 
     pub fn clear(&mut self) {
-        self.breathing = None;
+        self.stop_listening();
         self.last_patient = None;
         self.mode = ExamMode::Dialogue;
         self.patient_glow = 0.0;
@@ -155,21 +160,22 @@ impl Examination {
     }
 
     pub fn load_tools(&mut self, assets: &mut Assets, root: &Path) -> Result<()> {
+        let paths = crate::asset_paths::Redirects::read(root)?;
         self.pointing = Some(ModelProp::spawn(
             assets,
-            &root.join("models/examination/hand.glb"),
+            &root.join(paths.resolve("models/examination/hand.glb")?),
             Mat4::IDENTITY,
             None,
         )?);
         self.relaxed = Some(ModelProp::spawn(
             assets,
-            &root.join("models/examination/hover_hand.glb"),
+            &root.join(paths.resolve("models/examination/hover_hand.glb")?),
             Mat4::IDENTITY,
             None,
         )?);
         self.stethoscope = Some(ModelProp::spawn(
             assets,
-            &root.join("models/stethoscope/stethoscope.glb"),
+            &root.join(paths.resolve("models/stethoscope/stethoscope.glb")?),
             Mat4::IDENTITY,
             None,
         )?);
@@ -178,10 +184,11 @@ impl Examination {
     }
 
     pub fn hide_tools(&mut self) {
-        for tool in [&mut self.pointing, &mut self.relaxed, &mut self.stethoscope] {
-            if let Some(tool) = tool {
-                tool.visible = false;
-            }
+        for tool in [&mut self.pointing, &mut self.relaxed, &mut self.stethoscope]
+            .into_iter()
+            .flatten()
+        {
+            tool.visible = false;
         }
     }
 
@@ -243,6 +250,7 @@ impl Examination {
         }
     }
 
+    #[cfg(test)]
     pub fn tools_visible(&self) -> (bool, bool, bool) {
         (
             self.pointing.as_ref().is_some_and(|tool| tool.visible),
@@ -252,26 +260,56 @@ impl Examination {
     }
 
     pub fn append_tools<'a>(&'a self, out: &mut Vec<astrae_render::PbrObject<'a>>) {
-        for tool in [&self.pointing, &self.relaxed, &self.stethoscope] {
-            if let Some(tool) = tool {
-                tool.append_objects(out);
+        for tool in [&self.pointing, &self.relaxed, &self.stethoscope]
+            .into_iter()
+            .flatten()
+        {
+            tool.append_objects(out);
+        }
+    }
+
+    pub fn prepare_audio(&mut self, audio: &Audio) {
+        self.breathing = [BREATHING_NORMAL, BREATHING_RAPID].map(|path| {
+            let handle = audio.looped(path, 0.0)?;
+            handle.set_paused(true);
+            Some(handle)
+        });
+    }
+
+    pub fn stop_listening(&mut self) {
+        if let Some(index) = self.listening.take()
+            && let Some(handle) = &self.breathing[index]
+        {
+            handle.set_volume(0.0);
+            handle.set_paused(true);
+        }
+        self.breathing_gain = 0.0;
+    }
+
+    /// Resume the matching loop and ease in. Contact loss must mute even on
+    /// a paused or occluded frame where dt is zero.
+    pub fn set_breathing(&mut self, dt: f32, volume: f32, rapid: Option<bool>) {
+        let target = rapid.map(usize::from);
+        if self.listening != target {
+            self.stop_listening();
+            self.listening = target;
+            if let Some(index) = target
+                && let Some(handle) = &self.breathing[index]
+            {
+                handle.set_paused(false);
+            }
+        }
+        if let Some(index) = target {
+            self.breathing_gain += (0.65 - self.breathing_gain) * (1.0 - (-32.0 * dt).exp());
+            if let Some(handle) = &self.breathing[index] {
+                handle.set_volume(self.breathing_gain * volume);
             }
         }
     }
 
-    /// Start the normal/rapid breathing loop when the stethoscope is pressed
-    /// against the patient; stop it as soon as contact is lost.
-    pub fn set_breathing(&mut self, audio: &Audio, wanted: Option<&str>) {
-        let current = self.breathing.as_ref().map(|(path, _)| path.as_str());
-        if current == wanted {
-            return;
-        }
-        self.breathing = None;
-        if let Some(path) = wanted
-            && let Some(handle) = audio.looped(path, 0.65)
-        {
-            self.breathing = Some((path.to_owned(), handle));
-        }
+    #[cfg(test)]
+    pub fn listening(&self) -> Option<(bool, f32)> {
+        self.listening.map(|i| (i == 1, self.breathing_gain))
     }
 
     /// Draw the sidebar and return the mode selected by a click.
@@ -295,7 +333,7 @@ impl Examination {
         );
         let panel = Rect::from_min_size(
             Pos2::new(
-                screen.max.x - 20.0 * scale - panel_size.x,
+                screen.max.x - 28.0 * scale - panel_size.x,
                 screen.center().y - panel_size.y * 0.5,
             ),
             panel_size,
@@ -305,9 +343,11 @@ impl Examination {
             .order(egui::Order::Foreground)
             .fade_in(false)
             .movable(false)
-            .fixed_pos(Pos2::ZERO)
+            .fixed_pos(panel.min)
+            .default_size(panel.size())
+            .constrain(false)
             .show(ctx, |ui| {
-                ui.set_min_size(screen.size());
+                ui.set_min_size(panel.size());
                 ui.set_clip_rect(screen);
                 let painter = ui.painter().clone();
                 painter.rect_filled(
@@ -318,7 +358,7 @@ impl Examination {
                 painter.rect_stroke(
                     panel,
                     20.0 * scale,
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(179, 209, 189, 89)),
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(179, 209, 189, 89)),
                     egui::StrokeKind::Inside,
                 );
                 let modes = [
@@ -357,16 +397,16 @@ impl Examination {
                         painter.rect_stroke(
                             rect,
                             radius,
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(153, 201, 166, 217)),
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(153, 201, 166, 217),
+                            ),
                             egui::StrokeKind::Inside,
                         );
                     }
                     let icon_size = 31.0 * scale;
                     if let Some(texture) = &self.textures[index] {
-                        let image = Rect::from_center_size(
-                            Pos2::new(rect.center().x, rect.center().y - 4.0 * scale),
-                            Vec2::splat(icon_size),
-                        );
+                        let image = Rect::from_center_size(rect.center(), Vec2::splat(icon_size));
                         painter.image(
                             texture.id(),
                             image,
@@ -374,17 +414,8 @@ impl Examination {
                             Color32::WHITE,
                         );
                     }
-                    painter.text(
-                        Pos2::new(rect.center().x, rect.max.y - 11.0 * scale),
-                        Align2::CENTER_CENTER,
-                        format!("{} · {}", captions[index], index + 1),
-                        FontId::proportional(9.0 * scale),
-                        if active {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgba_unmultiplied(196, 214, 202, 190)
-                        },
-                    );
+                    let response =
+                        response.on_hover_text(format!("{} · {}", captions[index], index + 1));
                     if response.clicked() {
                         selected = Some(mode);
                     }
@@ -431,4 +462,27 @@ fn surface_rotation(normal: Vec3, camera: Quat) -> Option<Quat> {
         })?;
     let right = normal.cross(tail).try_normalize()?;
     Some(Quat::from_mat3(&Mat3::from_cols(right, normal, tail)).normalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breathing_ramps_up_changes_with_patient_and_mutes_on_zero_delta() {
+        let mut exam = Examination::new();
+        for rapid in [false, true] {
+            exam.set_breathing(1.0 / 60.0, 1.0, Some(rapid));
+            let (current, initial) = exam.listening().unwrap();
+            assert_eq!(current, rapid);
+            assert!(initial > 0.0 && initial < 0.5);
+            for _ in 0..10 {
+                exam.set_breathing(1.0 / 60.0, 1.0, Some(rapid));
+            }
+            assert!(exam.listening().unwrap().1 > 0.6);
+        }
+        exam.set_breathing(0.0, 1.0, None);
+        assert_eq!(exam.listening(), None);
+        assert_eq!(exam.breathing_gain, 0.0);
+    }
 }

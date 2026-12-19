@@ -7,8 +7,9 @@ use glam::{Mat4, Quat, Vec2, Vec3, Vec3Swizzles};
 
 use crate::character::{Character, Motion};
 use crate::game::Input;
-use crate::navigation::{RoomNav, ray_box};
+use crate::navigation::RoomNav;
 use crate::office::OfficeWalk;
+use crate::picking::Ray;
 use crate::prop::ModelProp;
 use crate::rooms::Room;
 use crate::scene::Level;
@@ -17,10 +18,10 @@ pub const CORRIDOR_ARRIVAL: Vec3 = Vec3::new(-6.0, 0.0, -1.0);
 pub const CORRIDOR_ARRIVAL_YAW: f32 = 0.0;
 pub const TOILET_ARRIVAL: Vec3 = Vec3::new(-1.85, 0.0, 2.3);
 pub const TOILET_ARRIVAL_YAW: f32 = std::f32::consts::FRAC_PI_2;
-const CORRIDOR_TOILET_APPROACH: Vec2 = Vec2::new(6.0, -7.0);
+pub const CORRIDOR_WC: Vec3 = Vec3::new(6.0, 0.0, -7.0);
 const TOILET_EXIT_APPROACH: Vec2 = Vec2::new(-1.85, 2.3);
 const CHAPTER_WAIT_SECONDS: f32 = 5.0;
-const INTRUDER_MODEL: &str = "scenes/npc/npc_2.glb";
+pub const INTRUDER_MODEL: &str = "scenes/npc/npc_2.glb";
 const INTRUDER_SCALE: f32 = 1.7;
 const INTRUDER_ENTRANCE: Vec3 = Vec3::new(-1.85, 0.0, 2.3);
 const INTRUDER_DOOR_SECONDS: f32 = 0.5;
@@ -28,41 +29,15 @@ const INTRUDER_LOOK_SECONDS: f32 = 0.7;
 const INTRUDER_TURN_SECONDS: f32 = 0.22;
 
 #[derive(Clone, Copy)]
-struct Door {
-    center: Vec3,
-    half: Vec3,
-    approach: Vec2,
-    destination: Room,
-}
-
-const CORRIDOR_DOOR: Door = Door {
-    center: Vec3::new(6.0, 1.2, -8.0),
-    half: Vec3::new(0.7, 1.2, 0.25),
-    approach: CORRIDOR_TOILET_APPROACH,
-    destination: Room::Toilet,
-};
-
-const TOILET_EXIT: Door = Door {
-    center: Vec3::new(-3.0, 1.2, 2.3),
-    half: Vec3::new(0.25, 1.2, 0.7),
-    approach: TOILET_EXIT_APPROACH,
-    destination: Room::Corridor,
-};
-
-#[derive(Clone, Copy)]
 pub struct ToiletSeat {
     pub approach: Vec2,
     transform: Mat4,
-    click_center: Vec3,
-    click_half: Vec3,
 }
 
 impl ToiletSeat {
     fn from_transform(transform: Mat4) -> Self {
         Self {
             approach: transform.transform_point3(Vec3::new(0.0, 0.0, -1.325)).xz(),
-            click_center: transform.transform_point3(Vec3::new(0.0, 1.125, 0.0)),
-            click_half: Vec3::new(0.45, 0.8, 0.55),
             transform,
         }
     }
@@ -227,7 +202,9 @@ pub struct Location {
 }
 
 impl Location {
-    pub fn new(room: Room, level: Level, nav: RoomNav, camera: TravelCamera, yaw: f32) -> Self {
+    pub fn new(room: Room, level: Level) -> Self {
+        let nav = RoomNav::from_edits(room, &level.edits);
+        let camera = TravelCamera::from_level(room, &level);
         let seats = [("Toilet", -1.35), ("Toilet2", 1.35)].map(|(name, x)| {
             ToiletSeat::from_transform(level.named.get(name).copied().unwrap_or_else(|| {
                 Mat4::from_scale_rotation_translation(
@@ -243,7 +220,7 @@ impl Location {
             level,
             nav,
             camera,
-            walk: OfficeWalk::new(yaw),
+            walk: OfficeWalk::new(0.0),
             arrival: Arrival::Idle,
             seated: None,
             pending_travel: None,
@@ -260,6 +237,16 @@ impl Location {
         };
         location.setup_doors();
         location
+    }
+
+    pub fn reset_entry(&mut self, yaw: f32) {
+        self.camera = TravelCamera::from_level(self.room, &self.level);
+        self.walk = OfficeWalk::new(yaw);
+        self.arrival = Arrival::Idle;
+        self.hovered = LocationHover::None;
+        self.door_highlight.update(false, 1.0);
+        self.pending_travel = None;
+        self.upcoming_travel = None;
     }
 
     fn setup_doors(&mut self) {
@@ -304,10 +291,10 @@ impl Location {
         for door in &mut self.doors {
             let target = f32::from(!opening && seated == Some(door.seat));
             let step = dt / 0.45;
-            door.amount = (door.amount + (target - door.amount).clamp(-step, step)).clamp(0.0, 1.0);
-            if door.amount <= 0.0 && door.bases.is_empty() {
+            if door.amount == target {
                 continue;
             }
+            door.amount = (door.amount + (target - door.amount).clamp(-step, step)).clamp(0.0, 1.0);
             let eased = door.amount * door.amount * (3.0 - 2.0 * door.amount);
             let swing = Mat4::from_translation(door.pivot)
                 * Mat4::from_rotation_y(-std::f32::consts::FRAC_PI_2 * eased)
@@ -335,7 +322,7 @@ impl Location {
         }
         let mut prop = ModelProp::spawn(
             assets,
-            &root.join("scenes/npc/waiting_visitors.glb"),
+            &crate::asset_paths::file(root, "scenes/npc/waiting_visitors.glb")?,
             transform,
             None,
         )?;
@@ -360,69 +347,64 @@ impl Location {
         self.hovered
     }
 
-    fn door_hit(&self, door: Door, origin: Vec3, direction: Vec3, limit: f32) -> Option<f32> {
-        let leaf = ray_box(
-            origin,
-            direction,
-            door.center,
-            door.half,
-            glam::Quat::IDENTITY,
-            limit,
-        );
-        leaf.into_iter()
-            .chain(self.door_highlight.hit(origin, direction, limit))
-            .min_by(f32::total_cmp)
-    }
-
-    fn hover_target(&self, input: &Input) -> LocationHover {
-        if self.controls_locked() || self.seated.is_some() {
-            return LocationHover::None;
-        }
-        let Some(mouse) = input.mouse_position else {
-            return LocationHover::None;
+    /// Resolve hover and movement together so a blocked ray cannot select a
+    /// different object when the button is released.
+    fn pointer_target(
+        &self,
+        input: &Input,
+        assets: &astrae_assets::Assets,
+    ) -> Option<(Arrival, Vec2)> {
+        let mouse = input.mouse_position?;
+        let screen = input.screen_size;
+        let (origin, direction) = self.camera.ray(mouse, screen, screen.x / screen.y)?;
+        let ray = Ray { origin, direction };
+        let (object, hit) = ray.level(assets, &self.level)?;
+        let in_group = |name: &str| {
+            self.level
+                .groups
+                .get(name)
+                .is_some_and(|parts| parts.contains(&object))
         };
-        let aspect = if input.screen_size.y > 0.0 {
-            input.screen_size.x / input.screen_size.y
-        } else {
-            1.0
-        };
-        let Some((origin, direction)) = self.camera.ray(mouse, input.screen_size, aspect) else {
-            return LocationHover::None;
-        };
-        let floor = if direction.y < -1e-5 {
-            let distance = -origin.y / direction.y;
-            (distance > 0.0).then_some(distance)
-        } else {
-            None
-        };
-        let limit = floor.unwrap_or(100.0);
-        let mut best: Option<(f32, LocationHover)> = None;
-        let door = match self.room {
-            Room::Corridor => Some(CORRIDOR_DOOR),
-            Room::Toilet => Some(TOILET_EXIT),
-            Room::Office => None,
-        };
-        if let Some(door) = door
-            && let Some(distance) = self.door_hit(door, origin, direction, limit)
-        {
-            best = Some((distance, LocationHover::Door));
-        }
-        if self.room == Room::Toilet {
-            for (index, seat) in self.seats.iter().enumerate() {
-                if let Some(distance) = ray_box(
-                    origin,
-                    direction,
-                    seat.click_center,
-                    seat.click_half,
-                    glam::Quat::IDENTITY,
-                    limit,
-                ) && best.is_none_or(|(current, _)| distance < current)
-                {
-                    best = Some((distance, LocationHover::Seat(index)));
-                }
+        let target = match self.room {
+            Room::Corridor if in_group("ToiletEntrance") => (
+                Arrival::Travel(Room::Toilet),
+                self.level
+                    .edits
+                    .approach("ToiletEntrance", CORRIDOR_WC.xz()),
+            ),
+            Room::Toilet if in_group("CorridorExit") => (
+                Arrival::Travel(Room::Corridor),
+                self.level
+                    .edits
+                    .approach("CorridorExit", TOILET_EXIT_APPROACH),
+            ),
+            Room::Toilet if in_group("Toilet") || self.level.cubicle_parts[0].contains(&object) => {
+                (Arrival::Seat(0), self.seats[0].approach)
             }
+            Room::Toilet
+                if in_group("Toilet2") || self.level.cubicle_parts[1].contains(&object) =>
+            {
+                (Arrival::Seat(1), self.seats[1].approach)
+            }
+            _ => {
+                let point = origin + direction * hit.distance;
+                if !input.left_clicked || hit.normal.y <= 0.65 || point.y.abs() >= 0.12 {
+                    return None;
+                }
+                (
+                    Arrival::Idle,
+                    crate::game::floor_hit(origin, direction)?.xz(),
+                )
+            }
+        };
+        if self
+            .props
+            .iter()
+            .any(|prop| prop.occludes(assets, ray, hit.distance))
+        {
+            return None;
         }
-        best.map(|(_, hover)| hover).unwrap_or(LocationHover::None)
+        Some(target)
     }
 
     /// Door closure amounts (0 = open, 1 = closed) for the two cubicles.
@@ -437,8 +419,17 @@ impl Location {
     fn set_destination(&mut self, player: &Character, goal: Vec2, arrival: Arrival) {
         let start = Vec2::new(player.position.x, player.position.z);
         if let Some(path) = self.nav.path(start, goal) {
+            if matches!(arrival, Arrival::Travel(_))
+                && path.last().copied().unwrap_or(start).distance(goal) > 0.4
+            {
+                return;
+            }
             self.walk.path = path.into();
             self.arrival = arrival;
+            self.upcoming_travel = match arrival {
+                Arrival::Travel(destination) => Some(destination),
+                _ => None,
+            };
         }
     }
 
@@ -454,13 +445,6 @@ impl Location {
         self.camera.zoom(input.wheel + input.wheel_pixels / 60.0);
         self.camera.pan(input.mouse_delta, input.middle);
         self.update_doors(dt);
-        self.hovered = if dialogue_busy {
-            LocationHover::None
-        } else {
-            self.hover_target(input)
-        };
-        self.door_highlight
-            .update(matches!(self.hovered, LocationHover::Door), dt);
         self.update_chapter(dt, player, assets, root);
         if let Some(intruder) = &mut self.intruder {
             intruder.advance(dt, assets);
@@ -468,9 +452,25 @@ impl Location {
         for prop in &mut self.props {
             prop.advance(dt, assets);
         }
+        self.hovered = LocationHover::None;
         if !self.controls_locked() && !dialogue_busy && self.seated.is_none() {
-            self.handle_pointer(input, player);
+            if input.right_pressed {
+                self.walk.stop();
+                self.arrival = Arrival::Idle;
+                self.upcoming_travel = None;
+            } else if let Some((arrival, goal)) = self.pointer_target(input, assets) {
+                self.hovered = match arrival {
+                    Arrival::Travel(_) => LocationHover::Door,
+                    Arrival::Seat(index) => LocationHover::Seat(index),
+                    Arrival::Idle => LocationHover::None,
+                };
+                if input.left_clicked {
+                    self.set_destination(player, goal, arrival);
+                }
+            }
         }
+        self.door_highlight
+            .update(self.hovered == LocationHover::Door, dt);
         if self.seated.is_some() {
             player.advance(dt, assets);
             return;
@@ -496,81 +496,6 @@ impl Location {
             self.arrival = Arrival::Idle;
         }
         player.advance(dt, assets);
-    }
-
-    fn handle_pointer(&mut self, input: &Input, player: &mut Character) {
-        let Some(mouse) = input.mouse_position else {
-            return;
-        };
-        let aspect = if input.screen_size.y > 0.0 {
-            input.screen_size.x / input.screen_size.y
-        } else {
-            1.0
-        };
-        let Some((origin, direction)) = self.camera.ray(mouse, input.screen_size, aspect) else {
-            return;
-        };
-        let floor = if direction.y < -1e-5 {
-            let distance = -origin.y / direction.y;
-            (distance > 0.0).then_some(distance)
-        } else {
-            None
-        };
-        if input.right_pressed {
-            self.walk.stop();
-            self.arrival = Arrival::Idle;
-            return;
-        }
-        if !input.left_pressed {
-            return;
-        }
-        // Choose the closest clickable target on the ray: doors, toilet seats
-        // or the floor plane.
-        let mut best: Option<(f32, Arrival)> = floor.map(|distance| (distance, Arrival::Idle));
-        let mut best_goal: Option<Vec2> = floor.map(|distance| {
-            let hit = origin + direction * distance;
-            Vec2::new(hit.x, hit.z)
-        });
-        let door = match self.room {
-            Room::Corridor => Some(CORRIDOR_DOOR),
-            Room::Toilet => Some(TOILET_EXIT),
-            Room::Office => None,
-        };
-        if let Some(door) = door
-            && let Some(distance) = self.door_hit(door, origin, direction, floor.unwrap_or(100.0))
-            && best.is_none_or(|(best_distance, _)| distance < best_distance)
-        {
-            best = Some((distance, Arrival::Travel(door.destination)));
-            best_goal = Some(door.approach);
-        }
-        if self.room == Room::Toilet {
-            for (index, seat) in self.seats.iter().enumerate() {
-                if let Some(distance) = ray_box(
-                    origin,
-                    direction,
-                    seat.click_center,
-                    seat.click_half,
-                    glam::Quat::IDENTITY,
-                    floor.unwrap_or(100.0),
-                ) && best.is_none_or(|(best_distance, _)| distance < best_distance)
-                {
-                    best = Some((distance, Arrival::Seat(index)));
-                    best_goal = Some(seat.approach);
-                }
-            }
-        }
-        match (best, best_goal) {
-            (Some((_, arrival)), Some(goal)) => {
-                if let Arrival::Travel(destination) = arrival {
-                    self.upcoming_travel = Some(destination);
-                }
-                self.set_destination(player, goal, arrival);
-            }
-            (Some((_, Arrival::Idle)), None) => {
-                // Clicking the sky does nothing.
-            }
-            _ => {}
-        }
     }
 
     /// Automation helper: put the player on a toilet seat immediately.
@@ -600,12 +525,6 @@ impl Location {
         player.set_ground_seated(true);
     }
 
-    /// Automation helper: start the chapter ending dialogue once the wait ends.
-    pub fn debug_chapter_ready(&mut self) {
-        self.chapter_phase = ChapterPhase::Ready;
-        self.chapter_ready = true;
-    }
-
     fn update_chapter(
         &mut self,
         dt: f32,
@@ -625,7 +544,7 @@ impl Location {
                         let path = self.nav.path(INTRUDER_ENTRANCE.xz(), target)?;
                         Character::spawn(
                             assets,
-                            &root.join(INTRUDER_MODEL),
+                            &crate::asset_paths::file(root, INTRUDER_MODEL).ok()?,
                             INTRUDER_ENTRANCE,
                             0.0,
                             INTRUDER_SCALE,

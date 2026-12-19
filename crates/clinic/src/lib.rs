@@ -3,6 +3,7 @@ mod asset_paths;
 mod character;
 mod desk_physics;
 mod dialogue;
+mod editor_snapshot;
 mod examination;
 mod fabric;
 mod game;
@@ -20,7 +21,9 @@ mod menu;
 mod navigation;
 mod office;
 mod paper;
+mod picking;
 mod pill_physics;
+mod preview;
 mod prop;
 mod reaction;
 mod rooms;
@@ -34,9 +37,9 @@ use anyhow::{Context, Result, bail};
 use astrae_assets::Assets;
 use astrae_render::PbrFrame;
 
-use crate::scene::{Environment, Level};
+use crate::scene::Level;
 
-const DEFAULT_SCENE: &str = "assets/levels/doctor_office.scene";
+const DEFAULT_SCENE: &str = "levels/doctor_office.scene";
 
 #[derive(Default)]
 struct Options {
@@ -47,12 +50,19 @@ struct Options {
     width: u32,
     height: u32,
     diagnostics: bool,
+    check: bool,
+    dialogue: Option<String>,
+    positional: Option<String>,
+    editor_play: bool,
     character: bool,
     fabric: bool,
+    marker: Option<String>,
     seat: bool,
     animation: Option<String>,
     time: f32,
     game_shot: Option<PathBuf>,
+    benchmark: Option<usize>,
+    window_benchmark: Option<usize>,
     start_game: bool,
     run_seconds: f32,
     auto_dialogue: bool,
@@ -63,7 +73,7 @@ struct Options {
 
 fn parse_options() -> Result<Options> {
     let mut options = Options::default();
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy().into_owned();
         let mut value = |name: &str| -> Result<std::ffi::OsString> {
@@ -78,7 +88,30 @@ fn parse_options() -> Result<Options> {
             "--width" => options.width = value("--width")?.to_string_lossy().parse()?,
             "--height" => options.height = value("--height")?.to_string_lossy().parse()?,
             "--diagnostics" => options.diagnostics = true,
+            "--check" => options.check = true,
+            "--editor-play" => options.editor_play = true,
+            "--dialogue" => {
+                let id = value("--dialogue")?.to_string_lossy().into_owned();
+                let name = id.strip_prefix("cases/").unwrap_or(&id);
+                anyhow::ensure!(
+                    !name.is_empty()
+                        && name != "index"
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                    "Unknown dialogue: {id}"
+                );
+                options.dialogue = Some(id);
+                options.start_game = true;
+            }
             "--fabric" => options.fabric = true,
+            "--marker" => {
+                options.marker = Some(
+                    args.next_if(|v| !v.to_string_lossy().starts_with('-'))
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| hologram::DEFAULT_MARKER.to_owned()),
+                );
+            }
             "--character" => options.character = true,
             "--seat" => options.seat = true,
             "--animation" => {
@@ -86,34 +119,83 @@ fn parse_options() -> Result<Options> {
             }
             "--time" => options.time = value("--time")?.to_string_lossy().parse()?,
             "--game-shot" => options.game_shot = Some(PathBuf::from(value("--game-shot")?)),
+            "--benchmark" | "--window-benchmark" => {
+                let frames = value(&text)?.to_string_lossy().parse::<usize>()?;
+                anyhow::ensure!(
+                    (1..=1_000_000).contains(&frames),
+                    "expected 1..=1000000 frames"
+                );
+                if text == "--window-benchmark" {
+                    options.window_benchmark = Some(frames);
+                } else {
+                    options.benchmark = Some(frames);
+                }
+            }
             "--start-game" => options.start_game = true,
+            "--play" => {}
             "--run-seconds" => {
                 options.run_seconds = value("--run-seconds")?.to_string_lossy().parse()?
             }
             "--auto-dialogue" => options.auto_dialogue = true,
             "--auto-play" => options.auto_play = true,
+            "--walkthrough" => options.tour = Some("walkthrough".into()),
             "--tour" => options.tour = Some(value("--tour")?.to_string_lossy().into_owned()),
             "--choice" => options.choice = Some(value("--choice")?.to_string_lossy().parse()?),
             "--help" | "-h" => {
                 println!(
-                    "Clinic of Desires — Astrae\n\n  --scene PATH       level document (default {DEFAULT_SCENE})\n  --assets PATH      asset root (default assets; alias --asset-root)\n  --start-game       открыть кабинет сразу, минуя меню\n  --game-shot PNG    оффскрин-кадр игры (с --start-game, --run-seconds, --auto-play, --tour)\n  --run-seconds N    сколько секунд симулировать для --game-shot\n  --auto-dialogue    автоматически проходить диалоги в --game-shot\n  --auto-play        автоматически пройти всю смену в --game-shot\n  --tour NAME        отладочный тур (corridor, toilet, ending, robe, exam, book, ...)\n  --fabric           rotating fabric sample (--screenshot PNG --time N)\n  --shot NAME        named camera (default gameplay)\n  --screenshot PNG   render one frame offscreen\n  --width N --height N\n  --diagnostics      print imported asset statistics"
+                    r#"Clinic of Desires — Astrae
+
+  --play                    Открыть главное меню (по умолчанию)
+  --start-game              Открыть кабинет, пропустив меню
+  --dialogue ID             Вступительный диалог, например intro или seated
+  --scene PATH              Игровая комната или другая сцена для просмотра
+  --assets PATH             Корень ресурсов, также доступен --asset-root
+  --editor-play             Открыть уровень из окружения редактора
+  --check                   Проверить импорт всех моделей glTF без окна
+  --diagnostics             Вывести статистику импорта уровня
+  --walkthrough             Проверить всю первую главу с помощью игровых кликов
+  --game-shot PNG           Сохранить игровой кадр без окна
+  --run-seconds N           Длительность симуляции для игрового кадра
+  --auto-dialogue           Продвигать диалоги автоматически
+  --choice N                Номер автоматического ответа с нуля
+  --auto-play               Пройти приём пациентов автоматически
+  --tour NAME               Сценарий для кадра или замера (exam, book, paper,
+                            pill, injection, palpation, stethoscope, robe,
+                            corridor, toilet, ending, highlight, hover, marker)
+  --benchmark N             Измерить N кадров с ожиданием GPU после прогрева
+  --window-benchmark N      Измерить N кадров в видимом окне с VSync
+  [FILE.glb|.fbx|.scene]    Просмотр модели или запуск уровня из assets
+  --marker [FILE]           Анимация маркера .hovl
+  --fabric                  Вращающийся образец ткани
+  --shot NAME               Камера для снимка уровня (по умолчанию gameplay)
+  --screenshot PNG          Сохранить кадр уровня или модели без окна
+  --character [--seat]      Добавить героиню в снимок уровня
+  --animation NAME          Выбрать анимацию модели
+  --time N                  Время анимации в секундах
+  --width N --height N      Размер кадра в пикселях (по умолчанию 1280×720)"#
                 );
                 std::process::exit(0);
+            }
+            other if !other.starts_with('-') && options.positional.is_none() => {
+                options.positional = Some(text);
             }
             other => bail!("unknown argument {other}; try --help"),
         }
     }
+    anyhow::ensure!(
+        options.run_seconds.is_finite() && options.run_seconds >= 0.0,
+        "--run-seconds must be a non-negative finite number"
+    );
+    anyhow::ensure!(
+        options.time.is_finite() && options.time >= 0.0,
+        "--time must be a non-negative finite number"
+    );
     Ok(options)
 }
 
 pub(crate) fn frame_objects<'a>(level: &'a Level, out: &mut Vec<astrae_render::PbrObject<'a>>) {
     out.clear();
-    let mut mirror_indices: Vec<usize> = Vec::new();
-    for name in ["MirrorGlass0", "MirrorGlass1"] {
-        if let Some(indices) = level.groups.get(name) {
-            mirror_indices.extend(indices.iter().copied());
-        }
-    }
+    out.reserve(level.objects.len());
     for (index, object) in level.objects.iter().enumerate() {
         if level.hidden_objects.contains(&index) {
             continue;
@@ -121,7 +203,8 @@ pub(crate) fn frame_objects<'a>(level: &'a Level, out: &mut Vec<astrae_render::P
         let mut render =
             astrae_render::PbrObject::new(object.mesh, object.material, object.transform);
         render.motion_id = object.motion_id;
-        if mirror_indices.contains(&index) {
+        render.casts_shadows = !level.non_casters.contains(&index);
+        if level.mirror_indices.contains(&index) {
             render = render.mirror();
         }
         match object.skin {
@@ -131,24 +214,14 @@ pub(crate) fn frame_objects<'a>(level: &'a Level, out: &mut Vec<astrae_render::P
     }
 }
 
-pub(crate) fn ambient(environment: &Environment) -> [f32; 3] {
-    let linear = environment.ambient_color.map(|channel| {
-        if channel <= 0.04045 {
-            channel / 12.92
-        } else {
-            ((channel + 0.055) / 1.055).powf(2.4)
-        }
-    });
-    linear.map(|channel| channel * environment.ambient_brightness * 0.004)
-}
-
-/// Load the authored office reflection probe into a PBR renderer.
 pub(crate) fn setup_environment(
     renderer: &mut astrae_render::PbrRenderer,
     gpu: &astrae_render::Gpu,
     root: &std::path::Path,
 ) {
-    let path = root.join("lighting/office_probe.ktx2");
+    let Ok(path) = asset_paths::file(root, "lighting/office_probe.ktx2") else {
+        return;
+    };
     match std::fs::read(&path) {
         Ok(bytes) => {
             if let Err(error) = renderer.load_environment_ktx2(gpu, &bytes) {
@@ -162,18 +235,21 @@ pub(crate) fn setup_environment(
     }
 }
 
-pub(crate) fn clear_color(environment: &Environment) -> wgpu::Color {
-    let _ = environment;
-    wgpu::Color {
-        r: 0.004,
-        g: 0.007,
-        b: 0.009,
-        a: 1.0,
-    }
-}
+pub(crate) const CLEAR_COLOR: wgpu::Color = wgpu::Color {
+    r: 0.004,
+    g: 0.007,
+    b: 0.009,
+    a: 1.0,
+};
 
 pub fn run_cli() -> ExitCode {
-    match run() {
+    run_cli_at(None)
+}
+
+/// The standalone game also knows its source asset directory when run from
+/// another working directory. A packaged copy beside the executable wins.
+pub fn run_cli_at(project: Option<&Path>) -> ExitCode {
+    match run(project) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error:#}");
@@ -193,7 +269,7 @@ pub fn run_window(root: PathBuf, scene: Option<PathBuf>, start_game: bool) -> Re
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "по умолчанию".into())
     );
-    app::run(root, scene, start_game)
+    app::run(root, scene, start_game, None, None)
 }
 
 /// Asset root for unit tests: game assets live in the sibling game project;
@@ -208,44 +284,166 @@ pub(crate) fn test_assets_root() -> PathBuf {
         })
 }
 
-fn run() -> Result<()> {
-    let options = parse_options()?;
-    if options.fabric {
-        if let Some(path) = &options.screenshot {
-            return fabric::screenshot(
-                options.time,
-                [
-                    if options.width == 0 {
-                        1280
-                    } else {
-                        options.width
-                    },
-                    if options.height == 0 {
-                        720
-                    } else {
-                        options.height
-                    },
-                ],
-                path,
-            );
+fn default_root(project: Option<&Path>) -> PathBuf {
+    if let Ok(executable) = std::env::current_exe()
+        && let Some(directory) = executable.parent()
+    {
+        let packaged = directory.join("assets");
+        if packaged.is_dir() {
+            return packaged;
         }
-        return app::run_fabric();
+        if directory.ends_with("dist")
+            && let Some(parent) = directory.parent()
+            && parent.join("assets").is_dir()
+        {
+            return parent.join("assets");
+        }
+    }
+    project
+        .map(|dir| dir.join("assets"))
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| PathBuf::from("assets"))
+}
+
+fn check_models(root: &Path) -> Result<()> {
+    fn collect(dir: &Path, models: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                collect(&path, models)?;
+            } else if kind.is_file()
+                && path.extension().is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf")
+                })
+            {
+                models.push(path);
+            }
+        }
+        Ok(())
+    }
+    let mut models = Vec::new();
+    collect(root, &mut models)?;
+    anyhow::ensure!(
+        !models.is_empty(),
+        "No .glb or .gltf files in {}",
+        root.display()
+    );
+    models.sort();
+    let mut failed = 0;
+    for path in &models {
+        // Release imported images and meshes after each model, including large rooms.
+        let mut assets = Assets::default();
+        match assets.load_model(path) {
+            Ok(id) if !assets.model(id).nodes.is_empty() => continue,
+            Ok(_) => eprintln!("{}: empty model", path.display()),
+            Err(error) => eprintln!("{}: {error:#}", path.display()),
+        }
+        failed += 1;
+    }
+    println!(
+        "Astrae loaded {}/{} glTF assets with their dependencies.",
+        models.len() - failed,
+        models.len()
+    );
+    anyhow::ensure!(failed == 0, "{failed} asset(s) failed the load check");
+    Ok(())
+}
+
+fn run(project: Option<&Path>) -> Result<()> {
+    let mut options = parse_options()?;
+    if options.editor_play {
+        let root = PathBuf::from(
+            std::env::var_os("BEVY_EDITOR_ASSET_ROOT").context("Missing editor asset directory")?,
+        );
+        let level = std::env::var_os("BEVY_EDITOR_LEVEL").context("Missing editor level")?;
+        options.scene = Some(match std::env::var_os("BEVY_EDITOR_PLAY_SNAPSHOT") {
+            Some(snapshot) => {
+                let path = PathBuf::from(snapshot);
+                editor_snapshot::check_room(&root, Path::new(&level), &path)?;
+                path
+            }
+            None => level.into(),
+        });
+        options.assets = Some(root);
+        options.start_game = true;
+    }
+    if options.fabric {
+        return show_preview(
+            preview::Preview::Fabric(Box::new(fabric::Swatch::new(0.0))),
+            &options,
+        );
     }
     let root = options
         .assets
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("assets"));
-    let scene_path = options
-        .scene
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_SCENE));
-    if !root.is_dir() {
-        bail!("asset directory {} does not exist", root.display());
+        .take()
+        .unwrap_or_else(|| default_root(project));
+    anyhow::ensure!(
+        root.is_dir(),
+        "asset directory {} does not exist",
+        root.display()
+    );
+    if let Some(marker) = &options.marker {
+        let path = root.join(asset_paths::resolve_asset_path(&root, marker)?);
+        return show_preview(preview::Preview::marker(&root, &path)?, &options);
     }
-    if let Some(path) = &options.game_shot {
+    if options.check {
+        return check_models(&root);
+    }
+    if let Some(id) = &options.dialogue {
+        dialogue::DialogueLibrary::new(&root)
+            .load(id)
+            .with_context(|| format!("Unknown dialogue: {id}"))?;
+    }
+    if let Some(relative) = options.positional.take() {
+        anyhow::ensure!(options.scene.is_none(), "Choose one scene");
+        let original = asset_paths::original_asset_path(&root, &relative)?;
+        let path = root.join(asset_paths::resolve_asset_path(&root, &relative)?);
+        anyhow::ensure!(path.is_file(), "Asset file not found: {}", path.display());
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("fbx"))
+        {
+            return show_preview(
+                preview::Preview::model(&path, &original, options.animation.as_deref())?,
+                &options,
+            );
+        }
+        anyhow::ensure!(
+            path.extension().is_some_and(|ext| ext == "scene"),
+            "Expected .scene, .glb or .fbx"
+        );
+        if original != DEFAULT_SCENE
+            || options.start_game
+            || options.screenshot.is_some()
+            || options.diagnostics
+        {
+            options.scene = Some(path);
+        }
+    }
+    if let Some(path) = &mut options.scene {
+        if path.is_relative() && !path.is_file() {
+            *path = root.join(asset_paths::resolve_asset_path(
+                &root,
+                &path.to_string_lossy(),
+            )?);
+        }
+        anyhow::ensure!(path.is_file(), "Scene not found: {}", path.display());
+        options.start_game = true;
+    }
+    if options.game_shot.is_some()
+        || options.benchmark.is_some()
+        || options.tour.as_deref() == Some("walkthrough")
+    {
         let game = headless::GameShotOptions {
             scene: options.scene.clone(),
-            start_game: options.start_game,
+            dialogue: options.dialogue.clone(),
+            start_game: options.start_game
+                || options.benchmark.is_some()
+                || options.tour.is_some()
+                || options.auto_play,
+            benchmark: options.benchmark,
             run_seconds: options.run_seconds,
             auto_dialogue: options.auto_dialogue,
             auto_play: options.auto_play,
@@ -262,9 +460,22 @@ fn run() -> Result<()> {
                 options.height
             },
         };
-        headless::screenshot(&root, &game, path)?;
+        headless::run(&root, &game, options.game_shot.as_deref())?;
         return Ok(());
     }
+    if !options.diagnostics && options.screenshot.is_none() {
+        return app::run(
+            root,
+            options.scene,
+            options.start_game,
+            options.dialogue,
+            options.window_benchmark,
+        );
+    }
+    let scene_path = match &options.scene {
+        Some(path) => path.clone(),
+        None => root.join(asset_paths::resolve_asset_path(&root, DEFAULT_SCENE)?),
+    };
     let mut assets = Assets::default();
     let level = scene::load(&scene_path, &root, &mut assets)?;
     if options.diagnostics {
@@ -294,8 +505,28 @@ fn run() -> Result<()> {
         screenshot(&level, &mut assets, &options, &root, width, height, path)?;
         return Ok(());
     }
-    let _ = (level, assets);
-    app::run(root, options.scene.clone(), options.start_game)
+    Ok(())
+}
+
+fn show_preview(mut preview: preview::Preview, options: &Options) -> Result<()> {
+    preview.update(options.time, &game::Input::default());
+    if let Some(path) = &options.screenshot {
+        let width = if options.width == 0 {
+            1280
+        } else {
+            options.width
+        };
+        let height = if options.height == 0 {
+            720
+        } else {
+            options.height
+        };
+        capture_scene([width, height], path, |gpu, renderer, encoder, target| {
+            preview.render(gpu, renderer, encoder, target, [width, height])
+        })
+    } else {
+        app::run_preview(preview)
+    }
 }
 
 fn screenshot(
@@ -314,7 +545,7 @@ fn screenshot(
         let aspect = width as f32 / height as f32;
         let mut objects = Vec::new();
         frame_objects(level, &mut objects);
-        let mut joint_sets: Vec<Vec<glam::Mat4>> = Vec::new();
+        let joint_sets;
         if options.character {
             let animation = options.animation.as_deref().unwrap_or(if options.seat {
                 "anim_sit"
@@ -338,20 +569,18 @@ fn screenshot(
         let frame = PbrFrame {
             view_projection: shot.view_projection(aspect, 0.05, 100.0),
             camera_position: shot.position,
-            ambient: ambient(&level.environment),
-            clear: clear_color(&level.environment),
+            ambient: level.ambient,
+            clear: CLEAR_COLOR,
             lights: &level.lights,
             objects: &objects,
             viewport: [width as f32, height as f32],
             clip_plane: [0.0, 0.0, 0.0, 1.0],
             time: 0.0,
-            post: astrae_render::PostProcess {
-                skybox: level.environment.hdri_background,
-                ..Default::default()
-            },
-            environment: level.authored_environment().unwrap_or([0.0; 2]),
+            post: level.post,
+            environment: level.lighting,
         };
-        renderer.render_into(gpu, assets, encoder, view, &frame)
+        let reflection = level.reflection(shot.position, frame.view_projection);
+        app::render_scene(renderer, gpu, assets, encoder, view, frame, reflection)
     })
 }
 
@@ -365,66 +594,16 @@ fn capture_scene(
         &wgpu::TextureView,
     ) -> Result<()>,
 ) -> Result<()> {
-    use astrae_render::{Gpu, PbrRenderer};
+    use astrae_render::{Capture, Gpu, PbrRenderer};
     let instance = astrae_render::platform_instance();
     let gpu = pollster::block_on(Gpu::new(&instance, None, false))?;
-    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    let mut renderer = PbrRenderer::new(&gpu, format, width, height);
-    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Screenshot target"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = texture.create_view(&Default::default());
+    let capture = Capture::try_new(&gpu, width, height)?;
+    let mut renderer = PbrRenderer::new(&gpu, Capture::FORMAT, width, height);
     let mut encoder = gpu.encoder();
-    draw(&gpu, &mut renderer, &mut encoder, &view)?;
-    let padded = (width * 4).div_ceil(256) * 256;
-    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("Screenshot readback"),
-        size: (padded * height) as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    encoder.copy_texture_to_buffer(
-        texture.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded),
-                rows_per_image: Some(height),
-            },
-        },
-        wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-    );
+    draw(&gpu, &mut renderer, &mut encoder, &capture.view)?;
+    capture.copy(&mut encoder);
     gpu.queue.submit([encoder.finish()]);
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
-    let slice = buffer.slice(..);
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = send.send(result);
-    });
-    gpu.wait(None)?;
-    receive.recv().context("missing screenshot map result")??;
-    let data = slice.get_mapped_range();
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-    for row in data.chunks_exact(padded as usize) {
-        rgba.extend_from_slice(&row[..width as usize * 4]);
-    }
-    drop(data);
-    buffer.unmap();
+    let rgba = capture.rgba(&gpu)?;
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -450,7 +629,8 @@ pub(crate) fn character_parts(
     time: f32,
     seated: bool,
 ) -> Result<(Vec<CharacterPart>, Vec<Vec<glam::Mat4>>)> {
-    let model_id = assets.load_model(&root.join("scenes/character/assembled.glb"))?;
+    let model_id =
+        assets.load_model(&asset_paths::file(root, "scenes/character/assembled.glb")?)?;
     let model = assets.model(model_id);
     let mut poses = model.rest_pose();
     let animation_index = model
@@ -473,7 +653,7 @@ pub(crate) fn character_parts(
     let mut joints = Vec::new();
     let mut parts = Vec::new();
     for (node, node_matrix) in model.nodes.iter().zip(&world) {
-        if node.primitives.is_empty() {
+        if !node.visible || node.primitives.is_empty() {
             continue;
         }
         if let Some(skin) = node.skin {
@@ -504,7 +684,13 @@ pub(crate) fn character_parts(
 }
 
 fn select_shot<'a>(level: &'a Level, name: Option<&str>) -> Result<&'a scene::CameraShot> {
-    let name = name.unwrap_or("gameplay");
+    let name = name.unwrap_or_else(|| {
+        if level.cameras.contains_key("gameplay") {
+            "gameplay"
+        } else {
+            "overview"
+        }
+    });
     let shot = level
         .cameras
         .get(name)

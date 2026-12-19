@@ -63,6 +63,7 @@ impl Handbook {
         self.open || self.closing.is_some()
     }
 
+    #[cfg(test)]
     pub fn spread(&self) -> usize {
         self.spread
     }

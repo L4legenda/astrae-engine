@@ -132,9 +132,11 @@ impl Injection {
             .order(egui::Order::Foreground)
             .fade_in(false)
             .movable(false)
-            .fixed_pos(Pos2::ZERO)
+            .fixed_pos(panel.min)
+            .default_size(panel.size())
+            .constrain(false)
             .show(ctx, |ui| {
-                ui.set_min_size(screen.size());
+                ui.set_min_size(panel.size());
                 ui.set_clip_rect(screen);
                 let painter = ui.painter().clone();
                 if let Some(guide) = guide {

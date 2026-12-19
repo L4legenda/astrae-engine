@@ -19,6 +19,7 @@ pub struct WindowSurface {
     window: Arc<Window>,
     instance: wgpu::Instance,
     surface: Option<wgpu::Surface<'static>>,
+    occluded: bool,
     pub gpu: Gpu,
     pub config: wgpu::SurfaceConfiguration,
 }
@@ -52,6 +53,7 @@ impl WindowSurface {
             window,
             instance,
             surface: Some(surface),
+            occluded: false,
             gpu,
             config,
         })
@@ -89,9 +91,16 @@ impl WindowSurface {
             .expect("surface is configured and owned by WindowSurface")
     }
 
+    /// The graphics backend can detect a completely hidden window before
+    /// winit sends an occlusion event. The next acquire probes it again.
+    pub fn occluded(&self) -> bool {
+        self.occluded
+    }
+
     /// Acquire the next swapchain texture. Outdated/Lost surfaces are repaired
     /// and return `None`; the caller simply retries on the next frame.
     pub fn acquire(&mut self) -> Result<Option<Frame>> {
+        self.occluded = false;
         match self.surface().get_current_texture() {
             CurrentSurfaceTexture::Success(texture) => Ok(Some(Frame {
                 texture,
@@ -116,7 +125,11 @@ impl WindowSurface {
                 self.surface = Some(surface);
                 Ok(None)
             }
-            CurrentSurfaceTexture::Timeout | CurrentSurfaceTexture::Occluded => Ok(None),
+            CurrentSurfaceTexture::Timeout => Ok(None),
+            CurrentSurfaceTexture::Occluded => {
+                self.occluded = true;
+                Ok(None)
+            }
             CurrentSurfaceTexture::Validation => bail!("surface acquisition failed validation"),
         }
     }

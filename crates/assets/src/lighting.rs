@@ -40,6 +40,17 @@ impl SceneLight {
         }
     }
 
+    pub fn at(self, id: u64, pose: Mat4) -> WorldLight {
+        WorldLight {
+            id,
+            light: self,
+            position: pose.w_axis.truncate(),
+            direction: aim_direction(pose),
+            right: pose.x_axis.truncate().normalize_or_zero(),
+            up: pose.y_axis.truncate().normalize_or_zero(),
+        }
+    }
+
     pub(crate) fn validate(self) -> Result<()> {
         ensure!(
             self.color.iter().all(|value| (0. ..=1.).contains(value))
@@ -153,14 +164,7 @@ impl Document {
             .filter_map(|node| {
                 let light = node.light?;
                 let &(pose, visible) = poses.get(&node.id)?;
-                visible.then(|| WorldLight {
-                    id: node.id,
-                    light,
-                    position: pose.w_axis.truncate(),
-                    direction: aim_direction(pose),
-                    right: pose.x_axis.truncate().normalize_or_zero(),
-                    up: pose.y_axis.truncate().normalize_or_zero(),
-                })
+                visible.then(|| light.at(node.id, pose))
             })
             .collect();
         Lighting {

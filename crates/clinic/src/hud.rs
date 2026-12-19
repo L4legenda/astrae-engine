@@ -11,6 +11,13 @@ const EARNINGS_HEIGHT: f32 = 109.333_336;
 const REVEAL_FADE: f32 = 1.0;
 const VALUE_CHANGE: f32 = 1.5;
 const ALARM_THRESHOLD: f32 = 80.0;
+const CUE_COOLDOWN: f32 = 0.3;
+
+#[derive(Default)]
+pub struct StressCues {
+    pub change: Option<&'static str>,
+    pub alarm: bool,
+}
 
 const WAVEFORM: [(f32, f32); 14] = [
     (0.00, 0.00),
@@ -34,7 +41,8 @@ pub struct HudState {
     texture_empty: Option<TextureHandle>,
     texture_full: Option<TextureHandle>,
     texture_earnings: Option<TextureHandle>,
-    time: f32,
+    beat_time: f32,
+    cue_cooldown: f32,
     stress_revealed: bool,
     opacity: f32,
     displayed: f32,
@@ -44,7 +52,6 @@ pub struct HudState {
     earnings_displayed: u32,
     completion_timer: Option<f32>,
     completion_pending: bool,
-    alarm_was_above: bool,
 }
 
 impl HudState {
@@ -54,7 +61,8 @@ impl HudState {
             texture_empty: None,
             texture_full: None,
             texture_earnings: None,
-            time: 0.0,
+            beat_time: 0.0,
+            cue_cooldown: 0.0,
             stress_revealed: false,
             opacity: 0.0,
             displayed: 0.0,
@@ -64,7 +72,6 @@ impl HudState {
             earnings_displayed: u32::MAX,
             completion_timer: None,
             completion_pending: false,
-            alarm_was_above: false,
         }
     }
 
@@ -90,12 +97,22 @@ impl HudState {
         }
     }
 
-    pub fn update(&mut self, dt: f32, stress: u8, earnings: u32, complete: bool) {
-        self.time += dt;
+    pub fn update(&mut self, dt: f32, stress: u8, earnings: u32, complete: bool) -> StressCues {
+        let mut cues = StressCues::default();
+        self.cue_cooldown = (self.cue_cooldown - dt).max(0.0);
+        let previous = self.displayed;
         if !self.stress_revealed && stress > 0 {
             self.stress_revealed = true;
         }
         if stress != self.target {
+            if self.cue_cooldown <= 0.0 {
+                cues.change = Some(if stress > self.target {
+                    "stress/audio/stress_up.ogg"
+                } else {
+                    "stress/audio/stress_down.ogg"
+                });
+                self.cue_cooldown = CUE_COOLDOWN;
+            }
             self.target = stress;
             self.from = self.displayed;
             self.elapsed = 0.0;
@@ -110,11 +127,7 @@ impl HudState {
             self.displayed = self.from + (self.target as f32 - self.from) * fraction;
             self.opacity = (self.opacity + dt / REVEAL_FADE).min(1.0);
         }
-        if self.earnings_displayed == u32::MAX {
-            self.earnings_displayed = earnings;
-        } else {
-            self.earnings_displayed = earnings;
-        }
+        self.earnings_displayed = earnings;
         if complete {
             if self.completion_timer.is_none() && !self.completion_pending {
                 self.completion_pending = true;
@@ -127,18 +140,17 @@ impl HudState {
         if let Some(timer) = &mut self.completion_timer {
             *timer = (*timer - dt).max(0.0);
         }
-        let above = self.displayed >= ALARM_THRESHOLD;
-        self.alarm_was_above = above;
+        // Keep the current beat continuous as the displayed rate changes.
+        self.beat_time = (self.beat_time + dt).rem_euclid(self.period());
+        cues.alarm = previous < ALARM_THRESHOLD && self.displayed >= ALARM_THRESHOLD;
+        cues
     }
 
-    pub fn show(
-        &mut self,
-        ctx: &egui::Context,
-        _stress: u8,
-        _earnings: u32,
-        complete: bool,
-        patient_count: usize,
-    ) {
+    fn period(&self) -> f32 {
+        1.0 - 0.005 * self.displayed
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, complete: bool, patient_count: usize) {
         self.ensure_textures(ctx);
         let screen = ctx.content_rect();
         let scale = (screen.width() / 1920.0).min(screen.height() / 1080.0);
@@ -248,39 +260,63 @@ impl HudState {
         }
         let scale = meter.width() / METER_WIDTH;
         let amplitude = (10.0 + 0.4 * self.displayed) * scale;
-        let period = (1.0 - 0.005 * self.displayed).max(0.1);
-        let phase = (self.time / period).fract();
-        let beat = 49.0 * scale;
+        let phase = self.beat_time / self.period();
         let origin = Pos2::new(meter.min.x + 20.0 * scale, meter.min.y + 67.0 * scale);
         let color = Color32::from_rgba_unmultiplied(54, 230, 122, alpha);
-        let mut points = Vec::new();
-        let mut x = 0.0f32;
-        while x <= 246.0 * scale {
-            let local_x = x / scale;
-            let cycle = (local_x / 49.0 - phase).floor();
-            let beat_start = (cycle + phase) * 49.0;
-            let mut y = 0.0f32;
-            for pair in WAVEFORM.windows(2) {
-                let (a, b) = (pair[0], pair[1]);
-                let start = beat_start + a.0 * 49.0;
-                let end = beat_start + b.0 * 49.0;
-                if local_x >= start && local_x <= end && end > start {
-                    let fraction = (local_x - start) / (end - start);
-                    y = a.1 + (b.1 - a.1) * fraction;
-                    break;
+        let mut points = Vec::with_capacity(6 * WAVEFORM.len());
+        // Clip the original line segments rather than resampling the peaks.
+        for cycle in -1..5 {
+            let start = (cycle as f32 + phase) * 49.0;
+            for segment in WAVEFORM.windows(2) {
+                let (a, b) = (segment[0], segment[1]);
+                let x0 = start + a.0 * 49.0;
+                let x1 = start + b.0 * 49.0;
+                if x1 <= 0.0 || x0 >= 245.0 {
+                    continue;
                 }
+                let point = |x: f32| {
+                    let y = a.1 + (b.1 - a.1) * ((x - x0) / (x1 - x0));
+                    Pos2::new(origin.x + x * scale, origin.y + y * amplitude)
+                };
+                if points.is_empty() {
+                    points.push(point(x0.max(0.0)));
+                }
+                points.push(point(x1.min(245.0)));
             }
-            points.push(Pos2::new(origin.x + x, origin.y - y * amplitude));
-            x += 2.0 * scale;
         }
-        if points.len() > 1 {
-            painter.add(egui::Shape::line(
-                points,
-                egui::Stroke::new(1.6 * scale, color),
-            ));
-        }
-        let _ = beat;
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(2.0 * scale, color),
+        ));
     }
+}
+
+pub fn travel_hint(ctx: &egui::Context, text: &str) {
+    let screen = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        egui::Id::new("travel_hint"),
+    ));
+    let scale = (screen.width() / 1920.0).min(screen.height() / 1080.0);
+    if scale <= 0.0 {
+        return;
+    }
+    let position = screen.left_bottom() + Vec2::new(28.0, -22.0) * scale;
+    let font = FontId::proportional(18.0 * scale);
+    painter.text(
+        position + Vec2::splat(1.0),
+        Align2::LEFT_BOTTOM,
+        text,
+        font.clone(),
+        Color32::BLACK,
+    );
+    painter.text(
+        position,
+        Align2::LEFT_BOTTOM,
+        text,
+        font,
+        Color32::from_rgb(232, 242, 240),
+    );
 }
 
 fn uv() -> Rect {
@@ -296,4 +332,30 @@ fn grouped_amount(amount: u32) -> String {
         formatted.push_str(&digits[offset..offset + 3]);
     }
     formatted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stress_cues_follow_the_animated_meter_and_respect_cooldown() {
+        let mut hud = HudState::new(".");
+        let step = |hud: &mut HudState, dt, value| hud.update(dt, value, 0, false);
+        let initial = step(&mut hud, 0.1, 95);
+        assert_eq!(initial.change, Some("stress/audio/stress_up.ogg"));
+        assert!(!initial.alarm);
+        assert_eq!(step(&mut hud, 0.1, 100).change, None);
+        assert!(!step(&mut hud, 0.9, 100).alarm);
+        assert!(step(&mut hud, 0.4, 100).alarm);
+        assert!(!step(&mut hud, 0.6, 100).alarm);
+        assert_eq!(
+            step(&mut hud, 1.6, 0).change,
+            Some("stress/audio/stress_down.ogg")
+        );
+        assert!(step(&mut hud, 1.6, 80).alarm);
+        hud.reset();
+        assert!(!hud.stress_revealed);
+        assert!(!step(&mut hud, 1.0, 0).alarm);
+    }
 }

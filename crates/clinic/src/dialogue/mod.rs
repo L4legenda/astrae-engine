@@ -4,7 +4,6 @@ pub mod graph;
 pub mod runtime;
 pub mod view;
 
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -27,6 +26,9 @@ impl DialogueLibrary {
     }
 
     pub fn load(&mut self, id: &str) -> Result<Arc<DialogueData>> {
+        if let Some(data) = self.cache.get(id) {
+            return Ok(Arc::clone(data));
+        }
         let path = if id.ends_with(".dialog") || id.ends_with(".json") {
             id.to_owned()
         } else {
@@ -58,8 +60,10 @@ impl DialogueLibrary {
         Ok(data)
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
+    pub fn preload(&mut self, id: &str, asset: &str) -> Result<()> {
+        let data = self.load(asset)?;
+        self.cache.insert(id.to_owned(), data);
+        Ok(())
     }
 }
 

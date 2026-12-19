@@ -7,7 +7,7 @@ use std::{
 use anyhow::Result;
 use astrae_assets::{
     Assets, MaterialId, MeshId, SceneLighting,
-    lighting::{LightKind, Lighting},
+    lighting::{LightKind, Lighting, WorldLight},
     model::{ModelMesh, ModelMeshId, ModelVertex, PbrMaterial, PbrMaterialId},
 };
 use glam::{Mat4, Vec3};
@@ -277,6 +277,7 @@ impl SceneMaterials {
                 revision: self.revision,
                 palettes: &self.geometry.palettes,
             }),
+            None,
         )
     }
 }
@@ -294,7 +295,12 @@ fn authored_lights(frame: &Frame, lighting: &Lighting) -> Vec<Light> {
             3.,
         ));
     }
-    lights.extend(lighting.lights.iter().map(|world| {
+    lights.extend(lighting.lights.iter().map(Light::from));
+    lights
+}
+
+impl From<&WorldLight> for Light {
+    fn from(world: &WorldLight) -> Self {
         let source = world.light;
         let color = source.color.into();
         let light = match source.kind {
@@ -325,8 +331,7 @@ fn authored_lights(frame: &Frame, lighting: &Lighting) -> Vec<Light> {
         } else {
             light
         }
-    }));
-    lights
+    }
 }
 
 fn lighting_settings(
@@ -378,7 +383,10 @@ fn lighting_settings(
                     environment.ambient_color.map(|channel| {
                         srgb_to_linear(channel) * environment.ambient_brightness * 0.004
                     }),
-                    1.15 * 2.0_f32.powf((environment.exposure_ev100 - 5.65) * 0.5),
+                    (astrae_assets::authoring::native::BEVY_NEUTRAL_EV100
+                        - environment.exposure_ev100)
+                        .clamp(-12.0, 12.0)
+                        .exp2(),
                 )
             });
     let post = PostProcess {

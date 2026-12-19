@@ -1,0 +1,204 @@
+//! GPU geometry shared by the forward, shadow, motion and mirror passes.
+use super::*;
+
+pub(super) struct InstanceBuffers {
+    pub(super) joints: wgpu::Buffer,
+    pub(super) instances: wgpu::Buffer,
+    pub(super) bounds: Vec<Option<MeshBounds>>,
+    records: Vec<InstanceData>,
+    palette: Vec<[[f32; 4]; 4]>,
+}
+
+impl InstanceBuffers {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let joints_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("PBR joint matrices"),
+            size: (JOINT_CAPACITY * size_of::<Mat4>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("PBR instances"),
+            size: (size_of::<InstanceData>() * 256) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            joints: joints_buffer,
+            instances,
+            bounds: Vec::new(),
+            records: Vec::new(),
+            palette: Vec::new(),
+        }
+    }
+
+    pub(super) fn upload(
+        &mut self,
+        gpu: &Gpu,
+        assets: &Assets,
+        objects: &[PbrObject<'_>],
+        geometry: Option<&StaticGeometry<'_>>,
+    ) -> Result<()> {
+        self.records.clear();
+        self.records.reserve(objects.len());
+        let mut joint_data = JointUpload {
+            matrices: std::mem::take(&mut self.palette),
+            previous: None,
+        };
+        joint_data.matrices.clear();
+        self.bounds.clear();
+        self.bounds.reserve(objects.len());
+        for (index, object) in objects.iter().enumerate() {
+            let joints = match geometry {
+                Some(geometry) => geometry.palettes[index].as_deref(),
+                None => object.joints,
+            };
+            self.bounds.push(object_bounds(assets, object, joints));
+            let (joint_base, mut flags) = joint_data.push(joints);
+            if object.mirror {
+                flags |= 2;
+            }
+            if object.outline_only {
+                flags |= 4;
+            }
+            if object.billboards {
+                flags |= 8;
+            }
+            let (indent, indent_normal) = indent_slots(object.indent);
+            self.records.push(InstanceData {
+                model: object.transform.to_cols_array_2d(),
+                joint_base,
+                flags,
+                glow: object.glow,
+                indent,
+                indent_normal,
+                opacity_and_paper: object
+                    .paper_motion
+                    .map_or([object.opacity, 0.0, 0.0], |motion| {
+                        [object.opacity, motion.elapsed_seconds, motion.strength]
+                    }),
+            });
+        }
+        ensure!(
+            joint_data.matrices.len() <= JOINT_CAPACITY,
+            "skinned joints exceed the GPU palette capacity"
+        );
+        if !joint_data.matrices.is_empty() {
+            gpu.queue
+                .write_buffer(&self.joints, 0, bytemuck::cast_slice(&joint_data.matrices));
+        }
+        self.palette = joint_data.matrices;
+        let bytes = bytemuck::cast_slice(&self.records);
+        let needed = bytes.len() as u64;
+        if needed > self.instances.size() {
+            let capacity = needed.next_power_of_two();
+            self.instances = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("PBR instances"),
+                size: capacity,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        if needed > 0 {
+            gpu.queue.write_buffer(&self.instances, 0, bytes);
+        }
+        Ok(())
+    }
+}
+
+fn back_to_front<K>(draws: &mut [(K, u32)], depth: impl Fn(usize) -> f32) {
+    draws.sort_by(|a, b| depth(b.1 as usize).total_cmp(&depth(a.1 as usize)));
+}
+
+impl PbrRenderer {
+    pub(super) fn draw_objects(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frame: &PbrFrame<'_>,
+        buffers: &InstanceBuffers,
+        visible: &[bool],
+        pipelines: &Pipelines,
+    ) {
+        let mut bound_mesh = None;
+        let mut bound_material = None;
+        // Keep discard out of the ordinary opaque pass. On tile-based GPUs this
+        // lets the hardware remove occluded fragments before the lighting loop.
+        let opaque = if frame.clip_plane == [0.0, 0.0, 0.0, 1.0] {
+            &pipelines.opaque
+        } else {
+            &pipelines.mask
+        };
+        let mut stages = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for (index, object) in frame.objects.iter().enumerate() {
+            if !visible[index] || object.outline_only {
+                continue;
+            }
+            let Some(material) = self.materials.get(&object.material) else {
+                continue;
+            };
+            let stage = match material.alpha_mode_at(object.opacity) {
+                AlphaMode::Opaque => 0,
+                AlphaMode::Mask => 1,
+                AlphaMode::Blend => 2,
+                AlphaMode::Add => 3,
+            };
+            stages[stage].push(((object.mesh, object.material), index as u32));
+        }
+        // Stable ordering preserves authored layers on coplanar surfaces.
+        // Use each camera's depth, including orthographic and reflected views.
+        back_to_front(&mut stages[2], |index| {
+            let center = buffers.bounds[index].map_or_else(
+                || frame.objects[index].transform.w_axis.truncate(),
+                |b| (b.min + b.max) * 0.5,
+            );
+            frame.view_projection.project_point3(center).z
+        });
+        for (draws, (pipelines, merge)) in stages.into_iter().zip([
+            (opaque, true),
+            (&pipelines.mask, true),
+            (&pipelines.blend, false),
+            (&pipelines.additive, false),
+        ]) {
+            let mut bound_variant = None;
+            let mut draws = draws.into_iter().peekable();
+            while let Some(((mesh_id, material_id), instances)) =
+                next_instance_run(&mut draws, merge)
+            {
+                let Some(mesh) = self.meshes.get(&mesh_id) else {
+                    continue;
+                };
+                let material = &self.materials[&material_id];
+                let variant = usize::from(material.double_sided);
+                if bound_variant != Some(variant) {
+                    pass.set_pipeline(&pipelines[variant]);
+                    bound_variant = Some(variant);
+                }
+                if bound_mesh != Some(mesh_id) {
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_mesh = Some(mesh_id);
+                }
+                if bound_material != Some(material_id) {
+                    pass.set_bind_group(1, &material.bind_group, &[]);
+                    bound_material = Some(material_id);
+                }
+                pass.draw_indexed(0..mesh.index_count, 0, instances);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translucent_objects_follow_the_camera_and_keep_equal_depth_order() {
+        let mut draws = [("front", 0), ("back", 1), ("label", 2), ("liquid", 3)];
+        let depths = [0.1, 0.8, 0.1, 0.6];
+        back_to_front(&mut draws, |i| depths[i]);
+        assert_eq!(draws.map(|d| d.0), ["back", "liquid", "front", "label"]);
+        back_to_front(&mut draws, |i| 1.0 - depths[i]);
+        assert_eq!(draws.map(|d| d.0), ["front", "label", "liquid", "back"]);
+    }
+}

@@ -6,10 +6,10 @@ use std::path::Path;
 
 use egui::text::LayoutJob;
 use egui::{
-    Color32, FontId, Label, Response, RichText, TextFormat, TextureHandle, TextureOptions, Ui, Vec2,
+    Color32, FontId, Label, Response, RichText, TextFormat, TextureHandle, TextureOptions, Ui,
 };
 
-use super::runtime::{DialogueAction, DialoguePhase, DialogueState, text_runs};
+use super::runtime::{DialogueAction, DialogueCharacter, DialoguePhase, DialogueState, text_runs};
 
 const WIDTH: f32 = 1920.0;
 const HEIGHT: f32 = 1080.0;
@@ -28,11 +28,47 @@ const DIALOGUE_SOUNDS: [&str; 5] = [
     "dialogue/audio/dialog_select.ogg",
 ];
 
+#[derive(Default)]
+struct PortraitFade {
+    art: Option<DialogueCharacter>,
+    visible: bool,
+    from: f32,
+    elapsed: f32,
+    alpha: f32,
+}
+
+impl PortraitFade {
+    const DURATION: f32 = 0.35;
+
+    fn advance(&mut self, character: Option<&DialogueCharacter>, dt: f32) {
+        let portrait = character.filter(|person| person.portrait.is_some());
+        if self.visible != portrait.is_some() {
+            self.visible = portrait.is_some();
+            self.from = self.alpha;
+            self.elapsed = 0.0;
+        }
+        if let Some(art) = portrait
+            && self.art.as_ref() != Some(art)
+        {
+            self.art = Some(art.clone());
+        }
+        self.elapsed = (self.elapsed + dt).min(Self::DURATION);
+        let t = self.elapsed / Self::DURATION;
+        self.alpha = if self.visible {
+            1.0 - (1.0 - self.from) * (1.0 - t).powi(3)
+        } else {
+            self.from * (1.0 - t * t)
+        };
+    }
+}
+
 pub struct DialogueView {
     root: std::path::PathBuf,
     background: Option<TextureHandle>,
-    frame: Option<TextureHandle>,
+    fade: PortraitFade,
     portraits: HashMap<String, TextureHandle>,
+    hovered: Option<egui::Id>,
+    pub hover_started: bool,
 }
 
 impl DialogueView {
@@ -40,8 +76,10 @@ impl DialogueView {
         Self {
             root: root.to_path_buf(),
             background: None,
-            frame: None,
+            fade: PortraitFade::default(),
             portraits: HashMap::new(),
+            hovered: None,
+            hover_started: false,
         }
     }
 
@@ -54,18 +92,97 @@ impl DialogueView {
         if self.background.is_none() {
             self.background = self.texture(ctx, "dialogue/art/background.png");
         }
-        if self.frame.is_none() {
-            self.frame = self.texture(ctx, "dialogue/art/frame.png");
+        if let Some(art) = &self.fade.art {
+            for path in [
+                art.portrait.as_deref(),
+                Some(art.frame.as_deref().unwrap_or("dialogue/art/frame.png")),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if !self.portraits.contains_key(path)
+                    && let Some(texture) = self.texture(ctx, path)
+                {
+                    self.portraits.insert(path.to_owned(), texture);
+                }
+            }
         }
     }
 
-    fn portrait(&mut self, ctx: &egui::Context, path: &str) -> Option<TextureHandle> {
-        if let Some(texture) = self.portraits.get(path) {
-            return Some(texture.clone());
+    // Run with the simulation clock, including headless and fixed-step play.
+    pub fn advance(&mut self, state: &DialogueState, dt: f32) {
+        if state.is_active() {
+            self.fade.advance(state.current_character(), dt);
+        } else if self.fade.art.is_some() {
+            self.fade = PortraitFade::default();
         }
-        let texture = self.texture(ctx, path)?;
-        self.portraits.insert(path.to_owned(), texture.clone());
-        Some(texture)
+    }
+
+    fn draw_portrait(&self, painter: &egui::Painter, origin: egui::Pos2, scale: f32) {
+        let Some(art) = &self.fade.art else {
+            return;
+        };
+        let alpha = self.fade.alpha;
+        if alpha <= 0.001 {
+            return;
+        }
+        let Some(picture) = art
+            .portrait
+            .as_ref()
+            .and_then(|path| self.portraits.get(path))
+        else {
+            return;
+        };
+        let frame = self
+            .portraits
+            .get(art.frame.as_deref().unwrap_or("dialogue/art/frame.png"));
+        let native = frame.map_or(egui::vec2(247.0, 395.0), TextureHandle::size_vec2);
+        let [w, h] = art.frame_size;
+        let size = if w > 0.0 && h > 0.0 {
+            egui::vec2(w, h)
+        } else {
+            native
+        };
+        let lift = if art.appear_lift > 0.0 {
+            art.appear_lift
+        } else {
+            12.0
+        };
+        let top = size.y * 0.5 + lift * (1.0 - self.fade.elapsed / PortraitFade::DURATION);
+        let bounds = egui::Rect::from_min_size(
+            origin + egui::vec2(PANEL_LEFT - 246.0, top) * scale,
+            size * scale,
+        );
+        let factor = bounds.size() / native;
+        let [left, top, right, bottom] = art.frame_insets;
+        let image_rect = egui::Rect::from_min_max(
+            bounds.min + egui::vec2(left, top) * factor,
+            bounds.max - egui::vec2(right, bottom) * factor,
+        );
+        if image_rect.is_positive() {
+            let mut tint = art.tint;
+            tint[3] *= alpha;
+            painter.image(
+                picture.id(),
+                image_rect,
+                centered_crop(picture.size_vec2(), image_rect.size()),
+                tint_color(tint),
+            );
+            painter.rect_stroke(
+                image_rect.shrink(2.0 * scale),
+                0.0,
+                egui::Stroke::new(scale, tint_color([0.219, 0.741, 0.694, 0.298 * alpha])),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if let Some(frame) = frame {
+            painter.image(
+                frame.id(),
+                bounds,
+                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                Color32::from_white_alpha((255.0 * alpha) as u8),
+            );
+        }
     }
 
     /// Draw the dialogue overlay and return the actions generated by the UI.
@@ -75,6 +192,8 @@ impl DialogueView {
         state: &DialogueState,
         actions: &mut Vec<DialogueAction>,
     ) {
+        let previous = self.hovered.take();
+        self.hover_started = false;
         if !state.is_active() {
             return;
         }
@@ -114,53 +233,12 @@ impl DialogueView {
                     );
                 }
 
-                // Portrait to the left of the panel.
-                if let Some(character) = state.current_character() {
-                    if let Some(portrait) = character.portrait.as_deref() {
-                        if let Some(texture) = self.portrait(ctx, portrait) {
-                            let width = if character.frame_size[0] > 0.0 {
-                                character.frame_size[0]
-                            } else {
-                                266.0
-                            };
-                            let height = if character.frame_size[1] > 0.0 {
-                                character.frame_size[1]
-                            } else {
-                                425.0
-                            };
-                            let portrait_rect = rect(
-                                PANEL_LEFT - 246.0,
-                                HEIGHT - height - 40.0 - character.appear_lift,
-                                PANEL_LEFT - 246.0 + width,
-                                HEIGHT - 40.0 - character.appear_lift,
-                            );
-                            panel_wide_image(&painter, texture.id(), portrait_rect, character.tint);
-                            if let Some(frame) = &self.frame {
-                                let frame_size = 266.0f32.max(width);
-                                let frame_rect = rect(
-                                    PANEL_LEFT - 246.0 + (width - frame_size) * 0.5,
-                                    HEIGHT - 425.0 - 40.0 - character.appear_lift,
-                                    PANEL_LEFT - 246.0 + (width - frame_size) * 0.5 + frame_size,
-                                    HEIGHT - 40.0 - character.appear_lift,
-                                );
-                                painter.image(
-                                    frame.id(),
-                                    frame_rect,
-                                    egui::Rect::from_min_max(
-                                        egui::pos2(0.0, 0.0),
-                                        egui::pos2(1.0, 1.0),
-                                    ),
-                                    Color32::WHITE,
-                                );
-                            }
-                        }
-                    }
-                }
+                self.draw_portrait(&painter, offset, scale);
 
                 // Transcript panel.
                 let transcript = rect(PANEL_LEFT + 58.0, 96.0, PANEL_RIGHT - 55.0, HEIGHT - 38.0);
                 let font_size = 18.0 * scale;
-                ui.allocate_ui_at_rect(transcript, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(transcript), |ui| {
                     ui.set_width(transcript.width());
                     ui.set_height(transcript.height());
                     egui::ScrollArea::vertical()
@@ -201,14 +279,22 @@ impl DialogueView {
                                     ui.spacing_mut().item_spacing.y = 4.0 * scale;
                                     if phase == DialoguePhase::Continue {
                                         let caption = format!("1. —  {}", state.continue_caption());
-                                        if response_button(ui, &caption, scale).clicked() {
+                                        let response = response_button(ui, &caption, scale);
+                                        if response.hovered() {
+                                            self.hovered = Some(response.id);
+                                        }
+                                        if response.clicked() {
                                             actions.push(DialogueAction::Advance);
                                         }
                                     } else {
                                         for (index, choice) in state.choices().iter().enumerate() {
                                             let caption =
                                                 format!("{}. —  {}", index + 1, choice.text);
-                                            if response_button(ui, &caption, scale).clicked() {
+                                            let response = response_button(ui, &caption, scale);
+                                            if response.hovered() {
+                                                self.hovered = Some(response.id);
+                                            }
+                                            if response.clicked() {
                                                 actions.push(DialogueAction::Choose(index));
                                             }
                                         }
@@ -218,6 +304,7 @@ impl DialogueView {
                         });
                 });
             });
+        self.hover_started = self.hovered.is_some() && self.hovered != previous;
     }
 }
 
@@ -352,35 +439,40 @@ fn current_job(
     job
 }
 
-fn panel_wide_image(
-    painter: &egui::Painter,
-    texture: egui::TextureId,
-    rect: egui::Rect,
-    tint: [f32; 4],
-) {
-    let color = Color32::from_rgba_unmultiplied(
-        (tint[0].clamp(0.0, 1.0) * 255.0) as u8,
-        (tint[1].clamp(0.0, 1.0) * 255.0) as u8,
-        (tint[2].clamp(0.0, 1.0) * 255.0) as u8,
-        (tint[3].clamp(0.0, 1.0) * 255.0) as u8,
-    );
-    painter.image(
-        texture,
-        rect,
-        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-        color,
-    );
+fn centered_crop(image: egui::Vec2, target: egui::Vec2) -> egui::Rect {
+    let ratio = target / image;
+    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), ratio / ratio.x.max(ratio.y))
 }
 
-// Kept for compatibility with the original view's fixed stage sizing.
-pub const fn stage_size() -> Vec2 {
-    Vec2::new(WIDTH, HEIGHT)
+fn tint_color(tint: [f32; 4]) -> Color32 {
+    let [r, g, b, a] = tint.map(|channel| (channel.clamp(0.0, 1.0) * 255.0) as u8);
+    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
+
+    #[test]
+    fn portrait_crops_without_stretching_and_fades_even_when_interrupted() {
+        let uv = centered_crop(egui::vec2(100.0, 100.0), egui::vec2(40.0, 80.0));
+        assert_eq!(uv.min, egui::pos2(0.25, 0.0));
+        assert_eq!(uv.max, egui::pos2(0.75, 1.0));
+        let character = DialogueCharacter {
+            portrait: Some("dialogue/art/stress.png".into()),
+            ..Default::default()
+        };
+        let mut fade = PortraitFade::default();
+        fade.advance(Some(&character), 0.175);
+        assert!((fade.alpha - 0.875).abs() < 0.001);
+        fade.advance(None, 0.175);
+        assert!(fade.art.is_some() && (fade.alpha - 0.65625).abs() < 0.001);
+        fade.advance(Some(&character), 0.35);
+        assert_eq!(fade.alpha, 1.0);
+        fade.advance(None, 0.35);
+        assert_eq!(fade.alpha, 0.0);
+    }
 
     #[test]
     fn choice_geometry_stays_fixed_on_hover_and_click() {
@@ -465,7 +557,7 @@ mod tests {
         let context = egui::Context::default();
         let mut frame = |events| {
             let mut actions = Vec::new();
-            let output = context.run(
+            let output = context.run_ui(
                 RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -474,7 +566,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| view.show(ctx, &state, &mut actions),
+                |ui| view.show(ui.ctx(), &state, &mut actions),
             );
             (output, actions)
         };

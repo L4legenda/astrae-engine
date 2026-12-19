@@ -1,6 +1,6 @@
 //! Animated, standalone fabric sample from the Bevy project.
 
-use std::{f32::consts::FRAC_PI_2, path::Path};
+use std::f32::consts::FRAC_PI_2;
 
 use anyhow::Result;
 use astrae_assets::{
@@ -91,13 +91,6 @@ impl Swatch {
             },
         )
     }
-}
-
-pub fn screenshot(time: f32, size: [u32; 2], path: &Path) -> Result<()> {
-    let fabric = Swatch::new(time);
-    crate::capture_scene(size, path, |gpu, renderer, encoder, target| {
-        fabric.render(gpu, renderer, encoder, target, size)
-    })
 }
 
 fn mesh() -> ModelMesh {

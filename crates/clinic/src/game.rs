@@ -3,7 +3,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use astrae_assets::Assets;
@@ -16,17 +15,16 @@ use crate::character::{Character, ROBE_ASSET};
 use crate::dialogue::DialogueLibrary;
 use crate::dialogue::runtime::{DialogueAction, DialogueEvent, DialoguePhase, DialogueState};
 use crate::dialogue::view::DialogueView;
-use crate::examination::{BREATHING_NORMAL, BREATHING_RAPID, ExamMode, Examination};
+use crate::examination::{ExamMode, Examination};
 use crate::handbook::Handbook;
 use crate::hologram::{HoloMarkers, MarkerState};
 use crate::hud::HudState;
 use crate::injection::Injection;
 use crate::locations::{
     CORRIDOR_ARRIVAL, CORRIDOR_ARRIVAL_YAW, Location, LocationHover, TOILET_ARRIVAL,
-    TOILET_ARRIVAL_YAW, TravelCamera,
+    TOILET_ARRIVAL_YAW,
 };
 use crate::menu::{self, MenuActions};
-use crate::navigation::RoomNav;
 use crate::office::{HOVER_GLOW, Hover, Office, PLAYER_SCALE, Patients, SPAWN, SPAWN_YAW, Stress};
 use crate::paper::PaperAction;
 use crate::rooms::Room;
@@ -39,6 +37,8 @@ pub struct Input {
     pub mouse_position: Option<Vec2>,
     pub left: bool,
     pub left_pressed: bool,
+    pub left_clicked: bool,
+    pub right_clicked: bool,
     pub right: bool,
     pub right_pressed: bool,
     pub middle: bool,
@@ -53,9 +53,20 @@ impl Input {
         self.pressed.contains(&key)
     }
 
+    pub fn scroll_steps(&self) -> f32 {
+        self.wheel
+            + if self.wheel_pixels != 0.0 {
+                self.wheel_pixels.signum()
+            } else {
+                0.0
+            }
+    }
+
     pub fn clear_frame(&mut self) {
         self.pressed.clear();
         self.left_pressed = false;
+        self.left_clicked = false;
+        self.right_clicked = false;
         self.right_pressed = false;
         self.mouse_delta = Vec2::ZERO;
         self.wheel = 0.0;
@@ -96,10 +107,8 @@ pub struct FrameInfo {
 pub struct ReflectionInfo {
     pub view_projection: Mat4,
     pub camera_position: Vec3,
+    pub clip_plane: [f32; 4],
 }
-
-/// The two toilet mirrors share this glass plane and face +X.
-pub const MIRROR_GLASS_X: f32 = -2.869;
 
 pub struct Ending {
     pub elapsed: f32,
@@ -124,37 +133,24 @@ impl LoadStage {
             Self::Tools => 0.88,
         }
     }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Level => "Загрузка сцены",
-            Self::Patients => "Пациенты",
-            Self::Player => "Персонаж",
-            Self::Props => "Предметы на столе",
-            Self::Tools => "Инструменты осмотра",
-        }
-    }
 }
 
 enum LoadMessage {
     Stage(LoadStage),
-    Done(Assets, Result<LoadedOffice>),
+    Done(Box<(Assets, Result<LoadedOffice>)>),
 }
 
 struct LoadedOffice {
+    library: DialogueLibrary,
+    location: Option<Location>,
     office: Office,
     examination: Examination,
     holo: Option<HoloMarkers>,
 }
 
-enum RoomLoadMessage {
-    Stage(f32, &'static str),
-    Done(Assets, Result<(Level, RoomNav, TravelCamera)>),
-}
-
 enum PrefetchMessage {
-    Stage(f32, &'static str),
-    Done(Result<(Assets, Level, RoomNav, TravelCamera)>),
+    Stage(f32),
+    Done(Result<Box<(Assets, Level)>>),
 }
 
 enum Prefetch {
@@ -162,11 +158,10 @@ enum Prefetch {
         destination: Room,
         rx: std::sync::mpsc::Receiver<PrefetchMessage>,
         progress: f32,
-        label: &'static str,
     },
     Ready {
         destination: Room,
-        data: Result<(Assets, Level, RoomNav, TravelCamera)>,
+        data: Result<Box<Location>>,
     },
 }
 
@@ -189,12 +184,8 @@ pub struct Game {
     loading_frames: u8,
     loading_stage: LoadStage,
     loading_rx: Option<std::sync::mpsc::Receiver<LoadMessage>>,
-    room_loading: Option<std::sync::mpsc::Receiver<RoomLoadMessage>>,
-    room_destination: Option<Room>,
     prefetch: Option<Prefetch>,
     room_waiting: Option<Room>,
-    room_progress: f32,
-    room_label: &'static str,
     pub fullscreen: bool,
     pub exit_requested: bool,
     pub stress: Stress,
@@ -205,13 +196,15 @@ pub struct Game {
     pub injection: Injection,
     pub audio: Audio,
     voice: Option<AudioHandle>,
+    hover_sound: Option<AudioHandle>,
     time: f32,
+    clipboard_audio: bool,
     clipboard_prev_progress: Option<f32>,
     typing: std::collections::VecDeque<AudioHandle>,
-    alarm_played: bool,
     pending_events: Vec<DialogueEvent>,
     last_error: Option<String>,
-    office_scene: Option<PathBuf>,
+    start_scene: Option<PathBuf>,
+    opening: String,
 }
 
 impl Game {
@@ -251,12 +244,8 @@ impl Game {
             loading_frames: 0,
             loading_stage: LoadStage::Level,
             loading_rx: None,
-            room_loading: None,
-            room_destination: None,
             prefetch: None,
             room_waiting: None,
-            room_progress: 0.0,
-            room_label: "",
             fullscreen: false,
             exit_requested: false,
             stress: Stress::default(),
@@ -266,20 +255,24 @@ impl Game {
             marker: MarkerState::default(),
             injection: Injection::new(),
             voice: None,
+            hover_sound: None,
             time: 0.0,
+            clipboard_audio: std::env::var("ASTRAE_CLIPBOARD_AUDIO").as_deref() == Ok("1"),
             clipboard_prev_progress: None,
             typing: std::collections::VecDeque::new(),
-            alarm_played: false,
             pending_events: Vec::new(),
             last_error: None,
-            office_scene: None,
+            start_scene: None,
+            opening: "intro".to_owned(),
         }
     }
 
-    /// Use an explicit office `.scene` instead of `levels/doctor_office.scene`
-    /// (for example the editor's preview snapshot with unsaved edits).
-    pub fn with_office_scene(mut self, scene: Option<PathBuf>) -> Self {
-        self.office_scene = scene.filter(|path| office_scene_candidate(path));
+    /// Also accepts an editor snapshot with unsaved changes to any of the rooms.
+    pub fn with_start(mut self, scene: Option<PathBuf>, dialogue: Option<String>) -> Self {
+        self.start_scene = scene;
+        if let Some(id) = dialogue {
+            self.opening = id;
+        }
         self
     }
 
@@ -297,7 +290,8 @@ impl Game {
         let mut assets = std::mem::take(&mut self.assets);
         let result = load_office(
             &self.root,
-            self.office_scene.as_deref(),
+            self.start_scene.as_deref(),
+            &self.opening,
             &mut assets,
             &mut |_| {},
         );
@@ -310,7 +304,6 @@ impl Game {
         self.pending_events.clear();
         self.voice = None;
         self.typing.clear();
-        self.alarm_played = false;
         self.stress = Stress::default();
         self.handbook.reset();
         self.injection.close();
@@ -333,14 +326,22 @@ impl Game {
         self.clipboard_prev_progress = None;
         self.prefetch = None;
         self.room_waiting = None;
-        self.room_loading = None;
-        self.room_destination = None;
         self.marker = MarkerState::default();
         match result {
             Ok(loaded) => {
                 self.office = Some(loaded.office);
                 self.examination = loaded.examination;
+                if self.audio.is_available() {
+                    self.examination.prepare_audio(&self.audio);
+                    for path in crate::dialogue::view::dialogue_sfx_paths() {
+                        self.audio.preload(path);
+                    }
+                }
                 self.holo = loaded.holo;
+                self.library = loaded.library;
+                if let Some(location) = loaded.location {
+                    self.enter_location(location);
+                }
                 Ok(())
             }
             Err(error) => {
@@ -356,7 +357,8 @@ impl Game {
     pub(super) fn begin_async_load(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel();
         let root = self.root.clone();
-        let scene = self.office_scene.clone();
+        let scene = self.start_scene.clone();
+        let opening = self.opening.clone();
         let mut assets = std::mem::take(&mut self.assets);
         let worker = std::thread::Builder::new()
             .name("astrae-load".to_owned())
@@ -364,8 +366,9 @@ impl Game {
                 let mut report = |stage: LoadStage| {
                     let _ = tx.send(LoadMessage::Stage(stage));
                 };
-                let result = load_office(&root, scene.as_deref(), &mut assets, &mut report);
-                let _ = tx.send(LoadMessage::Done(assets, result));
+                let result =
+                    load_office(&root, scene.as_deref(), &opening, &mut assets, &mut report);
+                let _ = tx.send(LoadMessage::Done(Box::new((assets, result))));
             });
         match worker {
             Ok(_) => {
@@ -384,8 +387,8 @@ impl Game {
             loop {
                 match rx.try_recv() {
                     Ok(LoadMessage::Stage(stage)) => self.loading_stage = stage,
-                    Ok(LoadMessage::Done(assets, result)) => {
-                        done = Some((assets, result));
+                    Ok(LoadMessage::Done(loaded)) => {
+                        done = Some(*loaded);
                         break;
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -465,13 +468,9 @@ impl Game {
                 .is_some_and(|line| line.id == "diagnose")
     }
 
-    pub fn debug_request_start(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     pub fn debug_sit(&mut self) {
         if let Some(office) = &mut self.office {
-            office.debug_sit(&mut self.assets);
+            office.sit(&self.assets);
         }
     }
 
@@ -488,9 +487,10 @@ impl Game {
         };
         office.player.position = Vec3::new(0.0, 0.0, 0.6);
         office.player.yaw = 0.0;
-        office
-            .player
-            .wear_robe(&mut self.assets, &self.root.join(ROBE_ASSET))?;
+        office.player.wear_robe(
+            &mut self.assets,
+            &crate::asset_paths::file(&self.root, ROBE_ASSET)?,
+        )?;
         office.hide_hanging_robe(&self.assets);
         Ok(())
     }
@@ -510,271 +510,176 @@ impl Game {
     }
 
     fn travel_to(&mut self, destination: Room) -> Result<()> {
-        let (level, nav, camera) = load_room(destination, &self.root, &mut self.assets)?;
-        self.install_room(destination, level, nav, camera)
+        let location = if let Some(ready) = self.take_ready_prefetch(destination) {
+            ready?
+        } else {
+            let level = load_room(destination, &self.root, &mut self.assets)?;
+            prepare_location(&self.root, &mut self.assets, destination, level)?
+        };
+        self.enter_location(location);
+        Ok(())
     }
 
-    fn install_room(
-        &mut self,
-        destination: Room,
-        level: Level,
-        nav: RoomNav,
-        camera: TravelCamera,
-    ) -> Result<()> {
+    fn enter_location(&mut self, mut location: Location) {
+        let destination = location.room;
         let (position, yaw) = match destination {
             Room::Office => (SPAWN, SPAWN_YAW),
+            Room::Corridor if self.room == Room::Toilet => (
+                location
+                    .level
+                    .edits
+                    .anchor("ToiletEntrance", crate::locations::CORRIDOR_WC),
+                CORRIDOR_ARRIVAL_YAW,
+            ),
             Room::Corridor => (CORRIDOR_ARRIVAL, CORRIDOR_ARRIVAL_YAW),
-            Room::Toilet => (TOILET_ARRIVAL, TOILET_ARRIVAL_YAW),
+            Room::Toilet => (
+                location.level.edits.anchor("CorridorExit", TOILET_ARRIVAL),
+                TOILET_ARRIVAL_YAW,
+            ),
         };
         if let Some(office) = &mut self.office {
             office.place_player(position, yaw, &self.assets);
             office.pending_travel = None;
             office.upcoming_travel = None;
         }
-        let mut location = Location::new(destination, level, nav, camera, yaw);
-        location.door_highlight = crate::interaction_outline::DoorHighlight::prepare(
-            &mut self.assets,
-            &location.level,
-            destination,
-        );
-        if destination == Room::Toilet {
-            location.seat_outlines = ["Toilet", "Toilet2"].map(|name| {
-                crate::interaction_outline::for_group(&mut self.assets, &location.level, name)
+        location.reset_entry(yaw);
+        // Only the corridor and WC can be revisited. Keep the other room's
+        // meshes, material IDs and outlines instead of importing them on every crossing.
+        self.prefetch = self
+            .location
+            .replace(location)
+            .map(|previous| Prefetch::Ready {
+                destination: previous.room,
+                data: Ok(Box::new(previous)),
             });
-        }
-        if destination == Room::Corridor {
-            location.add_waiting_visitors(&mut self.assets, &self.root)?;
-        }
-        self.location = Some(location);
         self.handbook.reset();
         self.injection.close();
-        self.examination.hide_tools();
-        self.examination.set_breathing(&self.audio, None);
+        self.examination.clear();
         self.room = destination;
         self.chapter_dialogue_started = false;
         self.ending = None;
+        self.last_error = None;
         self.clipboard_prev_progress = None;
-        self.prefetch = None;
         self.room_waiting = None;
         self.marker = MarkerState::default();
-        Ok(())
     }
 
-    fn begin_room_load(&mut self, destination: Room) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let root = self.root.clone();
-        let scene = self.office_scene.clone();
-        let mut assets = std::mem::take(&mut self.assets);
-        std::thread::Builder::new()
-            .name("astrae-room-load".to_owned())
-            .spawn(move || {
-                let _ = tx.send(RoomLoadMessage::Stage(0.08, "Загрузка комнаты"));
-                let result = (|| -> Result<(Level, RoomNav, TravelCamera)> {
-                    let level = scene::load(&root.join(destination.asset()), &root, &mut assets)?;
-                    let _ = tx.send(RoomLoadMessage::Stage(0.68, "Навигация"));
-                    let nav = RoomNav::new(destination);
-                    let camera = TravelCamera::from_level(destination, &level);
-                    let _ = tx.send(RoomLoadMessage::Stage(0.9, "Подготовка"));
-                    Ok((level, nav, camera))
-                })();
-                let _ = tx.send(RoomLoadMessage::Done(assets, result));
-            })
-            .expect("spawning the room loading thread");
-        self.room_loading = Some(rx);
-        self.room_destination = Some(destination);
-        self.room_progress = 0.05;
-        self.room_label = "Загрузка комнаты";
-    }
-
-    fn poll_room_load(&mut self) {
-        let mut done = None;
-        if let Some(rx) = &self.room_loading {
-            while let Ok(message) = rx.try_recv() {
-                match message {
-                    RoomLoadMessage::Stage(progress, label) => {
-                        self.room_progress = progress;
-                        self.room_label = label;
-                    }
-                    RoomLoadMessage::Done(assets, result) => {
-                        done = Some((assets, result));
-                        break;
-                    }
-                }
-            }
+    pub fn load_progress(&self) -> Option<f32> {
+        if self.pending_start {
+            return Some(0.0);
         }
-        let Some((assets, result)) = done else {
-            return;
-        };
-        self.room_loading = None;
-        self.assets = assets;
-        let destination = self.room_destination.take().unwrap_or(Room::Corridor);
-        match result {
-            Ok((level, nav, camera)) => {
-                if let Err(error) = self.install_room(destination, level, nav, camera) {
-                    self.last_error = Some(format!("Couldn't enter {destination:?}: {error:#}"));
-                }
-            }
-            Err(error) => {
-                self.last_error = Some(format!("Couldn't enter {destination:?}: {error:#}"));
-            }
+        if self.loading_rx.is_some() {
+            return Some(self.loading_stage.progress());
         }
+        self.room_waiting.map(|_| match &self.prefetch {
+            Some(Prefetch::Loading { progress, .. }) => *progress,
+            Some(Prefetch::Ready { .. }) => 0.98,
+            None => 0.0,
+        })
     }
 
-    fn prefetch_progress(&self) -> Option<(&'static str, f32)> {
-        match &self.prefetch {
-            Some(Prefetch::Loading {
-                progress, label, ..
-            }) => Some((*label, *progress)),
-            Some(Prefetch::Ready { .. }) => Some(("Подготовка", 0.98)),
-            None => None,
-        }
-    }
-
-    /// Start loading `destination` in the background into a separate asset
-    /// store while the current room keeps rendering. The result is merged
-    /// into [`Self::assets`] only when the player actually enters the room.
+    /// Load into a separate store so cancellation or a failed import leaves
+    /// the current room fully usable, even when the worker disconnects.
     fn begin_prefetch(&mut self, destination: Room) {
-        let already = matches!(
+        if matches!(
             &self.prefetch,
-            Some(Prefetch::Loading { destination: d, .. })
-                | Some(Prefetch::Ready { destination: d, .. })
+            Some(Prefetch::Loading { destination: d, .. } | Prefetch::Ready { destination: d, .. })
                 if *d == destination
-        );
-        if already {
+        ) {
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let root = self.root.clone();
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("astrae-room-prefetch".to_owned())
             .spawn(move || {
-                let _ = tx.send(PrefetchMessage::Stage(0.08, "Загрузка комнаты"));
-                let result = (|| -> Result<(Assets, Level, RoomNav, TravelCamera)> {
+                let _ = tx.send(PrefetchMessage::Stage(0.08));
+                let result = (|| {
                     let mut assets = Assets::default();
-                    let level = scene::load(&root.join(destination.asset()), &root, &mut assets)?;
-                    if destination == Room::Corridor {
-                        // Warm the waiting-visitors model so the final install
-                        // does not touch the disk while the player walks in.
-                        let _ = assets.load_model(&root.join("scenes/npc/waiting_visitors.glb"));
-                    }
-                    let _ = tx.send(PrefetchMessage::Stage(0.68, "Навигация"));
-                    let nav = RoomNav::new(destination);
-                    let camera = TravelCamera::from_level(destination, &level);
-                    let _ = tx.send(PrefetchMessage::Stage(0.9, "Подготовка"));
-                    Ok((assets, level, nav, camera))
+                    let level = load_room(destination, &root, &mut assets)?;
+                    let _ = tx.send(PrefetchMessage::Stage(0.9));
+                    Ok(Box::new((assets, level)))
                 })();
                 let _ = tx.send(PrefetchMessage::Done(result));
-            })
-            .expect("spawning the room prefetch thread");
-        self.prefetch = Some(Prefetch::Loading {
-            destination,
-            rx,
-            progress: 0.06,
-            label: "Загрузка комнаты",
+            });
+        self.prefetch = Some(match worker {
+            Ok(_) => Prefetch::Loading {
+                destination,
+                rx,
+                progress: 0.06,
+            },
+            Err(error) => Prefetch::Ready {
+                destination,
+                data: Err(error.into()),
+            },
         });
     }
 
     fn poll_prefetch(&mut self) {
-        let mut ready = None;
-        if let Some(Prefetch::Loading {
+        let Some(Prefetch::Loading {
+            destination,
             rx,
             progress,
-            label,
-            ..
         }) = &mut self.prefetch
-        {
-            while let Ok(message) = rx.try_recv() {
-                match message {
-                    PrefetchMessage::Stage(value, text) => {
-                        *progress = value;
-                        *label = text;
-                    }
-                    PrefetchMessage::Done(result) => {
-                        ready = Some(result);
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(result) = ready {
-            let destination = match self.prefetch.as_ref() {
-                Some(Prefetch::Loading { destination, .. }) => *destination,
-                _ => Room::Corridor,
-            };
-            self.prefetch = Some(Prefetch::Ready {
-                destination,
-                data: result,
-            });
-        }
-    }
-
-    fn take_ready_prefetch(
-        &mut self,
-    ) -> Option<Result<(Room, Assets, Level, RoomNav, TravelCamera)>> {
-        if !matches!(self.prefetch, Some(Prefetch::Ready { .. })) {
-            return None;
-        }
-        let Some(Prefetch::Ready { destination, data }) = self.prefetch.take() else {
-            return None;
+        else {
+            return;
         };
-        Some(data.map(|(assets, level, nav, camera)| (destination, assets, level, nav, camera)))
-    }
-
-    fn install_preloaded(
-        &mut self,
-        destination: Room,
-        assets: Assets,
-        mut level: Level,
-        nav: RoomNav,
-        camera: TravelCamera,
-    ) {
-        let offsets = self.assets.append(assets);
-        level.remap(offsets);
-        if let Err(error) = self.install_room(destination, level, nav, camera) {
-            self.last_error = Some(format!("Couldn't enter {destination:?}: {error:#}"));
-        }
-    }
-
-    /// Called when the player reaches a door. Uses a matching preloaded room
-    /// immediately, waits for an in-flight prefetch, or falls back to the
-    /// blocking loader.
-    fn request_room(&mut self, destination: Room) {
-        if let Some(result) = self.take_ready_prefetch() {
-            match result {
-                Ok((preloaded, assets, level, nav, camera)) if preloaded == destination => {
-                    self.install_preloaded(destination, assets, level, nav, camera);
-                }
-                Ok(_) => {
-                    self.prefetch = None;
-                    self.begin_room_load(destination);
-                }
-                Err(error) => {
-                    self.last_error = Some(format!("Couldn't enter {destination:?}: {error:#}"));
+        let destination = *destination;
+        let loaded = loop {
+            match rx.try_recv() {
+                Ok(PrefetchMessage::Stage(value)) => *progress = value,
+                Ok(PrefetchMessage::Done(result)) => break result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    break Err(anyhow::anyhow!("Фоновая загрузка комнаты прервалась"));
                 }
             }
-            return;
+        };
+        let data = loaded.and_then(|loaded| {
+            let (assets, mut level) = *loaded;
+            level.remap(self.assets.append(assets));
+            prepare_location(&self.root, &mut self.assets, destination, level).map(Box::new)
+        });
+        self.prefetch = Some(Prefetch::Ready { destination, data });
+    }
+
+    fn take_ready_prefetch(&mut self, room: Room) -> Option<Result<Location>> {
+        if matches!(&self.prefetch, Some(Prefetch::Ready { destination, .. }) if *destination == room)
+            && let Some(Prefetch::Ready { data, .. }) = self.prefetch.take()
+        {
+            return Some(data.map(|location| *location));
         }
-        let loading = matches!(
-            &self.prefetch,
-            Some(Prefetch::Loading { destination: d, .. }) if *d == destination
-        );
-        if loading {
+        None
+    }
+
+    fn request_room(&mut self, destination: Room) {
+        self.begin_prefetch(destination);
+        let Some(result) = self.take_ready_prefetch(destination) else {
             self.room_waiting = Some(destination);
-            self.room_progress = self.prefetch_progress().map_or(0.05, |(_, p)| p);
-            self.room_label = self
-                .prefetch_progress()
-                .map_or("Загрузка комнаты", |(label, _)| label);
             return;
+        };
+        self.room_waiting = None;
+        match result {
+            Ok(location) => self.enter_location(location),
+            Err(error) => {
+                self.last_error = Some(format!(
+                    "Не удалось открыть локацию «{}» — {error:#}",
+                    destination.title()
+                ));
+            }
         }
-        self.prefetch = None;
-        self.begin_room_load(destination);
     }
 
     fn start_dialogue(&mut self, id: &str, events: &mut Vec<DialogueEvent>) -> Result<()> {
         if self.dialogue.is_active() {
             return Ok(());
         }
-        let data: Arc<_> = self.library.load(id)?;
+        let data = self.library.load(id).inspect_err(|error| {
+            events.push(DialogueEvent::Failed {
+                id: id.to_owned(),
+                error: format!("{error:#}"),
+            });
+        })?;
         self.dialogue.apply(
             DialogueAction::Start {
                 id: id.to_owned(),
@@ -788,6 +693,16 @@ impl Game {
     pub fn update(&mut self, dt: f32, input: &Input) {
         if self.exit_requested {
             return;
+        }
+        if input.pressed(KeyCode::F6) {
+            let level = if let Some(location) = &mut self.location {
+                Some(&mut location.level)
+            } else {
+                self.office.as_mut().map(|office| &mut office.level)
+            };
+            if let Some(level) = level {
+                level.toggle_ambient_occlusion();
+            }
         }
         let desk_captured_input = self.uses_paper() || self.injection.is_open();
         self.time += dt;
@@ -803,36 +718,22 @@ impl Game {
                 self.handbook.close();
             } else if self.handbook.is_closing() {
                 // Swallow Escape while the book closes back onto the desk.
-            } else if self.dialogue.is_active() {
-                let mut events = Vec::new();
-                self.dialogue.apply(DialogueAction::Close, &mut events);
-                self.pending_events.extend(events);
-            } else if self.screen == Screen::Office {
+            } else if self.uses_paper() {
+                self.close_dialogue();
+            } else if !self.dialogue.is_active()
+                && self.screen == Screen::Office
+                && !self
+                    .office
+                    .as_mut()
+                    .is_some_and(|office| office.cancel_pill_drag(&self.assets))
+            {
                 self.exit_requested = true;
+                return;
             }
         }
         self.poll_prefetch();
         if let Some(destination) = self.room_waiting {
-            if let Some(result) = self.take_ready_prefetch() {
-                self.room_waiting = None;
-                match result {
-                    Ok((preloaded, assets, level, nav, camera)) if preloaded == destination => {
-                        self.install_preloaded(destination, assets, level, nav, camera);
-                    }
-                    Ok(_) => self.begin_room_load(destination),
-                    Err(error) => {
-                        self.last_error =
-                            Some(format!("Couldn't enter {destination:?}: {error:#}"));
-                    }
-                }
-            } else if let Some((label, progress)) = self.prefetch_progress() {
-                self.room_label = label;
-                self.room_progress = progress;
-            }
-            return;
-        }
-        if self.room_loading.is_some() {
-            self.poll_room_load();
+            self.request_room(destination);
             return;
         }
         if self.pending_start {
@@ -856,7 +757,6 @@ impl Game {
         if self.injection.is_open() && input.pressed(KeyCode::KeyR) {
             self.injection.reset();
         }
-        let stress_before = self.stress.percent();
         let mut events = std::mem::take(&mut self.pending_events);
         if self.dialogue.is_active() {
             self.dialogue_keyboard(input, &mut events);
@@ -904,8 +804,7 @@ impl Game {
             let mut book_side = None;
             if let Some(office) = &mut self.office {
                 office.handle_events(&events, &mut self.stress);
-                office.handbook_open = self.handbook.is_visible();
-                office.book_fractions = self.handbook.fractions();
+                office.sync_handbook(&self.handbook, &mut self.assets);
                 office.report_paper = paper;
                 office.filling = self.injection.is_open();
                 let dialogue_busy = desk_captured_input
@@ -974,8 +873,8 @@ impl Game {
             self.pending_events = fresh;
             let upcoming = self
                 .office
-                .as_ref()
-                .and_then(|office| office.upcoming_travel);
+                .as_mut()
+                .and_then(|office| office.upcoming_travel.take());
             if let Some(destination) = upcoming {
                 self.begin_prefetch(destination);
             }
@@ -987,7 +886,7 @@ impl Game {
                 self.request_room(destination);
             }
         } else {
-            self.examination.set_breathing(&self.audio, None);
+            self.examination.stop_listening();
             let dialogue_busy = self.dialogue.is_active();
             let mut travel = None;
             let mut upcoming = None;
@@ -1000,7 +899,7 @@ impl Game {
                     &mut self.assets,
                     &self.root,
                 );
-                upcoming = location.upcoming_travel;
+                upcoming = location.upcoming_travel.take();
                 travel = location.pending_travel.take();
             }
             if let Some(destination) = upcoming {
@@ -1009,7 +908,7 @@ impl Game {
             if let Some(destination) = travel {
                 self.request_room(destination);
             }
-            if self.room_loading.is_some() {
+            if self.room_waiting.is_some() {
                 return;
             }
             if let Some(location) = &self.location
@@ -1030,7 +929,7 @@ impl Game {
                 ending.elapsed += dt;
             }
         }
-        if self.room == Room::Office {
+        if self.clipboard_audio && self.room == Room::Office {
             let current = self
                 .office
                 .as_ref()
@@ -1045,28 +944,21 @@ impl Game {
             }
             self.clipboard_prev_progress = current;
         }
-        let stress_after = self.stress.percent();
-        if stress_after > stress_before {
-            self.audio
-                .play_detached("stress/audio/stress_up.ogg", 0.251);
-        } else if stress_after < stress_before {
-            self.audio
-                .play_detached("stress/audio/stress_down.ogg", 0.251);
-        }
-        if stress_after >= 80 && !self.alarm_played {
-            self.audio
-                .play_detached("stress/audio/stress_alarm.ogg", 0.2);
-            self.alarm_played = true;
-        } else if stress_after < 80 {
-            self.alarm_played = false;
-        }
+        self.dialogue_view.advance(&self.dialogue, dt);
         if let Some(office) = &self.office {
-            self.hud.update(
+            let cues = self.hud.update(
                 dt,
                 self.stress.percent(),
                 office.patients.earnings,
                 office.patients.is_complete(),
             );
+            if let Some(path) = cues.change {
+                self.audio.play_detached(path, 0.251);
+            }
+            if cues.alarm {
+                self.audio
+                    .play_detached("stress/audio/stress_alarm.ogg", 0.2);
+            }
         }
     }
 
@@ -1087,7 +979,7 @@ impl Game {
                 .is_some_and(|case| case.rapid_breathing);
             Some((patient, enabled, rapid))
         })() else {
-            self.examination.set_breathing(&self.audio, None);
+            self.examination.stop_listening();
             self.examination.hide_tools();
             return;
         };
@@ -1112,7 +1004,7 @@ impl Game {
             } else if input.pressed(KeyCode::Digit3) {
                 self.examination.mode = ExamMode::Stethoscope;
             }
-            if input.left_pressed
+            if input.left_clicked
                 && self.examination.mode == ExamMode::Dialogue
                 && contact.is_some()
                 && let Some(office) = &mut self.office
@@ -1122,36 +1014,18 @@ impl Game {
         }
         let hovered = enabled && self.examination.mode == ExamMode::Dialogue && contact.is_some();
         self.examination.update_patient_glow(hovered, dt);
-        self.examination.update_palpation(
-            (enabled && self.examination.mode == ExamMode::Palpation)
-                .then_some(contact)
-                .flatten(),
-            input.left,
-            dt,
-        );
-        let pressing = enabled
-            && self.examination.mode == ExamMode::Palpation
-            && input.left
-            && contact.is_some();
+        let palpation = contact.filter(|_| enabled && self.examination.mode == ExamMode::Palpation);
+        self.examination.update_palpation(palpation, input.left, dt);
+        let pressing = input.left && palpation.is_some();
         let reaction_started = pressing && !self.examination.reaction_pressing();
         self.examination.set_reaction_pressing(pressing);
-        let (reaction_contact, reaction_bone) =
-            if enabled && self.examination.mode == ExamMode::Palpation {
-                match contact {
-                    Some(contact) => (Some((contact.point, contact.normal)), contact.bone),
-                    None => (None, None),
-                }
-            } else {
-                (None, None)
-            };
         let strength = self.examination.palpation_pressure();
         if let Some(office) = &mut self.office
             && let Some(actor) = office.patients.actor_mut()
         {
             actor.touch_reaction(
                 &self.assets,
-                reaction_contact,
-                reaction_bone,
+                palpation,
                 pressing,
                 reaction_started,
                 strength,
@@ -1164,7 +1038,7 @@ impl Game {
                 self.examination
                     .show_palpation(&contact, camera, input.left);
             }
-            (true, ExamMode::Stethoscope, Some(contact)) if contact.chest => {
+            (true, ExamMode::Stethoscope, Some(contact)) => {
                 self.examination
                     .show_stethoscope(&contact, camera, input.left);
             }
@@ -1174,16 +1048,8 @@ impl Game {
             && self.examination.mode == ExamMode::Stethoscope
             && input.left
             && contact.is_some_and(|contact| contact.chest);
-        let wanted = if listening {
-            Some(if rapid {
-                BREATHING_RAPID
-            } else {
-                BREATHING_NORMAL
-            })
-        } else {
-            None
-        };
-        self.examination.set_breathing(&self.audio, wanted);
+        self.examination
+            .set_breathing(dt, self.audio.volume(), listening.then_some(rapid));
     }
 
     fn play_dialogue_audio(&mut self, events: &[DialogueEvent]) {
@@ -1253,7 +1119,7 @@ impl Game {
                 if let Some(index) = digit() {
                     let choices = self.dialogue.choices();
                     return choices.get(index).map(|choice| {
-                        if self.dialogue.choice_is_exit(choice) {
+                        if choice.next_id.is_empty() {
                             DialogueAction::Close
                         } else {
                             DialogueAction::Choose(index)
@@ -1276,25 +1142,36 @@ impl Game {
         }
     }
 
+    fn travel_hint(&self) -> Option<&'static str> {
+        match self.room {
+            Room::Office if self.dialogue.is_active() => None,
+            Room::Office => match self.office.as_ref()?.hover() {
+                Hover::LockedDoor => Some("Выход откроется после ухода всех пациентов"),
+                Hover::Door => Some("Коридор · ЛКМ — пройти"),
+                _ => None,
+            },
+            room => {
+                let location = self.location.as_ref()?;
+                match (room, location.hover()) {
+                    (Room::Corridor, LocationHover::Door) => Some("Туалет · ЛКМ — пройти"),
+                    (_, LocationHover::Door) => Some("Коридор · ЛКМ — пройти"),
+                    (Room::Corridor, _) => {
+                        Some("Коридор · ЛКМ — идти · СКМ — обзор · колесо — масштаб")
+                    }
+                    _ => Some("Туалет · ЛКМ — идти · СКМ — обзор · колесо — масштаб"),
+                }
+            }
+        }
+    }
+
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
         actions: &mut UiActions,
         dialogue_actions: &mut Vec<DialogueAction>,
     ) {
-        if self.room_loading.is_some() {
-            draw_loading_progress(ctx, self.room_label, self.room_progress);
-            return;
-        }
-        if self.room_waiting.is_some() {
-            let (label, progress) = self
-                .prefetch_progress()
-                .unwrap_or(("Загрузка комнаты", 0.9));
-            draw_loading_progress(ctx, label, progress);
-            return;
-        }
-        if self.pending_start || self.loading_rx.is_some() {
-            draw_loading(ctx, self.loading_stage);
+        if let Some(progress) = self.load_progress() {
+            draw_loading(ctx, (progress * 100.0) as u8);
             return;
         }
         if self.screen == Screen::Menu {
@@ -1312,14 +1189,18 @@ impl Game {
                 actions.set_fullscreen = menu_actions.set_fullscreen;
             }
         } else if let Some(office) = &self.office {
+            if let Some(hint) = self.travel_hint() {
+                crate::hud::travel_hint(ctx, hint);
+            }
             if !self.uses_paper() {
                 self.dialogue_view
                     .show(ctx, &self.dialogue, dialogue_actions);
+                if self.dialogue_view.hover_started {
+                    self.hover_sound = self.audio.play("dialogue/audio/dialog_hover.ogg", 0.1);
+                }
             }
             self.hud.show(
                 ctx,
-                self.stress.percent(),
-                office.patients.earnings,
                 office.patients.is_complete(),
                 office.patients.patient_count(),
             );
@@ -1404,12 +1285,22 @@ impl Game {
         aspect: f32,
         objects: &mut Vec<PbrObject<'a>>,
     ) -> Option<FrameInfo> {
-        if self.room_loading.is_some() {
-            return None;
-        }
         let office = self.office.as_ref()?;
         if self.room == Room::Office {
             crate::frame_objects(&office.level, objects);
+            if office.hover() == Hover::Book
+                && !office.handbook_open
+                && let Some(parts) = office.level.groups.get("Book")
+            {
+                let indices = (0..office.level.objects.len())
+                    .filter(|index| !office.level.hidden_objects.contains(index));
+                for (index, object) in indices.zip(objects.iter_mut()) {
+                    if parts.contains(&index) {
+                        object.glow = HOVER_GLOW;
+                        object.outline = true;
+                    }
+                }
+            }
             office.door_highlight.append(objects);
             if matches!(office.hover(), Hover::Chair | Hover::Desk) {
                 if !office.seated
@@ -1458,41 +1349,33 @@ impl Game {
                 }
             }
             if let (Some(holo), Some(destination)) = (&self.holo, self.marker.destination) {
-                if let Some(mesh) = holo.arrows.frame_at(self.marker.arrow_time()) {
-                    objects.push(PbrObject::new(
-                        mesh,
-                        holo.material,
-                        HoloMarkers::arrows_transform(destination),
-                    ));
-                }
-                let delay = holo.safe_zone_delay();
-                if self.marker.elapsed >= delay
-                    && let Some(mesh) = holo.safe_zone.loop_frame_at(self.marker.elapsed - delay)
-                {
-                    objects.push(PbrObject::new(
-                        mesh,
+                holo.arrows.append(
+                    objects,
+                    holo.material,
+                    HoloMarkers::arrows_transform(destination),
+                    self.marker.arrow_time(),
+                );
+                let elapsed = self.marker.elapsed - holo.safe_zone_delay();
+                if elapsed >= 0.0 {
+                    holo.safe_zone.append(
+                        objects,
                         holo.material,
                         HoloMarkers::zone_transform(destination),
-                    ));
+                        elapsed,
+                    );
                 }
             }
             self.examination.append_tools(objects);
             return Some(FrameInfo {
                 view_projection: office.camera.view_projection(aspect),
                 camera_position: office.camera.current.position,
-                ambient: crate::ambient(&office.level.environment),
-                clear: crate::clear_color(&office.level.environment),
+                ambient: office.level.ambient,
+                clear: crate::CLEAR_COLOR,
                 lights: office.level.lights.clone(),
                 reflection: None,
                 time: self.time,
-                post: astrae_render::PostProcess {
-                    skybox: office.level.environment.hdri_background,
-                    ..room_post(self.room)
-                },
-                environment: office
-                    .level
-                    .authored_environment()
-                    .unwrap_or_else(|| room_environment(self.room)),
+                post: office.level.post,
+                environment: office.level.lighting,
                 environment_maps: office.level.environment_maps.clone(),
             });
         }
@@ -1512,37 +1395,28 @@ impl Game {
             intruder.append_objects(objects);
         }
         let eye = location.camera.eye();
-        let reflection = (self.room == Room::Toilet && eye.x > MIRROR_GLASS_X + 0.02).then(|| {
-            let mirror = Mat4::from_translation(Vec3::X * (2.0 * MIRROR_GLASS_X))
-                * Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
-            ReflectionInfo {
-                view_projection: location.camera.view_projection(aspect) * mirror,
-                camera_position: Vec3::new(2.0 * MIRROR_GLASS_X - eye.x, eye.y, eye.z),
-            }
-        });
+        let view_projection = location.camera.view_projection(aspect);
+        let reflection = location.level.reflection(eye, view_projection);
         Some(FrameInfo {
-            view_projection: location.camera.view_projection(aspect),
+            view_projection,
             camera_position: eye,
-            ambient: crate::ambient(&location.level.environment),
-            clear: crate::clear_color(&location.level.environment),
+            ambient: location.level.ambient,
+            clear: crate::CLEAR_COLOR,
             lights: location.level.lights.clone(),
             reflection,
             time: self.time,
-            post: astrae_render::PostProcess {
-                skybox: location.level.environment.hdri_background,
-                ..room_post(self.room)
-            },
-            environment: location
-                .level
-                .authored_environment()
-                .unwrap_or_else(|| room_environment(self.room)),
+            post: location.level.post,
+            environment: location.level.lighting,
             environment_maps: location.level.environment_maps.clone(),
         })
     }
 }
 
 /// Lighting look per room, calibrated to the original AgX/bloom/SSAO setup.
-fn room_post(room: Room) -> astrae_render::PostProcess {
+pub(crate) fn room_post(
+    room: Room,
+    environment: &scene::Environment,
+) -> astrae_render::PostProcess {
     use astrae_render::{AntiAliasing, PostProcess, Tonemap};
     let tune = |name: &str, default: f32| {
         std::env::var(name)
@@ -1551,23 +1425,24 @@ fn room_post(room: Room) -> astrae_render::PostProcess {
             .unwrap_or(default)
     };
     let office = room == Room::Office;
-    let mut post = PostProcess {
-        tonemap: Tonemap::AgX,
-        exposure: tune("ASTRAE_POST_EXPOSURE", if office { 1.15 } else { 1.45 }),
-        saturation: if office { 1.28 } else { 1.12 },
-        contrast: if office { 1.06 } else { 1.03 },
-        gamma: if office { 0.9 } else { 1.0 },
-        tint: if office {
-            [1.05, 1.0, 0.93]
-        } else if room == Room::Corridor {
-            [0.98, 1.0, 1.03]
-        } else {
-            [1.0, 1.01, 0.99]
+    let calibrated_ev = if office { 5.65 } else { 6.3 };
+    let exposure = if office { 1.32 } else { 1.48 }
+        * (calibrated_ev - environment.exposure_ev100.clamp(-10.0, 24.0)).exp2();
+    PostProcess {
+        tonemap: match environment.tonemapping.as_str() {
+            "none" | "linear" => Tonemap::Linear,
+            "aces" | "aces_fitted" => Tonemap::Aces,
+            _ => Tonemap::AgX,
         },
-        bloom_intensity: tune("ASTRAE_POST_BLOOM", if office { 0.07 } else { 0.045 }),
-        bloom_threshold: tune("ASTRAE_POST_BLOOM_THRESHOLD", 1.6),
+        exposure: tune("ASTRAE_POST_EXPOSURE", exposure),
+        saturation: tune("ASTRAE_POST_SATURATION", if office { 1.06 } else { 0.95 }),
+        contrast: tune("ASTRAE_POST_CONTRAST", 1.0),
+        gamma: tune("ASTRAE_POST_GAMMA", if office { 0.88 } else { 0.94 }),
+        tint: [1.0; 3],
+        bloom_intensity: tune("ASTRAE_POST_BLOOM", if office { 0.18 } else { 0.085 }),
+        bloom_threshold: tune("ASTRAE_POST_BLOOM_THRESHOLD", 1.4),
         bloom_softness: 0.5,
-        ao_strength: tune("ASTRAE_POST_AO", 0.7),
+        ao_strength: tune("ASTRAE_POST_AO", 0.48),
         ao_radius: if office { 0.24 } else { 0.27 },
         ao_bias: 0.02,
         anti_aliasing: match std::env::var("ASTRAE_GAME_AA").as_deref() {
@@ -1579,12 +1454,11 @@ fn room_post(room: Room) -> astrae_render::PostProcess {
             _ => AntiAliasing::Taa,
         },
         temporal_view: room as u32,
-        skybox: false,
+        skybox: environment.hdri_background,
         deband_dither: true,
         contact_shadows: room_contact_shadows(room),
         transparent_background: false,
-    };
-    post
+    }
 }
 
 fn room_contact_shadows(room: Room) -> Option<astrae_render::ContactShadows> {
@@ -1601,7 +1475,7 @@ fn room_contact_shadows(room: Room) -> Option<astrae_render::ContactShadows> {
 
 /// The office uses the authored `office_probe.ktx2` reflection probe; the
 /// corridor and toilet rely on ambient + direct lights like the original.
-fn room_environment(room: Room) -> [f32; 2] {
+pub(crate) fn room_environment(room: Room) -> [f32; 2] {
     let intensity = std::env::var("ASTRAE_ENV_INTENSITY")
         .ok()
         .and_then(|value| value.parse().ok())
@@ -1630,63 +1504,76 @@ fn clipboard_sound_cue(previous: Option<f32>, current: Option<f32>) -> Option<&'
     }
 }
 
-fn load_room(
-    destination: Room,
+fn prepare_location(
     root: &Path,
     assets: &mut Assets,
-) -> Result<(Level, RoomNav, TravelCamera)> {
-    let level = scene::load(&root.join(destination.asset()), root, assets)?;
-    let nav = RoomNav::new(destination);
-    let camera = TravelCamera::from_level(destination, &level);
-    Ok((level, nav, camera))
+    destination: Room,
+    level: Level,
+) -> Result<Location> {
+    let mut location = Location::new(destination, level);
+    location.door_highlight =
+        crate::interaction_outline::DoorHighlight::prepare(assets, &location.level, destination);
+    if destination == Room::Toilet {
+        location.seat_outlines = ["Toilet", "Toilet2"]
+            .map(|name| crate::interaction_outline::for_group(assets, &location.level, name));
+    }
+    if destination == Room::Corridor {
+        location.add_waiting_visitors(assets, root)?;
+    }
+    Ok(location)
 }
 
-/// Only the office scene (or an editor snapshot of it) can replace the default
-/// office level; corridor/toilet scenes keep the normal chapter flow.
-fn office_scene_candidate(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
+fn load_room(destination: Room, root: &Path, assets: &mut Assets) -> Result<Level> {
+    let relative = crate::asset_paths::resolve_asset_path(root, destination.asset())?;
+    let level = scene::load(&root.join(relative), root, assets)?;
+    if destination == Room::Toilet {
+        assets.load_model(&crate::asset_paths::file(
+            root,
+            crate::locations::INTRUDER_MODEL,
+        )?)?;
     }
-    let named = |name: &str| {
-        path.file_name()
-            .map(|file| file.to_string_lossy().to_ascii_lowercase().contains(name))
-            .unwrap_or(false)
-    };
-    if named("doctor_office") {
-        return true;
-    }
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    text.contains("\"Кабинет\"") || text.contains("\"Office\"")
+    Ok(level)
 }
 
 fn load_office(
     root: &Path,
-    office_scene: Option<&Path>,
+    start_scene: Option<&Path>,
+    opening: &str,
     assets: &mut Assets,
     report: &mut dyn FnMut(LoadStage),
 ) -> Result<LoadedOffice> {
     report(LoadStage::Level);
-    let level_path = office_scene
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| root.join("levels/doctor_office.scene"));
-    let mut level = scene::load(&level_path, root, assets)?;
-    level.apply_office_floor(assets);
+    let (level, location) = if let Some(path) = start_scene {
+        let selected = scene::load(path, root, assets)?;
+        match selected.room.context("Unknown clinic location")? {
+            Room::Office => (selected, None),
+            destination => {
+                let location = prepare_location(root, assets, destination, selected)?;
+                (load_room(Room::Office, root, assets)?, Some(location))
+            }
+        }
+    } else {
+        (load_room(Room::Office, root, assets)?, None)
+    };
     report(LoadStage::Patients);
-    let patients = Patients::load(root)?;
+    let mut library = DialogueLibrary::new(root);
+    let patients = Patients::load(root, &mut library, &level.edits)?;
+    library.load(opening)?;
+    patients.preload_models(assets)?;
     report(LoadStage::Player);
     let player = Character::spawn(
         assets,
-        &root.join("scenes/character/assembled.glb"),
+        &crate::asset_paths::file(root, "scenes/character/assembled.glb")?,
         SPAWN,
         SPAWN_YAW,
         PLAYER_SCALE,
     )?;
-    if let Err(error) = assets.load_model(&root.join(ROBE_ASSET)) {
+    if let Err(error) = assets.load_model(&crate::asset_paths::file(root, ROBE_ASSET)?) {
         eprintln!("Cannot preload the robe: {error:#}");
     }
     report(LoadStage::Props);
-    let mut office =
-        Office::new(level, player, patients).context("office level has no usable camera")?;
+    let mut office = Office::new(level, player, patients, opening.to_owned())
+        .context("office level has no usable camera")?;
     office.add_props(assets, root)?;
     report(LoadStage::Tools);
     let mut examination = Examination::new();
@@ -1696,51 +1583,28 @@ fn load_office(
         None
     });
     Ok(LoadedOffice {
+        library,
+        location,
         office,
         examination,
         holo,
     })
 }
 
-fn draw_loading(ctx: &egui::Context, stage: LoadStage) {
-    draw_loading_progress(ctx, stage.label(), stage.progress());
-}
-
-fn draw_loading_progress(ctx: &egui::Context, label: &str, progress: f32) {
+pub(crate) fn draw_loading(ctx: &egui::Context, percent: u8) {
     let screen = ctx.content_rect();
-    let time = ctx.input(|input| input.time);
-    let dots = ".".repeat(1 + (time * 2.0) as usize % 3);
-    let scale = (screen.width() / 1920.0).min(screen.height() / 1080.0);
     let painter = ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Background,
+        egui::Order::Foreground,
         egui::Id::new("loading_screen"),
     ));
     painter.rect_filled(screen, 0.0, egui::Color32::BLACK);
     painter.text(
-        screen.center() - egui::vec2(0.0, 18.0 * scale),
-        egui::Align2::CENTER_CENTER,
-        format!("Загрузка{dots}"),
-        egui::FontId::new(
-            42.0 * scale,
-            egui::FontFamily::Name("LiberationSansBold".into()),
-        ),
-        egui::Color32::from_rgb(225, 231, 224),
+        screen.max - egui::vec2(32.0, 28.0),
+        egui::Align2::RIGHT_BOTTOM,
+        format!("Загрузка {percent}%"),
+        egui::FontId::proportional(26.0),
+        egui::Color32::WHITE,
     );
-    painter.text(
-        screen.center() + egui::vec2(0.0, 34.0 * scale),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(17.0 * scale),
-        egui::Color32::from_rgb(140, 153, 146),
-    );
-    let bar = egui::Rect::from_center_size(
-        screen.center() + egui::vec2(0.0, 76.0 * scale),
-        egui::vec2(420.0 * scale, 4.0 * scale),
-    );
-    painter.rect_filled(bar, 2.0 * scale, egui::Color32::from_rgb(34, 44, 40));
-    let progress = progress.clamp(0.0, 1.0);
-    let fill = egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * progress, bar.height()));
-    painter.rect_filled(fill, 2.0 * scale, egui::Color32::from_rgb(120, 214, 176));
 }
 
 fn draw_ending(ctx: &egui::Context, elapsed: f32) {
@@ -1770,19 +1634,13 @@ fn draw_ending(ctx: &egui::Context, elapsed: f32) {
     }
 }
 
-/// Camera-space position of a floor ray intersection, used by tests.
-#[allow(dead_code)]
+/// World-space intersection with the walk plane after checking visibility.
 pub fn floor_hit(origin: Vec3, direction: Vec3) -> Option<Vec3> {
     if direction.y.abs() < 1e-5 {
         return None;
     }
     let t = -origin.y / direction.y;
     (t > 0.0).then(|| origin + direction * t)
-}
-
-#[allow(dead_code)]
-fn _screen_location(path: &Path) -> &Path {
-    path
 }
 
 #[cfg(test)]
@@ -1804,6 +1662,20 @@ mod tests {
             DialoguePhase::Choices => Some(KeyCode::Digit1),
             DialoguePhase::Closed => None,
         }
+    }
+
+    #[test]
+    fn f6_toggles_the_current_camera_and_restores_the_previous_strength() {
+        let mut game = Game::silent(root());
+        game.start_game().unwrap();
+        let strength = |game: &Game| game.office.as_ref().unwrap().level.post.ao_strength;
+        let original = strength(&game);
+        let mut input = Input::default();
+        input.pressed.insert(KeyCode::F6);
+        game.update(1.0 / 60.0, &input);
+        assert_ne!(strength(&game) > 0.0, original > 0.0);
+        game.update(1.0 / 60.0, &input);
+        assert_eq!(strength(&game), original);
     }
 
     #[test]
@@ -1999,9 +1871,9 @@ mod tests {
         let office = game.office.as_ref().unwrap();
         let screen = project(office.camera.view_projection(aspect), door, width, height);
         input.mouse_position = Some(screen);
-        input.left_pressed = true;
+        input.left_clicked = true;
         game.update(1.0 / 60.0, &input);
-        input.left_pressed = false;
+        input.left_clicked = false;
         assert!(
             game.office.as_ref().unwrap().destination().is_some(),
             "walking to the door has a destination marker"
@@ -2013,7 +1885,7 @@ mod tests {
         for _ in 0..(60 * 12) {
             input.pressed.clear();
             game.update(1.0 / 60.0, &input);
-            if game.room_loading.is_some() || game.room_waiting.is_some() {
+            if game.room_waiting.is_some() {
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
             if game.room == Room::Corridor {
@@ -2026,7 +1898,7 @@ mod tests {
             "office door leads to the corridor"
         );
         assert!(
-            game.prefetch.is_none() && game.room_loading.is_none(),
+            game.prefetch.is_none() && game.room_waiting.is_none(),
             "the preloaded corridor is installed without a blocking load"
         );
         // Click the WC door.
@@ -2039,13 +1911,13 @@ mod tests {
             height,
         );
         input.mouse_position = Some(screen);
-        input.left_pressed = true;
+        input.left_clicked = true;
         game.update(1.0 / 60.0, &input);
-        input.left_pressed = false;
+        input.left_clicked = false;
         for _ in 0..(60 * 30) {
             input.pressed.clear();
             game.update(1.0 / 60.0, &input);
-            if game.room_loading.is_some() || game.room_waiting.is_some() {
+            if game.room_waiting.is_some() {
                 std::thread::sleep(std::time::Duration::from_millis(4));
             }
             if game.room == Room::Toilet {
@@ -2070,9 +1942,9 @@ mod tests {
             "hovering a toilet seat highlights that seat"
         );
         // Click the first toilet seat and wait until the doctor is seated.
-        input.left_pressed = true;
+        input.left_clicked = true;
         game.update(1.0 / 60.0, &input);
-        input.left_pressed = false;
+        input.left_clicked = false;
         for _ in 0..(60 * 8) {
             input.pressed.clear();
             game.update(1.0 / 60.0, &input);
@@ -2092,6 +1964,106 @@ mod tests {
         );
         assert!(location.chapter_started);
         assert!(game.last_error.is_none(), "{:?}", game.last_error);
+    }
+
+    #[test]
+    fn travel_uses_visible_surfaces_and_reuses_both_rooms() {
+        let mut game = Game::silent(root());
+        game.start_game().unwrap();
+        game.debug_travel(Room::Corridor).unwrap();
+        let mut input = Input {
+            screen_size: Vec2::new(1280.0, 720.0),
+            ..Default::default()
+        };
+        let click = |game: &mut Game, input: &mut Input, point: Vec3| {
+            let view = game
+                .location
+                .as_ref()
+                .unwrap()
+                .camera
+                .view_projection(1280.0 / 720.0);
+            input.mouse_position = Some(project(view, point, 1280.0, 720.0));
+            input.left_clicked = true;
+            game.update(1.0 / 60.0, input);
+            input.clear_frame();
+        };
+        for blocked in [
+            Vec3::new(0.0, 0.0, -5.0),
+            Vec3::new(3.18, 0.95, -1.34),
+            Vec3::new(1.0, 1.5, -1.99),
+        ] {
+            click(&mut game, &mut input, blocked);
+            for _ in 0..12 {
+                game.update(1.0 / 60.0, &input);
+            }
+            assert_eq!(
+                game.office.as_ref().unwrap().player.position,
+                CORRIDOR_ARRIVAL,
+                "{blocked:?}"
+            );
+        }
+        click(&mut game, &mut input, Vec3::new(5.6, 0.0, 0.0));
+        for _ in 0..660 {
+            game.update(1.0 / 60.0, &input);
+        }
+        let position = game.office.as_ref().unwrap().player.position;
+        assert!(
+            position.distance(Vec3::new(5.6, 0.0, 0.0)) < 0.4,
+            "{position:?}"
+        );
+        game.debug_travel(Room::Toilet).unwrap();
+        let sizes = (
+            game.assets.model_mesh_ids().len(),
+            game.assets.pbr_material_ids().len(),
+        );
+        for _ in 0..3 {
+            click(&mut game, &mut input, Vec3::new(-3.0, 1.3, 2.3));
+            for _ in 0..120 {
+                game.update(1.0 / 60.0, &input);
+            }
+            assert_eq!(game.room, Room::Corridor);
+            assert_eq!(
+                game.office.as_ref().unwrap().player.position,
+                crate::locations::CORRIDOR_WC
+            );
+            click(&mut game, &mut input, Vec3::new(6.0, 2.85, -7.86));
+            for _ in 0..120 {
+                game.update(1.0 / 60.0, &input);
+            }
+            assert_eq!(game.room, Room::Toilet);
+            assert_eq!(
+                sizes,
+                (
+                    game.assets.model_mesh_ids().len(),
+                    game.assets.pbr_material_ids().len()
+                )
+            );
+            assert!(game.last_error().is_none());
+        }
+    }
+
+    #[test]
+    fn interrupted_room_load_keeps_the_original_scene_playable() {
+        let mut game = Game::silent(root());
+        game.start_game().unwrap();
+        let (sender, rx) = std::sync::mpsc::channel();
+        drop(sender);
+        game.prefetch = Some(Prefetch::Loading {
+            destination: Room::Corridor,
+            rx,
+            progress: 0.1,
+        });
+        game.request_room(Room::Corridor);
+        game.update(1.0 / 60.0, &Input::default());
+        assert!(game.room_waiting.is_none() && game.prefetch.is_none());
+        assert!(game.last_error().is_some());
+        assert_eq!(game.room, Room::Office);
+        let mut objects = Vec::new();
+        assert!(game.prepare_frame(1.6, &mut objects).is_some());
+        assert!(!objects.is_empty());
+        drop(objects);
+        game.debug_travel(Room::Corridor).unwrap();
+        assert!(game.last_error().is_none());
     }
 
     #[test]
@@ -2252,9 +2224,9 @@ mod tests {
         );
         input.mouse_position = Some(screen);
         input.pressed.clear();
-        input.left_pressed = true;
+        input.left_clicked = true;
         game.update(dt, &input);
-        input.left_pressed = false;
+        input.left_clicked = false;
         for _ in 0..10 {
             input.pressed.clear();
             game.update(dt, &input);
@@ -2312,8 +2284,14 @@ mod tests {
                 .is_some_and(|office| office.patients.in_consultation()),
             "reached consultation"
         );
-        let book = game.office.as_ref().unwrap().level.named["Book"]
-            .transform_point3(Vec3::new(0.0, 0.012, 0.0));
+        let office = game.office.as_ref().unwrap();
+        assert!(!office.book_prop.as_ref().unwrap().visible);
+        assert!(
+            office.level.groups["Book"]
+                .iter()
+                .all(|i| !office.level.hidden_objects.contains(i))
+        );
+        let book = office.level.named["Book"].transform_point3(Vec3::new(0.108, 0.012, 0.0));
         let office = game.office.as_ref().unwrap();
         let screen = project(office.camera.view_projection(aspect), book, width, height);
         input.mouse_position = Some(screen);
@@ -2366,7 +2344,14 @@ mod tests {
         };
         click_page(&mut game, &mut input, 0.107);
         assert_eq!(game.handbook.spread(), 1, "right page turns forward");
-        assert!(game.office.as_ref().unwrap().book_fractions.page01 > 0.9);
+        let office = game.office.as_ref().unwrap();
+        assert!(office.book_prop.as_ref().unwrap().visible);
+        assert!(
+            office.level.groups["Book"]
+                .iter()
+                .all(|i| office.level.hidden_objects.contains(i))
+        );
+        assert!(office.book_fractions.page01 > 0.9);
         click_page(&mut game, &mut input, 0.107);
         assert_eq!(
             game.handbook.spread(),
@@ -2545,6 +2530,44 @@ mod tests {
         for _ in 0..120 {
             game.update(dt, &input);
             if game.office.as_ref().unwrap().camera.clipboard_ready() {
+                break;
+            }
+        }
+        assert!(game.uses_paper());
+        input.pressed.insert(KeyCode::Escape);
+        game.update(dt, &input);
+        input.clear_frame();
+        assert!(game.office.as_ref().unwrap().patients.in_consultation());
+        assert!(!game.exit_requested && !game.uses_paper());
+        game.debug_open_report();
+        for _ in 0..120 {
+            game.update(dt, &input);
+            if game.office.as_ref().unwrap().camera.clipboard_ready()
+                && game.dialogue.phase() == DialoguePhase::Choices
+            {
+                break;
+            }
+        }
+        // The fourth answer points to a silent end node in the authored graph.
+        // It is still a selectable response, separate from the Escape row.
+        input.mouse_position = Some(target(&game, PaperAction::Choose(3)));
+        input.left_pressed = true;
+        game.update(dt, &input);
+        input.left_pressed = false;
+        for _ in 0..10 {
+            game.update(dt, &input);
+        }
+        let visits = &game.office.as_ref().unwrap().patients;
+        assert!(visits.in_consultation());
+        assert_eq!(visits.earnings, 0);
+        assert_eq!(visits.current_index(), 0);
+
+        game.debug_open_report();
+        for _ in 0..120 {
+            game.update(dt, &input);
+            if game.office.as_ref().unwrap().camera.clipboard_ready()
+                && game.dialogue.phase() == DialoguePhase::Choices
+            {
                 break;
             }
         }
@@ -2913,6 +2936,39 @@ mod tests {
             (after.y - before.y).abs() < 0.004,
             "the box stays on the desk"
         );
+
+        // The wheel raises the shell around the grabbed point, and Escape
+        // restores its pre-grab pose instead of ending the game.
+        for _ in 0..90 {
+            game.update(dt, &input);
+        }
+        let prop = &game.office.as_ref().unwrap().props[0];
+        let start = prop.transform;
+        let grip = Vec3::new(0.0, 0.054, -0.01);
+        input.mouse_position = Some(project(
+            game.office.as_ref().unwrap().camera.view_projection(aspect),
+            start.transform_point3(grip),
+            width,
+            height,
+        ));
+        input.left = true;
+        input.left_pressed = true;
+        game.update(dt, &input);
+        input.clear_frame();
+        input.wheel = 6.0;
+        game.update(dt, &input);
+        input.clear_frame();
+        for _ in 0..30 {
+            game.update(dt, &input);
+        }
+        let elevated = game.office.as_ref().unwrap().props[0].transform;
+        assert!(elevated.transform_point3(grip).y > start.transform_point3(grip).y + 0.08);
+        input.pressed.insert(KeyCode::Escape);
+        game.update(dt, &input);
+        input.clear_frame();
+        assert!(!game.exit_requested);
+        let restored = game.office.as_ref().unwrap().props[0].transform;
+        assert!(restored.w_axis.truncate().distance(start.w_axis.truncate()) < 0.005);
     }
 
     #[test]
@@ -3026,20 +3082,181 @@ mod tests {
     }
 
     #[test]
-    fn only_office_scenes_can_override_the_office_level() {
+    fn moving_a_renamed_chair_in_the_editor_moves_picking_and_the_sitting_pose() {
         let directory = tempfile::tempdir().unwrap();
-        let office = directory.path().join("preview.astrae.scene");
-        std::fs::write(&office, r#"{"name":"Кабинет"}"#).unwrap();
-        let corridor = directory.path().join("corridor.astrae.scene");
-        std::fs::write(&corridor, r#"{"name":"Коридор"}"#).unwrap();
-        let named = directory.path().join("doctor_office.scene");
-        std::fs::write(&named, "{}").unwrap();
-        assert!(office_scene_candidate(&office));
-        assert!(!office_scene_candidate(&corridor));
-        assert!(office_scene_candidate(&named));
-        assert!(!office_scene_candidate(
-            &directory.path().join("missing.scene")
-        ));
+        let path = directory.path().join("preview.scene");
+        let mut scene: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root().join(Room::Office.asset())).unwrap())
+                .unwrap();
+        let entities = scene["entities"].as_array_mut().unwrap();
+        let chair = entities
+            .iter_mut()
+            .find(|item| item["id"] == "clinic-node:DoctorChair")
+            .unwrap();
+        chair["name"] = serde_json::json!("Кресло врача");
+        chair["transform"]["translation"] = serde_json::json!([1.0, 0.0, 0.25]);
+        chair["transform"]["rotation"] = serde_json::json!([0.0, 0.70710677, 0.0, 0.70710677]);
+        entities.retain(|item| item["id"] != "clinic-node:EntranceDoor");
+        std::fs::write(&path, serde_json::to_vec(&scene).unwrap()).unwrap();
+        let mut game = Game::silent(root()).with_start(Some(path), None);
+        game.start_game().unwrap();
+        game.debug_sit();
+        let office = game.office.as_ref().unwrap();
+        assert!(office.level.edits.deleted.contains("EntranceDoor"));
+        assert!(office.level.groups.contains_key("DoctorChair"));
+        assert!(
+            office
+                .player
+                .position
+                .distance(Vec3::new(0.88, -0.03, 0.25))
+                < 1e-4
+        );
+        let expected = crate::office::SEAT_YAW + std::f32::consts::FRAC_PI_2;
+        assert!((office.player.yaw - expected).cos() > 0.9999);
+        let (_, kind, _) = office
+            .nav
+            .hit_obstacle(Vec3::new(1.0, 2.0, 0.25), -Vec3::Y, 3.0)
+            .unwrap();
+        assert_eq!(kind, crate::navigation::ObstacleKind::Chair);
+        assert!(!office.nav.is_walkable(Vec2::new(1.0, 0.25)));
+    }
+
+    #[test]
+    fn editor_snapshots_use_the_authored_room_even_if_renamed() {
+        let directory = tempfile::tempdir().unwrap();
+        for room in [Room::Office, Room::Corridor, Room::Toilet] {
+            let path = directory.path().join("preview.astrae.scene");
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(root().join(room.asset())).unwrap()).unwrap();
+            document["name"] = serde_json::json!("Preview");
+            std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+            let mut game = Game::silent(root()).with_start(Some(path), None);
+            game.start_game().unwrap();
+            assert_eq!(game.room, room);
+            assert_eq!(game.office.as_ref().unwrap().level.room, Some(Room::Office));
+            assert_eq!(
+                game.location.as_ref().map(|r| r.room),
+                (room != Room::Office).then_some(room)
+            );
+        }
+    }
+
+    #[test]
+    fn custom_dialogue_starts_after_short_delay() {
+        let mut game = Game::silent(root()).with_start(None, Some("cases/ayano_report".into()));
+        game.start_game().unwrap();
+        for _ in 0..30 {
+            game.update(1.0 / 60.0, &Input::default());
+        }
+        assert_eq!(game.dialogue.session_id(), Some("cases/ayano_report"));
+        let mut input = Input::default();
+        input.pressed.insert(KeyCode::Escape);
+        game.update(1.0 / 60.0, &input);
+        assert_eq!(game.dialogue.session_id(), Some("cases/ayano_report"));
+        assert!(!game.exit_requested);
+    }
+
+    #[test]
+    fn playing_the_shift_by_clicking_the_room_and_each_card_pays_all_three_fees() {
+        let mut game = Game::silent(root());
+        game.start_game().unwrap();
+        let screen = Vec2::new(1280.0, 720.0);
+        let mut input = Input {
+            screen_size: screen,
+            ..Default::default()
+        };
+        let mut checked = [false; 3];
+        let mut listened = [0; 3];
+        let mut scan = 0;
+        let mut walked_to_rack = false;
+        let mut walked_to_seat = false;
+        let mut saw_departure = false;
+        for _ in 0..5400 {
+            input.clear_frame();
+            input.mouse_position = None;
+            input.left = false;
+            let office = game.office.as_ref().unwrap();
+            let patient = office.patients.current_index();
+            if office.patients.is_complete() {
+                break;
+            }
+            let point = |pos| office.camera.project_to_screen(pos, screen);
+            if game.uses_paper() {
+                if office.camera.clipboard_ready()
+                    && game.dialogue.phase() == DialoguePhase::Choices
+                {
+                    let row = office
+                        .paper_row_world(PaperAction::Choose(patient))
+                        .unwrap();
+                    input.mouse_position = point(row);
+                    input.left_pressed = true;
+                    input.left = true;
+                }
+            } else if let Some(key) = dialogue_key(&game) {
+                input.pressed.insert(key);
+            } else if !game.has_active_dialogue() && !office.flow.locks_controls() {
+                if !office.seated && !walked_to_rack && office.camera.shot == "gameplay" {
+                    input.mouse_position = point(Vec3::new(3.18, 1.0, -2.42));
+                    input.left_clicked = true;
+                    walked_to_rack = true;
+                } else if !office.seated && office.player.has_robe() && !walked_to_seat {
+                    input.mouse_position = point(Vec3::new(-2.55, 0.5, -1.62));
+                    input.left_clicked = true;
+                    walked_to_seat = true;
+                } else if office.patients.in_consultation() && office.camera.table_ready() {
+                    if !checked[patient] {
+                        let actor = office.patients.actor().unwrap();
+                        let center = actor.chest_center().unwrap();
+                        let offsets = [0.0, -0.05, 0.05, -0.1, 0.1];
+                        let offset = Vec3::new(offsets[scan % 5], offsets[scan / 5] * 0.8, 0.19);
+                        input.mouse_position =
+                            point(center + glam::Quat::from_rotation_y(actor.yaw) * offset);
+                        input.pressed.insert(KeyCode::Digit3);
+                        input.left = true;
+                    } else {
+                        let board = office.props[3].transform.transform_point3(Vec3::Y * 0.01);
+                        input.mouse_position = point(board);
+                        input.left = true;
+                        input.left_pressed = true;
+                    }
+                } else if let Some(actor) = office.patients.actor()
+                    && actor.motion() == crate::character::Motion::Stand
+                    && actor.position.y > 0.02
+                    && actor.position.y < 0.33
+                {
+                    saw_departure = true;
+                }
+            }
+            game.update(1.0 / 60.0, &input);
+            if input.pressed(KeyCode::Digit3) {
+                if let Some((rapid, volume)) = game.examination.listening() {
+                    assert_eq!(rapid, patient == 1);
+                    if volume > 0.5 {
+                        listened[patient] += 1;
+                        checked[patient] = true;
+                        scan = 0;
+                    }
+                } else {
+                    scan += 1;
+                    assert!(scan < 25, "no audible contact for patient {patient}");
+                }
+            }
+        }
+        let office = game.office.as_ref().unwrap();
+        assert!(office.player.has_robe(), "walked_to_rack={walked_to_rack}");
+        assert!(walked_to_seat);
+        assert!(
+            office.patients.is_complete(),
+            "stalled at {:?}, {:?}, {:?}",
+            office.patients.debug_phase(),
+            game.dialogue.session_id(),
+            office.player.position
+        );
+        assert_eq!(listened, [1; 3]);
+        assert!(saw_departure);
+        assert_eq!(office.patients.earnings, 15_000);
+        assert!(!office.seated && !game.dialogue.is_active());
+        assert!(game.last_error().is_none());
     }
 
     #[test]
@@ -3087,8 +3304,8 @@ mod tests {
             game.dialogue.session_id(),
             office.patients.debug_phase()
         );
-        assert!(office.patients.earnings >= 5_000);
-        assert!(game.stress.percent() >= 30);
+        assert_eq!(office.patients.earnings, 6_000);
+        assert_eq!(game.stress.percent(), 40);
         assert!(!office.seated, "doctor stands after the break dialogue");
         assert!(game.last_error.is_none(), "{:?}", game.last_error);
         assert!(!game.dialogue.is_active());

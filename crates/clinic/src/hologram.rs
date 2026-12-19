@@ -12,10 +12,14 @@ use astrae_assets::model::{
 use glam::{Mat4, Quat, Vec3};
 
 const ATLAS_PATH: &str = "textures/hovl_studio/UnitySource/HSFiles/Textures/MarkersAtlas1.png";
+pub const DEFAULT_MARKER: &str = "vfx/hovl_markers/marker_1_arrows_loop.hovl";
 const ARROW_SPEED: f32 = 0.7;
+const LOOP_PERIOD: f32 = 1.0;
 const SAFE_ZONE_OVERLAP: f32 = 0.3;
 
 pub struct MarkerClip {
+    pub min: Vec3,
+    pub max: Vec3,
     pub fps: u32,
     pub visible_frames: usize,
     pub looping: bool,
@@ -31,20 +35,52 @@ impl MarkerClip {
         }
     }
 
-    pub fn frame_at(&self, time: f32) -> Option<ModelMeshId> {
-        if time < 0.0 || time >= self.duration() || self.visible_frames == 0 {
-            return None;
-        }
-        let index = ((time * self.fps as f32).round() as usize).min(self.visible_frames - 1);
-        self.frames.get(index).copied().flatten()
+    /// Each new one-second emission can overlap the tail of the previous one.
+    fn frames_at(&self, time: f32) -> impl Iterator<Item = ModelMeshId> + '_ {
+        let cycle = (time / LOOP_PERIOD).floor();
+        let count = if self.looping {
+            (self.duration() / LOOP_PERIOD).ceil() as usize
+        } else {
+            1
+        };
+        (0..count).filter_map(move |cohort| {
+            let age = if self.looping {
+                let birth = cycle - cohort as f32;
+                if birth < 0.0 {
+                    return None;
+                }
+                time - birth * LOOP_PERIOD
+            } else {
+                time
+            };
+            if age < 0.0 || age >= self.duration() {
+                return None;
+            }
+            let frame = (age * self.fps as f32).round() as usize;
+            self.frames.get(frame).copied().flatten()
+        })
     }
 
-    pub fn loop_frame_at(&self, time: f32) -> Option<ModelMeshId> {
-        if self.visible_frames == 0 {
-            return None;
+    pub fn append(
+        &self,
+        objects: &mut Vec<astrae_render::PbrObject<'_>>,
+        material: PbrMaterialId,
+        transform: Mat4,
+        time: f32,
+    ) {
+        for mesh in self.frames_at(time) {
+            let mut object = astrae_render::PbrObject::new(mesh, material, transform);
+            object.billboards = true;
+            objects.push(object);
         }
-        let index = ((time.max(0.0) * self.fps as f32).floor() as usize) % self.visible_frames;
-        self.frames.get(index).copied().flatten()
+    }
+
+    pub fn replay_time(&self, elapsed: f32) -> f32 {
+        if self.looping {
+            elapsed
+        } else {
+            elapsed % (self.duration() + 0.6)
+        }
     }
 }
 
@@ -56,33 +92,14 @@ pub struct HoloMarkers {
 
 impl HoloMarkers {
     pub fn load(assets: &mut Assets, root: &Path) -> Result<Option<Self>> {
-        let markers = root.join("vfx/hovl_markers");
-        let arrows_path = markers.join("marker_1_arrows.hovl");
-        let zone_path = markers.join("marker_8_safe_zone_loop.hovl");
+        let markers = crate::asset_paths::Redirects::read(root)?;
+        let arrows_path = root.join(markers.resolve("vfx/hovl_markers/marker_1_arrows.hovl")?);
+        let zone_path =
+            root.join(markers.resolve("vfx/hovl_markers/marker_8_safe_zone_loop.hovl")?);
         if !arrows_path.exists() || !zone_path.exists() {
             return Ok(None);
         }
-        let atlas = assets.load_texture_file(&root.join(ATLAS_PATH), true)?;
-        let material = assets.add_pbr_material(PbrMaterial {
-            name: "Hologram marker".to_owned(),
-            base_color: [6.0, 6.0, 6.0, 1.0],
-            metallic: 0.0,
-            roughness: 1.0,
-            reflectance: 0.5,
-            emissive: [0.0; 3],
-            base_color_texture: Some(atlas),
-            back_face_texture: None,
-            metallic_roughness_texture: None,
-            emissive_texture: None,
-            normal_texture: None,
-            alpha_mode: AlphaMode::Blend,
-            double_sided: true,
-            unlit: true,
-            tile_grid: None,
-            print_filter: false,
-            hover_border_width: 0.0,
-            woven_pattern: false,
-        });
+        let material = load_material(assets, root)?;
         let arrows = load_clip(assets, &arrows_path)?;
         let safe_zone = load_clip(assets, &zone_path)?;
         Ok(Some(Self {
@@ -134,7 +151,21 @@ impl MarkerState {
     }
 }
 
-fn load_clip(assets: &mut Assets, path: &Path) -> Result<MarkerClip> {
+pub fn load_material(assets: &mut Assets, root: &Path) -> Result<PbrMaterialId> {
+    let path = crate::asset_paths::resolve_asset_path(root, ATLAS_PATH)?;
+    let atlas = assets.load_texture_file(&root.join(path), true)?;
+    Ok(assets.add_pbr_material(PbrMaterial {
+        name: "Hologram marker".to_owned(),
+        base_color: [1.0; 4],
+        base_color_texture: Some(atlas),
+        alpha_mode: AlphaMode::Blend,
+        double_sided: true,
+        unlit: true,
+        ..Default::default()
+    }))
+}
+
+pub fn load_clip(assets: &mut Assets, path: &Path) -> Result<MarkerClip> {
     let bytes = std::fs::read(path)?;
     let mut reader = Reader {
         bytes: &bytes,
@@ -146,86 +177,108 @@ fn load_clip(assets: &mut Assets, path: &Path) -> Result<MarkerClip> {
     let fps = reader.u32()?;
     let frame_count = reader.u32()? as usize;
     let emitter_count = reader.u32()? as usize;
-    if fps == 0 || frame_count == 0 || emitter_count == 0 {
-        bail!("{}: empty HOVL marker", path.display());
+    if fps == 0
+        || frame_count == 0
+        || emitter_count == 0
+        || frame_count.saturating_mul(emitter_count) > bytes.len() / 8
+    {
+        bail!("{}: invalid HOVL marker size", path.display());
     }
-    let mut frame_positions: Vec<Vec<[f32; 3]>> = vec![Vec::new(); frame_count];
-    let mut frame_uvs: Vec<Vec<[f32; 2]>> = vec![Vec::new(); frame_count];
-    let mut frame_colors: Vec<Vec<[f32; 4]>> = vec![Vec::new(); frame_count];
-    let mut frame_indices: Vec<Vec<u32>> = vec![Vec::new(); frame_count];
+    // All emitters share their atlas and blend mode. Bake emission into the
+    // vertex tint and batch a whole frame into a single draw per active cycle.
+    let mut geometry: Vec<(Vec<ModelVertex>, Vec<u32>)> = vec![Default::default(); frame_count];
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
     for _ in 0..emitter_count {
         let name_size = reader.u32()? as usize;
         reader.take(name_size)?;
-        let _billboard = reader.u32()? != 0;
-        let _emission = reader.f32()?;
-        for frame in 0..frame_count {
+        let billboard = reader.u32()? != 0;
+        let emission = reader.f32()?;
+        for (vertices, indices) in &mut geometry {
             let vertex_count = reader.u32()? as usize;
             let index_count = reader.u32()? as usize;
             if vertex_count == 0 && index_count == 0 {
                 continue;
             }
-            if vertex_count == 0 || index_count == 0 || index_count % 3 != 0 {
+            if vertex_count == 0
+                || index_count == 0
+                || !index_count.is_multiple_of(3)
+                || billboard && !vertex_count.is_multiple_of(4)
+                || vertex_count > (reader.bytes.len() - reader.offset) / 36
+            {
                 bail!("{}: invalid HOVL frame geometry", path.display());
             }
-            let base = frame_positions[frame].len() as u32;
+            let base = vertices.len();
             for _ in 0..vertex_count {
-                frame_positions[frame].push(reader.floats::<3>()?);
+                let position = reader.floats::<3>()?;
+                min = min.min(position.into());
+                max = max.max(position.into());
+                vertices.push(ModelVertex {
+                    position,
+                    normal: position,
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                    ..Default::default()
+                });
             }
-            for _ in 0..vertex_count {
-                frame_uvs[frame].push(reader.floats::<2>()?);
+            let added = &mut vertices[base..];
+            if billboard {
+                for quad in added.chunks_exact_mut(4) {
+                    let center = quad.iter().map(|v| Vec3::from(v.position)).sum::<Vec3>() * 0.25;
+                    for vertex in quad {
+                        vertex.normal = center.to_array();
+                    }
+                }
             }
-            for _ in 0..vertex_count {
-                frame_colors[frame].push(reader.floats::<4>()?);
+            for vertex in &mut *added {
+                vertex.uv = reader.floats::<2>()?;
+            }
+            for vertex in added {
+                let [r, g, b, a] = reader.floats::<4>()?;
+                vertex.color = [r * emission, g * emission, b * emission, a];
             }
             for _ in 0..index_count {
-                let index = reader.u32()?;
-                if index as usize >= vertex_count {
+                let index = reader.u32()? as usize;
+                if index >= vertex_count {
                     bail!("{}: HOVL index out of range", path.display());
                 }
-                frame_indices[frame].push(base + index);
+                indices.push((base + index).try_into()?);
             }
         }
     }
     if reader.offset != bytes.len() {
         bail!("{}: trailing HOVL data", path.display());
     }
-    let visible_frames = frame_positions
+    let visible_frames = geometry
         .iter()
-        .rposition(|positions| !positions.is_empty())
+        .rposition(|(vertices, _)| !vertices.is_empty())
         .map_or(0, |index| index + 1);
     if visible_frames == 0 {
         bail!("{}: HOVL marker has no visible frames", path.display());
     }
-    let mut frames = Vec::with_capacity(visible_frames);
-    for frame in 0..visible_frames {
-        if frame_positions[frame].is_empty() {
-            frames.push(None);
-            continue;
-        }
-        let mut vertices = Vec::with_capacity(frame_positions[frame].len());
-        let mut radius = 0.0f32;
-        for index in 0..frame_positions[frame].len() {
-            let position = frame_positions[frame][index];
-            radius = radius.max(Vec3::from_array(position).length());
-            vertices.push(ModelVertex {
-                position,
-                normal: [0.0, 1.0, 0.0],
-                uv: frame_uvs[frame][index],
-                joints: [0; 4],
-                weights: [1.0, 0.0, 0.0, 0.0],
-                color: frame_colors[frame][index],
-            });
-        }
-        let mesh = assets.add_model_mesh(ModelMesh {
-            vertices,
-            indices: frame_indices[frame].clone(),
-            radius,
-            morph_targets: Vec::new(),
-            default_weights: Vec::new(),
-        });
-        frames.push(Some(mesh));
-    }
+    let frames = geometry
+        .into_iter()
+        .take(visible_frames)
+        .map(|(vertices, indices)| {
+            if vertices.is_empty() {
+                return None;
+            }
+            let radius = vertices
+                .iter()
+                .map(|v| Vec3::from(v.position).length_squared())
+                .fold(0.0_f32, f32::max)
+                .sqrt();
+            Some(assets.add_model_mesh(ModelMesh {
+                vertices,
+                indices,
+                radius,
+                morph_targets: Vec::new(),
+                default_weights: Vec::new(),
+            }))
+        })
+        .collect();
     Ok(MarkerClip {
+        min,
+        max,
         fps,
         visible_frames,
         looping: path
@@ -275,5 +328,54 @@ impl<'a> Reader<'a> {
             *value = self.f32()?;
         }
         Ok(values)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_emissions_use_nearest_frames_and_stop_at_the_end() {
+        let mut clip = MarkerClip {
+            min: Vec3::ZERO,
+            max: Vec3::ONE,
+            fps: 10,
+            visible_frames: 14,
+            looping: true,
+            frames: (0..14).map(|n| Some(ModelMeshId(n))).collect(),
+        };
+        assert!(clip.frames_at(-0.01).next().is_none());
+        assert_eq!(clip.frames_at(0.06).next(), Some(ModelMeshId(1)));
+        assert_eq!(
+            clip.frames_at(1.09).collect::<Vec<_>>(),
+            [ModelMeshId(1), ModelMeshId(11)]
+        );
+        assert_eq!(clip.frames_at(12.5).count(), 1);
+        clip.looping = false;
+        assert_eq!(clip.frames_at(1.09).count(), 1);
+        assert_eq!(clip.frames_at(1.4).count(), 0);
+    }
+
+    #[test]
+    fn all_marker_clips_have_geometry_and_match_baked_durations() {
+        let root = crate::test_assets_root();
+        let manifest: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join("vfx/hovl_markers/manifest.json")).unwrap(),
+        )
+        .unwrap();
+        for entry in manifest["clips"].as_array().unwrap() {
+            let mut assets = Assets::default();
+            let file = entry["file"].as_str().unwrap();
+            let path = root.join("vfx/hovl_markers").join(file);
+            let clip = load_clip(&mut assets, &path).unwrap();
+            assert!(
+                (clip.duration() - entry["visible_duration_seconds"].as_f64().unwrap() as f32)
+                    .abs()
+                    < 1e-5,
+                "{file}"
+            );
+            assert!(clip.max.is_finite() && clip.min.is_finite() && clip.max != clip.min);
+        }
     }
 }

@@ -49,7 +49,15 @@ pub enum BoxPick {
     Housing { distance: f32 },
 }
 
+// A small, massless, cursor-driven body pulls the box at the actual hit
+// point. The joint allows gravity and tray contacts to rotate it freely.
+struct Grip {
+    anchor: RigidBodyHandle,
+    local: Vec3,
+}
+
 pub struct PillPhysics {
+    grip: Option<Grip>,
     world: PhysicsWorld,
     housing: RigidBodyHandle,
     shell: ColliderHandle,
@@ -76,8 +84,8 @@ impl PillPhysics {
         let (housing, shell) = world.insert(
             RigidBodyBuilder::dynamic()
                 .pose(pose(prop.transform))
-                .linear_damping(0.45)
-                .angular_damping(0.85)
+                .linear_damping(0.35)
+                .angular_damping(1.5)
                 .ccd_enabled(true),
             compound(&HOUSING)
                 .mass(0.055)
@@ -136,6 +144,7 @@ impl PillPhysics {
         }
         world.step();
         Ok(Self {
+            grip: None,
             world,
             housing,
             shell,
@@ -171,25 +180,76 @@ impl PillPhysics {
         })
     }
 
+    fn release_grip(&mut self) {
+        if let Some(grip) = self.grip.take() {
+            // Removing the body also removes its attached impulse joint.
+            self.world.remove_body(grip.anchor);
+            self.world.bodies[self.housing].set_angular_damping(1.5);
+        }
+    }
+
+    pub fn restore_housing(&mut self, start: Mat4) {
+        self.release_grip();
+        let body = &mut self.world.bodies[self.housing];
+        body.set_position(pose(start), true);
+        body.set_linvel(Vector::ZERO, true);
+        body.set_angvel(Vector::ZERO, true);
+    }
+
+    fn drive_housing(&mut self, hit: Vec3, mut target: Vec3) {
+        let transform = body_matrix(&self.world.bodies[self.housing], Vec3::ONE);
+        let grip = self.grip.get_or_insert_with(|| {
+            let local = transform.inverse().transform_point3(hit);
+            let anchor = self
+                .world
+                .insert_body(RigidBodyBuilder::kinematic_position_based().translation(vector(hit)));
+            self.world.insert_impulse_joint(
+                anchor,
+                self.housing,
+                SphericalJointBuilder::new().local_anchor2(vector(local)),
+            );
+            self.world.bodies[self.housing].set_angular_damping(3.0);
+            Grip { anchor, local }
+        });
+        let ray = Ray::new(vector(target + Vec3::Y * 0.5), -Vector::Y);
+        let filter = QueryFilter::default().groups(groups(CONTAINER, WORLD));
+        if let Some((_, distance)) = self.world.cast_ray(&ray, 1.5, true, filter) {
+            let support = target.y + 0.5 - distance;
+            let grip_y = transform.transform_point3(grip.local).y;
+            let mut bottom = f32::INFINITY;
+            for x in [-0.055, 0.055] {
+                for y in [0.0, 0.055] {
+                    for z in [-0.079, 0.082 + self.drawer_transform.w_axis.z] {
+                        bottom = bottom.min(transform.transform_point3(Vec3::new(x, y, z)).y);
+                    }
+                }
+            }
+            target.y = target.y.max(support + grip_y - bottom + 0.0005);
+        }
+        let anchor = &mut self.world.bodies[grip.anchor];
+        let at = from_vector(anchor.translation());
+        anchor.set_next_kinematic_translation(vector(at.move_towards(target, 2.0 * STEP)));
+    }
+
     pub fn update(
         &mut self,
         dt: f32,
         prop: &mut ModelProp,
         target: Option<(usize, Vec3)>,
-        housing_target: Option<Vec3>,
+        housing_target: Option<(Vec3, Vec3)>,
     ) {
         self.debt = (self.debt + dt).min(STEP * MAX_STEPS);
         let drawer_transform = prop.node_model_transform(self.drawer_node);
         self.move_drawer(drawer_transform, prop.transform);
         let held = target.map(|(node, _)| node);
         self.update_gravity(held);
+        if housing_target.is_none() {
+            self.release_grip();
+        }
         while self.debt >= STEP {
             self.keep_closed_contents(held);
-            if let Some(target) = housing_target {
-                let body = &mut self.world.bodies[self.housing];
-                let delta = target - from_vector(body.translation());
-                let velocity = (Vec3::new(delta.x, 0.0, delta.z) * 24.0).clamp_length_max(1.0);
-                body.set_linvel(vector(velocity) + Vector::Y * body.linvel().y, true);
+            if let Some((hit, target)) = housing_target {
+                self.drive_housing(hit, target);
             }
             if let Some((node, target)) = target
                 && let Some(pill) = self.pills.iter().find(|pill| pill.node == node)
@@ -240,7 +300,9 @@ impl PillPhysics {
         }
         for pill in &mut self.pills {
             if self.held == Some(pill.node) {
-                self.world.bodies[pill.body].set_gravity_scale(1.0, true);
+                let body = &mut self.world.bodies[pill.body];
+                body.set_gravity_scale(1.0, true);
+                body.set_linvel(body.linvel().clamp_length_max(0.15), true);
             }
             if held == Some(pill.node) {
                 pill.enclosed = false;

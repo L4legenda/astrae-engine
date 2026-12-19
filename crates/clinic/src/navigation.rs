@@ -4,7 +4,8 @@
 
 use std::collections::VecDeque;
 
-use glam::{Mat3, Quat, Vec2, Vec3};
+use crate::scene::RoomEdits;
+use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec3Swizzles};
 use serde::Deserialize;
 
 use crate::rooms::Room;
@@ -75,7 +76,6 @@ fn crosses(start: Vec2, end: Vec2, rect: Rect2) -> bool {
 
 #[derive(Deserialize)]
 struct RawObstacle {
-    #[allow(dead_code)]
     node: Option<String>,
     center: [f32; 3],
     half_size: [f32; 3],
@@ -93,7 +93,12 @@ pub struct RoomNav {
 }
 
 impl RoomNav {
-    pub fn new(room: Room) -> Self {
+    #[cfg(test)]
+    fn new(room: Room) -> Self {
+        Self::from_edits(room, &RoomEdits::default())
+    }
+
+    pub fn from_edits(room: Room, edits: &RoomEdits) -> Self {
         let (min, max, floors, clearance, step, source): (_, _, Vec<Rect2>, _, _, &str) = match room
         {
             Room::Corridor => (
@@ -117,15 +122,32 @@ impl RoomNav {
             ),
             Room::Office => unreachable!("the office owns its gameplay navigation"),
         };
-        let blockers: Vec<Rect2> = serde_json::from_str::<Vec<RawObstacle>>(source)
+        let mut blockers: Vec<Rect2> = serde_json::from_str::<Vec<RawObstacle>>(source)
             .expect("bundled room collision data is valid")
             .into_iter()
+            .filter(|shape| {
+                shape
+                    .node
+                    .as_ref()
+                    .is_none_or(|name| !edits.deleted.contains(name))
+            })
             .map(|shape| {
-                let center = Vec2::new(shape.center[0], shape.center[2]);
-                let half = Vec2::new(shape.half_size[0], shape.half_size[2]);
-                Rect2::from_center_size(center, (half + Vec2::splat(clearance)) * 2.0)
+                let mut center = Vec3::from(shape.center);
+                let mut half = Vec3::from(shape.half_size);
+                if let Some(delta) = shape.node.as_ref().and_then(|name| edits.moved.get(name)) {
+                    center = delta.transform_point3(center);
+                    half = Mat3::from_mat4(*delta).abs() * half;
+                }
+                Rect2::from_center_size(center.xz(), (half.xz() + Vec2::splat(clearance)) * 2.0)
             })
             .collect();
+        blockers.extend(edits.placed.iter().filter_map(|&(pose, half)| {
+            let center = pose.w_axis.truncate();
+            let half = Mat3::from_mat4(pose).abs() * half;
+            (center.y + half.y > 0.08 && center.y - half.y < 1.8).then(|| {
+                Rect2::from_center_size(center.xz(), (half.xz() + Vec2::splat(clearance)) * 2.0)
+            })
+        }));
         let columns = ((max.x - min.x) / step).ceil() as usize;
         let rows = ((max.y - min.y) / step).ceil() as usize;
         let mut navigation = Self {
@@ -362,13 +384,44 @@ pub enum ObstacleKind {
     Other,
 }
 
+const OBSTACLE_NAMES: [&str; OFFICE_OBSTACLES.len()] = [
+    "EntranceDoor",
+    "DoctorDesk",
+    "DoctorChair",
+    "VisitorChair_Left",
+    "VisitorChair_Right",
+    "ExaminationCouch",
+    "PrivacyScreen",
+    "MedicalTrolley",
+    "RecordsCabinet",
+    "MedicalCabinet",
+    "WaterDispenser",
+    "OfficePlant",
+    "WasteBin",
+    "RobeRack",
+];
+
 struct CollisionBox {
+    kind: ObstacleKind,
     center: Vec3,
     half_size: Vec3,
     rotation: Quat,
 }
 
 impl CollisionBox {
+    fn new(pose: Mat4, half_size: Vec3, kind: ObstacleKind) -> Self {
+        let (_, rotation, center) = pose.to_scale_rotation_translation();
+        let rotation = rotation.normalize();
+        // Non-uniformly scaled parents can skew the authored box.
+        let axes = Mat3::from_quat(rotation.inverse()) * Mat3::from_mat4(pose);
+        Self {
+            kind,
+            center,
+            rotation,
+            half_size: axes.abs() * half_size,
+        }
+    }
+
     fn navigation_bounds(&self) -> Option<Rect2> {
         let rotated = Mat3::from_quat(self.rotation).abs() * self.half_size;
         if self.center.y + rotated.y <= 0.08 || self.center.y - rotated.y >= 1.8 {
@@ -391,14 +444,44 @@ pub struct OfficeNav {
 
 impl Default for OfficeNav {
     fn default() -> Self {
-        let boxes: Vec<_> = OFFICE_OBSTACLES
+        Self::from_edits(&RoomEdits::default())
+    }
+}
+
+impl OfficeNav {
+    pub fn from_edits(edits: &RoomEdits) -> Self {
+        let mut boxes: Vec<_> = OFFICE_OBSTACLES
             .iter()
-            .map(|source| CollisionBox {
-                center: source.center,
-                half_size: source.half_size,
-                rotation: Quat::from_rotation_y(source.yaw),
+            .zip(OBSTACLE_NAMES)
+            .filter(|(_, name)| !edits.deleted.contains(*name))
+            .map(|(source, name)| {
+                let kind = match name {
+                    "EntranceDoor" => ObstacleKind::Door,
+                    "DoctorDesk" => ObstacleKind::Desk,
+                    "DoctorChair" => ObstacleKind::Chair,
+                    "RobeRack" => ObstacleKind::RobeRack,
+                    _ => ObstacleKind::Other,
+                };
+                let rotation = Quat::from_rotation_y(source.yaw);
+                if let Some(delta) = edits.moved.get(name) {
+                    let pose = *delta * Mat4::from_rotation_translation(rotation, source.center);
+                    CollisionBox::new(pose, source.half_size, kind)
+                } else {
+                    CollisionBox {
+                        kind,
+                        center: source.center,
+                        half_size: source.half_size,
+                        rotation,
+                    }
+                }
             })
             .collect();
+        boxes.extend(
+            edits
+                .placed
+                .iter()
+                .map(|&(pose, half)| CollisionBox::new(pose, half, ObstacleKind::Other)),
+        );
         let blockers: Vec<_> = boxes
             .iter()
             .filter_map(CollisionBox::navigation_bounds)
@@ -586,14 +669,7 @@ impl OfficeNav {
                     obstacle.half_size.to_array(),
                     limit,
                 )?;
-                let kind = match index {
-                    0 => ObstacleKind::Door,
-                    1 => ObstacleKind::Desk,
-                    2 => ObstacleKind::Chair,
-                    13 => ObstacleKind::RobeRack,
-                    _ => ObstacleKind::Other,
-                };
-                Some((hit, kind, index))
+                Some((hit, obstacle.kind, index))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0))
     }
@@ -670,6 +746,32 @@ mod tests {
         let route = nav.path(start, goal).expect("connected");
         assert_eq!(route.last(), Some(&goal));
         assert!(route.len() > 1);
+    }
+
+    #[test]
+    fn moved_deleted_and_new_obstacles_update_navigation() {
+        let mut edits = RoomEdits::default();
+        let plant = Vec2::new(2.33, 2.69);
+        assert!(!RoomNav::new(Room::Toilet).contains(plant));
+        edits.moved.insert(
+            "CornerPlant".into(),
+            Mat4::from_translation(Vec3::new(-2.33, 0.0, -2.69)),
+        );
+        let moved = RoomNav::from_edits(Room::Toilet, &edits);
+        assert!(moved.contains(plant));
+        assert!(!moved.contains(Vec2::ZERO));
+        edits.deleted.insert("CornerPlant".into());
+        edits.placed.push((
+            Mat4::from_translation(Vec3::new(1.0, 0.5, 1.0)),
+            Vec3::splat(0.2),
+        ));
+        edits.placed.push((
+            Mat4::from_translation(Vec3::new(0.0, 2.5, 0.0)),
+            Vec3::splat(0.2),
+        ));
+        let placed = RoomNav::from_edits(Room::Toilet, &edits);
+        assert!(placed.contains(plant) && placed.contains(Vec2::ZERO));
+        assert!(!placed.contains(Vec2::ONE));
     }
 
     #[test]

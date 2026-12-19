@@ -2,7 +2,7 @@
 //! patient visits, stress and the cinematic camera rig.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use astrae_assets::Assets;
@@ -10,7 +10,7 @@ use astrae_assets::model::{PbrMaterialId, TextureId};
 use glam::{Mat4, Quat, Vec2, Vec3};
 
 use crate::character::{Character, Motion, ROBE_ASSET};
-use crate::dialogue::runtime::{DialogueEvent, DialoguePhase, DialogueState};
+use crate::dialogue::runtime::{DialogueEvent, DialogueState};
 use crate::injection::{CAPACITY, Injection, PLUNGER_TRAVEL};
 use crate::injection_physics::{
     KitPhysics, NEEDLE_OFFSET, NEEDLE_STRETCH, PORT_Y, Part, TIP_Y, syringe_start, vial_start,
@@ -79,11 +79,6 @@ impl OfficeWalk {
             speed: 0.0,
             path: VecDeque::new(),
         }
-    }
-
-    pub fn route_to(&mut self, goal: Vec2) {
-        self.path.clear();
-        self.path.push_back(goal);
     }
 
     pub fn stop(&mut self) {
@@ -218,7 +213,6 @@ impl DialogueFlow {
     ) {
         let just_seated = seated && !self.previously_seated;
         self.previously_seated = seated;
-        let opening = self.opening.clone();
         match &mut self.phase {
             FlowPhase::WaitingForCharacter => {
                 let delay = if self.opening == "intro" { 2.0 } else { 0.35 };
@@ -231,7 +225,7 @@ impl DialogueFlow {
                 *timer -= dt;
                 if *timer <= 0.0 && !dialogue_busy {
                     let id = if *shot == DialogueShot::Opening {
-                        opening.clone()
+                        self.opening.clone()
                     } else {
                         "seated".to_owned()
                     };
@@ -258,7 +252,7 @@ enum PatientPhase {
     #[default]
     WaitingForInvitation,
     Loading {
-        model_path: String,
+        model_path: PathBuf,
         arrival_delay: f32,
     },
     AtDoor(f32),
@@ -277,10 +271,9 @@ enum PatientPhase {
 #[derive(serde::Deserialize)]
 pub struct PatientCase {
     pub id: String,
-    pub name: String,
-    pub age: u16,
+    #[serde(default)]
     pub rapid_breathing: bool,
-    npc_scene: String,
+    npc_scene: PathBuf,
     complaint: String,
     report: String,
 }
@@ -291,7 +284,31 @@ impl PatientCase {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SeatPlacement {
+    position: Vec3,
+    yaw: f32,
+    approach: Vec2,
+}
+
+impl SeatPlacement {
+    fn new(
+        edits: &crate::scene::RoomEdits,
+        node: &str,
+        position: Vec3,
+        yaw: f32,
+        approach: Vec2,
+    ) -> Self {
+        Self {
+            position: edits.anchor(node, position),
+            yaw: edits.seat_yaw(node, yaw),
+            approach: edits.approach(node, approach),
+        }
+    }
+}
+
 pub struct Patients {
+    seat: SeatPlacement,
     queue: Vec<PatientCase>,
     index: usize,
     pub earnings: u32,
@@ -304,14 +321,35 @@ pub struct Patients {
 
 #[derive(serde::Deserialize)]
 struct PatientIndex {
+    #[serde(default)]
+    authored: std::collections::HashMap<String, AuthoredDialogue>,
     patient_queue: Vec<PatientCase>,
 }
 
+#[derive(serde::Deserialize)]
+struct AuthoredDialogue {
+    asset: String,
+}
+
 impl Patients {
-    pub fn load(root: &Path) -> Result<Self> {
+    pub fn load(
+        root: &Path,
+        library: &mut crate::dialogue::DialogueLibrary,
+        edits: &crate::scene::RoomEdits,
+    ) -> Result<Self> {
         let path = crate::asset_paths::resolve_asset_path(root, "dialogue/index.json")?;
-        let index: PatientIndex = serde_json::from_slice(&std::fs::read(root.join(path))?)?;
+        let mut index: PatientIndex = serde_json::from_slice(&std::fs::read(root.join(path))?)?;
+        for (id, dialogue) in &index.authored {
+            library.preload(id, &dialogue.asset)?;
+        }
+        let paths = crate::asset_paths::Redirects::read(root)?;
+        for case in &mut index.patient_queue {
+            library.preload(&case.dialogue_id("complaint"), &case.complaint)?;
+            library.preload(&case.dialogue_id("report"), &case.report)?;
+            case.npc_scene = root.join(paths.resolve(&case.npc_scene)?);
+        }
         Ok(Self {
+            seat: SeatPlacement::new(edits, "VisitorChair_Right", PATIENT_SEAT, 0.0, APPROACH),
             queue: index.patient_queue,
             index: 0,
             earnings: 0,
@@ -321,6 +359,13 @@ impl Patients {
             pending_diagnosis: None,
             diagnosis: None,
         })
+    }
+
+    pub fn preload_models(&self, assets: &mut Assets) -> Result<()> {
+        for case in &self.queue {
+            assets.load_model(&case.npc_scene)?;
+        }
+        Ok(())
     }
 
     pub fn patient_count(&self) -> usize {
@@ -350,17 +395,6 @@ impl Patients {
 
     pub fn report_is_open(&self) -> bool {
         matches!(self.phase, PatientPhase::Report(_))
-    }
-
-    pub fn clipboard_visible(&self) -> bool {
-        matches!(
-            self.phase,
-            PatientPhase::DeliveringClipboard(_)
-                | PatientPhase::Complaint
-                | PatientPhase::Consultation
-                | PatientPhase::Report(_)
-                | PatientPhase::StandingUp(_)
-        )
     }
 
     /// Progress of the clipboard paper fading out while the patient stands.
@@ -552,25 +586,15 @@ impl Patients {
         }
     }
 
-    /// Returns true when the patient's desired direction changed enough for
-    /// the caller to render; mostly a normal update with side effects.
     fn update(
         &mut self,
         dt: f32,
-        seated: bool,
         dialogue_busy: bool,
         assets: &mut Assets,
-        root: &Path,
         requests: &mut Vec<String>,
         stress: &mut Stress,
         nav: &OfficeNav,
     ) {
-        if !seated {
-            if !matches!(self.phase, PatientPhase::WaitingForInvitation) {
-                self.dismiss();
-            }
-            return;
-        }
         if let PatientPhase::Loading {
             model_path,
             arrival_delay,
@@ -580,8 +604,7 @@ impl Patients {
             if *arrival_delay > 0.0 {
                 return;
             }
-            let path = model_path.clone();
-            match Character::spawn(assets, &root.join(path), ENTRANCE, 0.0, PATIENT_SCALE) {
+            match Character::spawn(assets, model_path, ENTRANCE, 0.0, PATIENT_SCALE) {
                 Ok(mut character) => {
                     character.set_motion(Motion::Idle, assets);
                     self.actor = Some(character);
@@ -601,7 +624,7 @@ impl Patients {
                 *timer -= dt;
                 if *timer <= 0.0 {
                     let mut walk = OfficeWalk::new(0.0);
-                    match nav.path(Vec2::new(ENTRANCE.x, ENTRANCE.z), APPROACH) {
+                    match nav.path(xz(ENTRANCE), self.seat.approach) {
                         Some(path) => {
                             walk.path = path.into();
                             self.phase = PatientPhase::Walking(walk);
@@ -618,8 +641,8 @@ impl Patients {
                     if let Some(speed) = walk.advance(&mut actor.position, &mut actor.yaw, dt) {
                         actor.set_motion(Motion::Walk(speed), assets);
                     } else {
-                        actor.position = PATIENT_SEAT;
-                        actor.yaw = 0.0;
+                        actor.position = self.seat.position;
+                        actor.yaw = self.seat.yaw;
                         actor.set_motion(Motion::Sit, assets);
                         self.phase = PatientPhase::Sitting(1.0);
                     }
@@ -641,13 +664,19 @@ impl Patients {
                 }
             }
             PatientPhase::StandingUp(timer) => {
+                *timer = (*timer - dt).max(0.0);
+                let approach = self.seat.approach;
                 if let Some(actor) = self.actor.as_mut() {
                     actor.set_motion(Motion::Stand, assets);
+                    let t = 1.0 - *timer / VISITOR_STAND_SECONDS;
+                    let standing = Vec3::new(approach.x, 0.0, approach.y);
+                    actor.position = self.seat.position.lerp(standing, t * t * (3.0 - 2.0 * t));
                 }
-                *timer = (*timer - dt).max(0.0);
-                if *timer <= 0.0 {
-                    let mut walk = OfficeWalk::new(0.0);
-                    match nav.path(APPROACH, Vec2::new(ENTRANCE.x, ENTRANCE.z)) {
+                if self.actor.is_none() {
+                    finished_departure = true;
+                } else if *timer <= 0.0 {
+                    let mut walk = OfficeWalk::new(self.seat.yaw);
+                    match nav.path(approach, xz(ENTRANCE)) {
                         Some(path) => {
                             walk.path = path.into();
                             self.phase = PatientPhase::Leaving(walk);
@@ -670,11 +699,9 @@ impl Patients {
                     finished_departure = true;
                 }
             }
-            PatientPhase::BreakPending => {
-                if !dialogue_busy {
-                    requests.push("shift_break".to_owned());
-                    self.phase = PatientPhase::BreakDialogue;
-                }
+            PatientPhase::BreakPending if !dialogue_busy => {
+                requests.push("shift_break".to_owned());
+                self.phase = PatientPhase::BreakDialogue;
             }
             _ => {}
         }
@@ -693,7 +720,7 @@ impl Patients {
         matches!(
             self.phase,
             PatientPhase::Consultation | PatientPhase::Report(_)
-        ) && hit_capsule(PATIENT_SEAT, ray_origin, ray_direction, max_distance)
+        ) && hit_capsule(self.seat.position, ray_origin, ray_direction, max_distance)
     }
 
     fn open_report(&mut self, requests: &mut Vec<String>) {
@@ -977,6 +1004,7 @@ pub enum Hover {
     Chair,
     Desk,
     Door,
+    LockedDoor,
     RobeRack,
     Book,
     Kit,
@@ -1004,10 +1032,11 @@ struct PillItemDrag {
 
 struct HousingDrag {
     start_mouse: Vec2,
-    start_translation: Vec3,
+    start_pose: Mat4,
     target: Vec3,
     start_hit: Vec3,
-    plane_y: f32,
+    plane_normal: Vec3,
+    lift: f32,
     moved: bool,
 }
 
@@ -1030,7 +1059,6 @@ struct PaperStamp {
     notes: usize,
     diagnosis: Option<String>,
     editing_revision: Option<u64>,
-    hovered: Option<PaperAction>,
 }
 
 struct ClipboardPaper {
@@ -1051,6 +1079,8 @@ struct PrintedPaper {
 }
 
 pub struct Office {
+    seat: SeatPlacement,
+    door_approach: Vec2,
     pub level: Level,
     pub door_highlight: crate::interaction_outline::DoorHighlight,
     pub workstation_outlines: [Option<crate::scene::SceneObject>; 2],
@@ -1094,9 +1124,17 @@ pub struct Office {
 }
 
 impl Office {
-    pub fn new(level: Level, player: Character, patients: Patients) -> Option<Self> {
+    pub fn new(
+        level: Level,
+        player: Character,
+        patients: Patients,
+        opening: String,
+    ) -> Option<Self> {
         let camera = OfficeCamera::new(&level)?;
         Some(Self {
+            seat: SeatPlacement::new(&level.edits, "DoctorChair", SEAT, SEAT_YAW, SEAT_APPROACH),
+            door_approach: level.edits.approach("EntranceDoor", DOOR_APPROACH),
+            nav: OfficeNav::from_edits(&level.edits),
             level,
             workstation_outlines: [None; 2],
             door_highlight: Default::default(),
@@ -1104,11 +1142,10 @@ impl Office {
             seated: false,
             walk: OfficeWalk::new(SPAWN_YAW),
             arrival: Arrival::Idle,
-            flow: DialogueFlow::new("intro".to_owned()),
+            flow: DialogueFlow::new(opening),
             patients,
             camera,
             requests: Vec::new(),
-            nav: OfficeNav::default(),
             pending_travel: None,
             upcoming_travel: None,
             handbook_open: false,
@@ -1138,6 +1175,7 @@ impl Office {
 
     /// Place the desk props that the original game spawns at startup.
     pub fn add_props(&mut self, assets: &mut Assets, root: &Path) -> Result<()> {
+        let paths = crate::asset_paths::Redirects::read(root)?;
         self.door_highlight = crate::interaction_outline::DoorHighlight::prepare(
             assets,
             &self.level,
@@ -1149,7 +1187,7 @@ impl Office {
         let clipboard = Mat4::from_translation(CLIPBOARD_TARGET);
         let pill_box = ModelProp::spawn(
             assets,
-            &root.join("models/pill_box/pill_box.glb"),
+            &root.join(paths.resolve("models/pill_box/pill_box.glb")?),
             pill_box,
             None,
         )?;
@@ -1157,7 +1195,7 @@ impl Office {
         self.props.push(pill_box);
         let mut syringe = ModelProp::spawn(
             assets,
-            &root.join("models/injection_kit/syringe.glb"),
+            &root.join(paths.resolve("models/injection_kit/syringe.glb")?),
             syringe_start(),
             None,
         )?;
@@ -1167,13 +1205,13 @@ impl Office {
         self.props.push(syringe);
         self.props.push(ModelProp::spawn(
             assets,
-            &root.join("models/injection_kit/vial.glb"),
+            &root.join(paths.resolve("models/injection_kit/vial.glb")?),
             vial_start(),
             None,
         )?);
         self.props.push(ModelProp::spawn(
             assets,
-            &root.join("models/patient_clipboard/patient_clipboard.glb"),
+            &root.join(paths.resolve("models/patient_clipboard/patient_clipboard.glb")?),
             clipboard,
             None,
         )?);
@@ -1197,36 +1235,61 @@ impl Office {
         }
         let mut rack = ModelProp::spawn(
             assets,
-            &root.join("models/furniture/robe_rack/robe_rack.glb"),
+            &root.join(paths.resolve("models/furniture/robe_rack/robe_rack.glb")?),
             Mat4::from_translation(Vec3::new(3.18, 0.0, -2.42)),
             None,
         )?;
         rack.prepare_outlines(assets);
         self.props.push(rack);
-        // Replace the static book from the converted level with the animated
-        // handbook GLB so its Open/Page morph targets can play.
-        if let Some(indices) = self.level.groups.get("Book").cloned() {
-            self.level.hidden_objects.extend(indices);
-        }
-        let book_transform = self
-            .level
-            .named
-            .get("Book")
-            .copied()
-            .unwrap_or_else(|| Mat4::from_translation(Vec3::new(-2.8907, 1.1970, -2.6223)));
-        match ModelProp::spawn(
-            assets,
-            &root.join("scenes/desk_handbook.glb"),
-            book_transform,
-            None,
-        ) {
-            Ok(mut book) => {
-                book.pair_book_pages(assets);
-                self.book_prop = Some(book);
-            }
-            Err(error) => eprintln!("Cannot load the animated handbook: {error:#}"),
+        // Keep the solid FBX closed book on the desk while not reading. Thin
+        // layered sheets would shimmer at a distance and consume a morph update.
+        if let Some(&transform) = self.level.named.get("Book") {
+            let mut book = ModelProp::spawn(
+                assets,
+                &root.join(paths.resolve("scenes/desk_handbook.glb")?),
+                transform,
+                None,
+            )?;
+            book.pair_book_pages(assets);
+            book.visible = !self.level.groups.contains_key("Book");
+            self.book_prop = Some(book);
         }
         Ok(())
+    }
+
+    pub fn sync_handbook(&mut self, handbook: &crate::handbook::Handbook, assets: &mut Assets) {
+        let Some(book) = &mut self.book_prop else {
+            return;
+        };
+        let visible = handbook.is_visible();
+        let fractions = handbook.fractions();
+        if self.handbook_open == visible && self.book_fractions == fractions {
+            return;
+        }
+        if visible != self.handbook_open
+            && let Some(parts) = self.level.groups.get("Book")
+        {
+            book.visible = visible;
+            for &index in parts {
+                if visible {
+                    self.level.hidden_objects.insert(index);
+                } else {
+                    self.level.hidden_objects.remove(&index);
+                }
+            }
+        }
+        self.handbook_open = visible;
+        self.book_fractions = fractions;
+        if book.visible {
+            book.set_clip_fractions(
+                assets,
+                &[
+                    ("Open", fractions.open),
+                    ("Page01", fractions.page01),
+                    ("Page02", fractions.page02),
+                ],
+            );
+        }
     }
 
     /// Hide the coat hanging on the rack once the hero is wearing it.
@@ -1236,12 +1299,11 @@ impl Office {
         }
     }
 
-    /// Debug/automation helper: sit at the doctor's chair immediately.
-    pub fn debug_sit(&mut self, assets: &mut Assets) {
+    pub fn sit(&mut self, assets: &Assets) {
         self.walk.stop();
-        self.player.position = SEAT;
-        self.player.yaw = SEAT_YAW;
-        self.walk.yaw = SEAT_YAW;
+        self.player.position = self.seat.position;
+        self.player.yaw = self.seat.yaw;
+        self.walk.yaw = self.seat.yaw;
         self.seated = true;
         self.player.set_motion(Motion::Sit, assets);
     }
@@ -1257,7 +1319,7 @@ impl Office {
     }
 
     /// Contact point where the pointer ray meets the seated patient's skinned
-    /// mesh (falls back to the authored capsule if the mesh is unavailable).
+    /// mesh. The coarser invitation capsule is never used for tool contact.
     pub fn patient_contact(
         &self,
         input: &crate::game::Input,
@@ -1275,7 +1337,7 @@ impl Office {
         let (origin, direction) = self.camera.ray(mouse, input.screen_size, aspect)?;
         let actor = self.patients.actor()?;
         let hit = actor.raycast(assets, origin, direction, 100.0)?;
-        let chest = hit.point.y > PATIENT_SEAT.y + 0.55 && hit.point.y < PATIENT_SEAT.y + 1.35;
+        let chest = actor.on_chest(hit.point);
         Some(PatientContact {
             point: hit.point,
             normal: hit.normal,
@@ -1349,6 +1411,7 @@ impl Office {
         state: &DialogueState,
         input: &crate::game::Input,
     ) {
+        let previous_hover = self.paper_hover;
         self.paper_hover = self.paper_action_at(input);
         let Some(paper) = &mut self.clipboard_paper else {
             return;
@@ -1358,17 +1421,26 @@ impl Office {
             paper.stamp = None;
             return;
         }
-        let Some(case) = self.patients.current_case() else {
+        if self.patients.current_case().is_none() {
             return;
-        };
+        }
         let stamp = PaperStamp {
             visit: self.patients.current_index(),
             notes: self.patients.notes.len(),
             diagnosis: self.patients.diagnosis.clone(),
             editing_revision: self.report_paper.then(|| state.revision()),
-            hovered: self.paper_hover,
         };
         if paper.stamp.as_ref() == Some(&stamp) {
+            if let Some(printed) = &paper.rendered {
+                paper::update_hover(
+                    assets,
+                    printed.texture,
+                    &paper.fonts,
+                    &paper.rows,
+                    previous_hover,
+                    self.paper_hover,
+                );
+            }
             return;
         }
         let choices = self.report_paper.then(|| {
@@ -1376,19 +1448,17 @@ impl Office {
                 .choices()
                 .into_iter()
                 .enumerate()
-                .filter(|(_, choice)| !state.choice_is_exit(choice))
+                .filter(|(_, choice)| !choice.next_id.is_empty())
                 .map(|(index, choice)| (index, choice.text.as_str()))
                 .collect::<Vec<_>>()
         });
         let (rgba, rows) = paper::render_paper(
             &paper.fonts,
             PaperContent {
-                name: &case.name,
-                age: case.age,
                 notes: &self.patients.notes,
                 diagnosis: stamp.diagnosis.as_deref(),
                 choices: choices.as_deref(),
-                hovered: stamp.hovered,
+                hovered: self.paper_hover,
             },
         );
         if let Some(printed) = &paper.rendered {
@@ -1422,7 +1492,6 @@ impl Office {
         paper.rows = rows;
     }
 
-    #[cfg(test)]
     pub fn paper_row_world(&self, action: PaperAction) -> Option<Vec3> {
         let paper = self.clipboard_paper.as_ref()?;
         let row = paper.rows.iter().find(|row| row.action == action)?;
@@ -1439,7 +1508,7 @@ impl Office {
         )
     }
 
-    fn hover_target(&self, input: &crate::game::Input) -> Hover {
+    fn hover_target(&self, input: &crate::game::Input, assets: &Assets) -> Hover {
         let Some(mouse) = input.mouse_position else {
             return Hover::None;
         };
@@ -1494,26 +1563,41 @@ impl Office {
         match kind {
             ObstacleKind::Chair => Hover::Chair,
             ObstacleKind::Desk => Hover::Desk,
-            ObstacleKind::Door if self.patients.is_complete() => Hover::Door,
+            ObstacleKind::Door => {
+                let ray = crate::picking::Ray { origin, direction };
+                let visible = ray.level(assets, &self.level).is_some_and(|(object, _)| {
+                    self.level
+                        .groups
+                        .get("EntranceDoor")
+                        .is_some_and(|parts| parts.contains(&object))
+                });
+                if !visible {
+                    Hover::None
+                } else if self.patients.is_complete() {
+                    Hover::Door
+                } else {
+                    Hover::LockedDoor
+                }
+            }
             ObstacleKind::RobeRack if !self.player.has_robe() => Hover::RobeRack,
             _ => Hover::None,
         }
     }
 
-    fn update_hover(&mut self, input: &crate::game::Input, dialogue_busy: bool) {
-        self.hovered = if dialogue_busy || self.flow.locks_controls() {
+    fn update_hover(&mut self, input: &crate::game::Input, dialogue_busy: bool, assets: &Assets) {
+        self.hovered = if self.controls_locked(dialogue_busy) {
             Hover::None
         } else {
-            self.hover_target(input)
+            self.hover_target(input, assets)
         };
         for (index, prop) in self.props.iter_mut().enumerate() {
-            let lit = match (self.hovered, index) {
-                (Hover::PillBox, 0) => true,
-                (Hover::Kit, 1 | 2) => true,
-                (Hover::Clipboard, CLIPBOARD_PROP) => true,
-                (Hover::RobeRack, 4) => true,
-                _ => false,
-            };
+            let lit = matches!(
+                (self.hovered, index),
+                (Hover::PillBox, 0)
+                    | (Hover::Kit, 1 | 2)
+                    | (Hover::Clipboard, CLIPBOARD_PROP)
+                    | (Hover::RobeRack, 4)
+            );
             prop.glow = if lit { HOVER_GLOW } else { [0.0; 4] };
         }
     }
@@ -1591,14 +1675,13 @@ impl Office {
 
     fn book_hit(&self, origin: Vec3, direction: Vec3) -> Option<f32> {
         let transform = self.level.named.get("Book").copied()?;
-        let (_, rotation, _) = transform.to_scale_rotation_translation();
-        let center = transform.transform_point3(Vec3::new(0.0, 0.012, 0.0));
+        let inverse = transform.inverse();
         ray_box(
-            origin,
-            direction,
-            center,
-            Vec3::new(0.24, 0.05, 0.18),
-            rotation,
+            inverse.transform_point3(origin),
+            inverse.transform_vector3(direction),
+            Vec3::new(0.108, 0.012, 0.0),
+            Vec3::new(0.120, 0.015, 0.156),
+            Quat::IDENTITY,
             100.0,
         )
     }
@@ -1625,8 +1708,8 @@ impl Office {
     fn stand_up(&mut self) {
         let approach = self
             .nav
-            .closest_walkable(SEAT_APPROACH)
-            .unwrap_or(SEAT_APPROACH);
+            .closest_walkable(self.seat.approach)
+            .unwrap_or(self.seat.approach);
         self.player.position = Vec3::new(approach.x, 0.0, approach.y);
         self.player.yaw = self.walk.yaw;
         self.seated = false;
@@ -1649,28 +1732,29 @@ impl Office {
             dialogue_busy,
             &mut self.requests,
         );
-        self.patients.update(
-            dt,
-            self.seated,
-            dialogue_busy,
-            assets,
-            root,
-            &mut self.requests,
-            stress,
-            &self.nav,
-        );
-        self.dismiss_patient_if_standing();
+        if self.seated {
+            self.patients.update(
+                dt,
+                dialogue_busy,
+                assets,
+                &mut self.requests,
+                stress,
+                &self.nav,
+            );
+        } else {
+            self.dismiss_patient_if_standing();
+        }
         self.update_clipboard();
-        self.update_hover(input, dialogue_busy);
+        self.update_hover(input, dialogue_busy, assets);
         self.door_highlight
             .update(matches!(self.hovered, Hover::Door), dt);
-        if !dialogue_busy && !self.flow.locks_controls() {
+        if !self.controls_locked(dialogue_busy) {
             self.handle_pointer(input, assets);
         }
         if self.handbook_open {
             self.handle_book_pointer(input);
         }
-        let busy = dialogue_busy || self.flow.locks_controls();
+        let busy = self.controls_locked(dialogue_busy);
         self.update_housing_drag(input, assets, busy);
         self.update_pill_drag(input, busy);
         self.update_pill_box_drag(dt, input, assets, busy);
@@ -1687,19 +1771,8 @@ impl Office {
                 .housing_drag
                 .as_ref()
                 .filter(|drag| drag.moved)
-                .map(|drag| drag.target);
+                .map(|drag| (drag.start_hit, drag.target));
             physics.update(dt, prop, target, housing_target);
-        }
-        if let Some(book) = &mut self.book_prop {
-            let fractions = self.book_fractions;
-            book.set_clip_fractions(
-                assets,
-                &[
-                    ("Open", fractions.open),
-                    ("Page01", fractions.page01),
-                    ("Page02", fractions.page02),
-                ],
-            );
         }
         let desired = if self.seated {
             if self.handbook_open {
@@ -1744,9 +1817,9 @@ impl Office {
         let inverse = transform.inverse();
         let local_origin = inverse.transform_point3(origin);
         let local_direction = inverse.transform_vector3(direction);
-        let half = Vec3::new(0.104, 0.016, 0.149);
-        let left_center = Vec3::new(-0.107, 0.012, 0.0);
-        let right_center = Vec3::new(0.107, 0.012, 0.0);
+        let half = Vec3::new(0.104, 0.013, 0.149);
+        let left_center = Vec3::new(-0.107, 0.010, 0.0);
+        let right_center = Vec3::new(0.107, 0.010, 0.0);
         let left = ray_box(
             local_origin,
             local_direction,
@@ -1937,8 +2010,28 @@ impl Office {
         };
         Some(egui::Shape::closed_line(
             points,
-            egui::Stroke::new(1.5, color),
+            egui::Stroke::new(1.5_f32, color),
         ))
+    }
+
+    /// Escape cancels a drag without closing the whole game.
+    pub fn cancel_pill_drag(&mut self, assets: &Assets) -> bool {
+        if self.pill_drag.take().is_some() {
+            return true;
+        }
+        if let Some(drag) = self.housing_drag.take() {
+            self.props[0].transform = drag.start_pose;
+            if let Some(physics) = &mut self.pill_physics {
+                physics.restore_housing(drag.start_pose);
+            }
+            return true;
+        }
+        if let Some(drag) = self.pill_box_drag.take() {
+            self.pill_box_open = drag.start_open;
+            self.props[0].sample_fraction(assets, "Open", drag.start_open);
+            return true;
+        }
+        false
     }
 
     fn toggle_pill_box(&mut self, assets: &Assets) {
@@ -1963,7 +2056,9 @@ impl Office {
         let (Some(drag), Some(mouse)) = (self.housing_drag.as_mut(), input.mouse_position) else {
             return;
         };
-        drag.moved |= mouse.distance(drag.start_mouse) > 6.0;
+        let wheel = input.scroll_steps();
+        drag.moved |= mouse.distance(drag.start_mouse) > 6.0 || wheel != 0.0;
+        drag.lift = (drag.lift + 0.025 * wheel).clamp(0.0, 0.8);
         if !drag.moved {
             return;
         }
@@ -1974,16 +2069,12 @@ impl Office {
         ) else {
             return;
         };
-        if direction.y.abs() <= 1e-5 {
-            return;
-        }
-        let distance = (drag.plane_y - origin.y) / direction.y;
-        if distance > 0.0 {
-            let mut target =
-                drag.start_translation + origin + direction * distance - drag.start_hit;
-            target.x = target.x.clamp(-2.65, -1.15);
-            target.z = target.z.clamp(-2.7, -1.6);
-            drag.target = target;
+        let denominator = direction.dot(drag.plane_normal);
+        if denominator.abs() > 1e-5 {
+            let distance = (drag.start_hit - origin).dot(drag.plane_normal) / denominator;
+            if distance > 0.0 {
+                drag.target = origin + direction * distance + Vec3::Y * drag.lift;
+            }
         }
     }
 
@@ -2011,8 +2102,7 @@ impl Office {
         if distance <= 0.0 {
             return;
         }
-        drag.lift =
-            (drag.lift + (input.wheel + input.wheel_pixels / 36.0) * 0.012).clamp(0.0, 0.15);
+        drag.lift = (drag.lift + input.scroll_steps() * 0.01).clamp(0.012, 0.2);
         let hit = origin + direction * distance;
         drag.target = drag.start_position + (hit - drag.start_hit) + Vec3::Y * drag.lift;
     }
@@ -2129,8 +2219,14 @@ impl Office {
     fn set_destination(&mut self, goal: Vec2, arrival: Arrival) {
         let start = Vec2::new(self.player.position.x, self.player.position.z);
         if let Some(path) = self.nav.path(start, goal) {
+            if matches!(arrival, Arrival::Door)
+                && path.last().copied().unwrap_or(start).distance(goal) > 0.4
+            {
+                return;
+            }
             self.walk.path = path.into();
             self.arrival = arrival;
+            self.upcoming_travel = matches!(arrival, Arrival::Door).then_some(Room::Corridor);
         }
     }
 
@@ -2153,8 +2249,12 @@ impl Office {
             None
         };
         let can_stand = !self.patients.blocks_standing();
-        if input.right_pressed && self.seated && self.patients.has_consultation() {
+        if input.right_clicked && self.seated && self.patients.has_consultation() {
             let limit = floor.unwrap_or(100.0);
+            let limit = self
+                .nav
+                .hit_obstacle(origin, direction, limit)
+                .map_or(limit, |hit| hit.0);
             let mesh_hit = self
                 .patients
                 .actor()
@@ -2165,10 +2265,7 @@ impl Office {
                 return;
             }
         }
-        if !input.left_pressed {
-            return;
-        }
-        if self.seated && self.patients.in_consultation() {
+        if input.left_pressed && self.seated && self.patients.in_consultation() {
             if self.hovered == Hover::Clipboard {
                 self.patients.open_report(&mut self.requests);
                 return;
@@ -2196,6 +2293,9 @@ impl Office {
                 return;
             }
         }
+        if !input.left_clicked {
+            return;
+        }
         let obstacle = self
             .nav
             .hit_obstacle(origin, direction, floor.unwrap_or(100.0));
@@ -2207,13 +2307,14 @@ impl Office {
                             self.stand_up();
                         }
                     } else {
-                        self.set_destination(SEAT_APPROACH, Arrival::Sit);
+                        if !self.level.edits.deleted.contains("DoctorChair") {
+                            self.set_destination(self.seat.approach, Arrival::Sit);
+                        }
                     }
                 }
                 ObstacleKind::Door => {
-                    if !self.seated && self.patients.is_complete() {
-                        self.upcoming_travel = Some(Room::Corridor);
-                        self.set_destination(DOOR_APPROACH, Arrival::Door);
+                    if self.hovered == Hover::Door {
+                        self.set_destination(self.door_approach, Arrival::Door);
                     }
                 }
                 ObstacleKind::RobeRack => {
@@ -2250,7 +2351,7 @@ impl Office {
             BoxPick::Pill { node, position } if direction.y.abs() > 1e-5 => {
                 let distance = (position.y - origin.y) / direction.y;
                 if distance > 0.0 {
-                    let lift = 0.018;
+                    let lift = 0.065;
                     self.pill_drag = Some(PillItemDrag {
                         node,
                         start_position: position,
@@ -2264,10 +2365,11 @@ impl Office {
                 let hit = origin + direction * distance;
                 self.housing_drag = Some(HousingDrag {
                     start_mouse: mouse,
-                    start_translation: transform.w_axis.truncate(),
-                    target: transform.w_axis.truncate(),
+                    start_pose: transform,
+                    target: hit,
                     start_hit: hit,
-                    plane_y: hit.y,
+                    plane_normal: -self.camera.current.forward(),
+                    lift: 0.0,
                     moved: false,
                 });
             }
@@ -2310,13 +2412,7 @@ impl Office {
             self.player.set_motion(Motion::Walk(speed), assets);
         } else {
             match self.arrival {
-                Arrival::Sit => {
-                    self.player.position = SEAT;
-                    self.player.yaw = SEAT_YAW;
-                    self.walk.yaw = SEAT_YAW;
-                    self.seated = true;
-                    self.player.set_motion(Motion::Sit, assets);
-                }
+                Arrival::Sit => self.sit(assets),
                 Arrival::Door => {
                     self.pending_travel = Some(Room::Corridor);
                     self.player.set_motion(Motion::Idle, assets);
@@ -2327,7 +2423,10 @@ impl Office {
                     if facing.length_squared() <= ROBE_REACH * ROBE_REACH {
                         self.player.yaw = facing.x.atan2(facing.y);
                         self.walk.yaw = self.player.yaw;
-                        match self.player.wear_robe(assets, &root.join(ROBE_ASSET)) {
+                        let result = crate::asset_paths::file(root, ROBE_ASSET)
+                            .map_err(anyhow::Error::from)
+                            .and_then(|path| self.player.wear_robe(assets, &path));
+                        match result {
                             Ok(()) => self.hide_hanging_robe(assets),
                             Err(error) => eprintln!("Cannot equip robe: {error:#}"),
                         }
@@ -2342,13 +2441,6 @@ impl Office {
         }
         self.player.advance(dt, assets);
     }
-}
-
-// Keep unused helpers referenced; they are used by later gameplay additions.
-#[allow(dead_code)]
-fn _pose_helpers() {
-    let _ = Quat::IDENTITY;
-    let _ = DialoguePhase::Closed;
 }
 
 #[cfg(test)]
@@ -2412,4 +2504,13 @@ mod tests {
         let mid = clipboard_placement(from, target, 0.35);
         assert!(mid.0.y > from.0.y, "the paper arcs above the hand");
     }
+}
+
+#[test]
+fn old_patient_entries_default_to_normal_breathing() {
+    let case: PatientCase = serde_json::from_value(serde_json::json!({
+        "id":"test", "npc_scene":"test.glb", "complaint":"test.dialog", "report":"report.dialog"
+    }))
+    .unwrap();
+    assert!(!case.rapid_breathing);
 }

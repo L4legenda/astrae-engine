@@ -12,6 +12,11 @@ use serde::Deserialize;
 
 use crate::Assets;
 
+mod bounds;
+mod hospital;
+pub use bounds::MeshBounds;
+pub(crate) use bounds::StoredMesh;
+
 type FileInputs = HashSet<PathBuf>;
 
 #[derive(Clone)]
@@ -55,6 +60,12 @@ pub struct ModelMeshId(pub usize);
 pub struct PbrMaterialId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TextureId(pub usize);
+
+#[derive(Default)]
+pub(super) struct TextureRevision {
+    version: u64,
+    rows: std::ops::Range<u32>,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
@@ -242,7 +253,48 @@ pub struct Model {
     pub animations: Vec<ModelAnimation>,
 }
 
+/// Imported node graphs do not change during animation. Prepare their
+/// evaluation order once, including GLB files that store children first.
+pub(super) struct StoredModel {
+    pub(super) model: Model,
+    order: Vec<usize>,
+}
+
+fn parent_first(parents: impl ExactSizeIterator<Item = Option<usize>>) -> Result<Vec<usize>> {
+    let parents: Vec<_> = parents.collect();
+    let count = parents.len();
+    let mut state = vec![0u8; count];
+    let mut chain = Vec::new();
+    let mut order = Vec::with_capacity(count);
+    for start in 0..count {
+        let mut current = Some(start);
+        while let Some(node) = current {
+            ensure!(node < count, "missing model node {node}");
+            if state[node] == 2 {
+                break;
+            }
+            ensure!(state[node] == 0, "cycle in model hierarchy at node {node}");
+            state[node] = 1;
+            chain.push(node);
+            current = parents[node];
+        }
+        while let Some(node) = chain.pop() {
+            state[node] = 2;
+            order.push(node);
+        }
+    }
+    Ok(order)
+}
+
 impl ModelNode {
+    fn rest_pose(&self) -> NodePose {
+        NodePose {
+            translation: self.translation,
+            rotation: self.rotation,
+            scale: self.scale,
+        }
+    }
+
     pub fn local_matrix(&self, pose: &NodePose) -> Mat4 {
         Mat4::from_scale_rotation_translation(pose.scale, pose.rotation, pose.translation)
     }
@@ -250,14 +302,14 @@ impl ModelNode {
 
 impl Model {
     pub fn rest_pose(&self) -> Vec<NodePose> {
-        self.nodes
-            .iter()
-            .map(|node| NodePose {
-                translation: node.translation,
-                rotation: node.rotation,
-                scale: node.scale,
-            })
-            .collect()
+        self.nodes.iter().map(ModelNode::rest_pose).collect()
+    }
+
+    pub fn reset_pose(&self, poses: &mut [NodePose]) {
+        debug_assert_eq!(poses.len(), self.nodes.len());
+        for (pose, node) in poses.iter_mut().zip(&self.nodes) {
+            *pose = node.rest_pose();
+        }
     }
 
     pub fn animation_duration(&self, animation: usize) -> f32 {
@@ -276,6 +328,13 @@ impl Model {
     /// Default morph weights for every node (from node/mesh defaults).
     pub fn rest_weights(&self) -> Vec<Vec<f32>> {
         self.nodes.iter().map(|node| node.weights.clone()).collect()
+    }
+
+    pub fn reset_weights(&self, weights: &mut [Vec<f32>]) {
+        debug_assert_eq!(weights.len(), self.nodes.len());
+        for (values, node) in weights.iter_mut().zip(&self.nodes) {
+            values.clone_from(&node.weights);
+        }
     }
 
     /// Sample morph-target weight animations at `time` seconds. Channels that
@@ -339,52 +398,46 @@ impl Model {
 
     /// World-space transforms for every node at the given local poses.
     pub fn world_matrices(&self, poses: &[NodePose]) -> Vec<Mat4> {
-        let count = self.nodes.len();
-        let mut result = vec![Mat4::IDENTITY; count];
-        let mut done = vec![false; count];
-        for start in 0..count {
-            if done[start] {
-                continue;
-            }
-            let mut chain = Vec::new();
-            let mut current = Some(start);
-            while let Some(node) = current {
-                if done[node] {
-                    break;
-                }
-                chain.push(node);
-                current = self.nodes[node].parent;
-            }
-            for &node in chain.iter().rev() {
-                let local = self.nodes[node].local_matrix(&poses[node]);
-                result[node] = match self.nodes[node].parent {
-                    Some(parent) => result[parent] * local,
-                    None => local,
-                };
-                done[node] = true;
-            }
-        }
+        let order = parent_first(self.nodes.iter().map(|n| n.parent))
+            .expect("model nodes must form a forest");
+        let mut result = Vec::new();
+        self.evaluate(poses, &order, &mut result);
         result
     }
 
-    /// Skinning matrices for one skin: `joint_world * inverse_bind`.
+    fn evaluate(&self, poses: &[NodePose], order: &[usize], world: &mut Vec<Mat4>) {
+        world.resize(self.nodes.len(), Mat4::IDENTITY);
+        for &i in order {
+            let node = &self.nodes[i];
+            let local = node.local_matrix(&poses[i]);
+            world[i] = match node.parent {
+                Some(parent) => world[parent] * local,
+                None => local,
+            };
+        }
+    }
+
+    /// Skinning matrices for one skin: joint_world * inverse_bind.
     pub fn joint_matrices(&self, skin: usize, world: &[Mat4]) -> Vec<Mat4> {
+        let mut result = Vec::new();
+        self.write_joint_matrices(skin, world, &mut result);
+        result
+    }
+
+    pub fn write_joint_matrices(&self, skin: usize, world: &[Mat4], out: &mut Vec<Mat4>) {
+        out.clear();
         let Some(skin) = self.skins.get(skin) else {
-            return Vec::new();
+            return;
         };
-        skin.joints
-            .iter()
-            .enumerate()
-            .map(|(index, &joint)| {
-                let world = world.get(joint).copied().unwrap_or(Mat4::IDENTITY);
-                let bind = skin
-                    .inverse_bind
-                    .get(index)
-                    .copied()
-                    .unwrap_or(Mat4::IDENTITY);
-                world * bind
-            })
-            .collect()
+        out.extend(skin.joints.iter().enumerate().map(|(index, &joint)| {
+            let world = world.get(joint).copied().unwrap_or(Mat4::IDENTITY);
+            let bind = skin
+                .inverse_bind
+                .get(index)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            world * bind
+        }));
     }
 }
 
@@ -475,8 +528,7 @@ pub(crate) enum ModelPayload {
 impl Assets {
     pub fn add_model_mesh(&mut self, mesh: ModelMesh) -> ModelMeshId {
         let id = ModelMeshId(self.model_meshes.len());
-        self.model_meshes.push(mesh);
-        self.model_mesh_versions.push(0);
+        self.model_meshes.push(StoredMesh::new(mesh, 0));
         self.pbr_revision = self.pbr_revision.wrapping_add(1);
         id
     }
@@ -487,16 +539,13 @@ impl Assets {
         let Some(slot) = self.model_meshes.get_mut(id.0) else {
             return false;
         };
-        *slot = mesh;
-        if let Some(version) = self.model_mesh_versions.get_mut(id.0) {
-            *version = version.wrapping_add(1);
-        }
+        *slot = StoredMesh::new(mesh, slot.version.wrapping_add(1));
         self.pbr_revision = self.pbr_revision.wrapping_add(1);
         true
     }
 
     pub fn model_mesh_version(&self, id: ModelMeshId) -> u64 {
-        self.model_mesh_versions.get(id.0).copied().unwrap_or(0)
+        self.model_meshes.get(id.0).map_or(0, |mesh| mesh.version)
     }
 
     pub fn add_pbr_material(&mut self, material: PbrMaterial) -> PbrMaterialId {
@@ -509,17 +558,23 @@ impl Assets {
     pub fn add_texture(&mut self, texture: Texture) -> TextureId {
         let id = TextureId(self.textures.len());
         self.textures.push(texture);
-        self.texture_versions.push(0);
+        self.texture_versions.push(TextureRevision::default());
         self.pbr_revision = self.pbr_revision.wrapping_add(1);
         id
     }
 
     pub fn model(&self, id: ModelId) -> &Model {
-        &self.models[id.0]
+        &self.models[id.0].model
+    }
+
+    /// Evaluate a frame using the immutable import order and caller's buffer.
+    pub fn write_world_matrices(&self, id: ModelId, poses: &[NodePose], world: &mut Vec<Mat4>) {
+        let stored = &self.models[id.0];
+        stored.model.evaluate(poses, &stored.order, world);
     }
 
     pub fn model_mesh(&self, id: ModelMeshId) -> &ModelMesh {
-        &self.model_meshes[id.0]
+        &self.model_meshes[id.0].mesh
     }
 
     pub fn pbr_material(&self, id: PbrMaterialId) -> &PbrMaterial {
@@ -539,13 +594,50 @@ impl Assets {
             return false;
         }
         texture.rgba = rgba;
-        self.texture_versions[id.0] = self.texture_versions[id.0].wrapping_add(1);
+        let revision = &mut self.texture_versions[id.0];
+        revision.version = revision.version.wrapping_add(1);
+        revision.rows = 0..texture.height;
         self.pbr_revision = self.pbr_revision.wrapping_add(1);
         true
     }
 
+    /// Borrow the RGBA8 pixels of full scanlines. The next upload can then
+    /// skip the rest of the image, e.g. when only a line of text changed.
+    pub fn edit_texture_rows(
+        &mut self,
+        id: TextureId,
+        rows: std::ops::Range<u32>,
+    ) -> Option<&mut [u8]> {
+        let texture = self.textures.get_mut(id.0)?;
+        if rows.is_empty() || rows.end > texture.height {
+            return None;
+        }
+        let stride = (texture.width as usize).checked_mul(4)?;
+        let start = stride.checked_mul(rows.start as usize)?;
+        let end = stride.checked_mul(rows.end as usize)?;
+        let pixels = texture.rgba.get_mut(start..end)?;
+        let revision = &mut self.texture_versions[id.0];
+        revision.version = revision.version.wrapping_add(1);
+        revision.rows = rows;
+        self.pbr_revision = self.pbr_revision.wrapping_add(1);
+        Some(pixels)
+    }
+
     pub fn texture_version(&self, id: TextureId) -> u64 {
-        self.texture_versions[id.0]
+        self.texture_versions[id.0].version
+    }
+
+    /// A renderer can skip revisions while another room or window is active.
+    /// Only the immediately preceding revision can use the latest dirty rows.
+    pub fn texture_changed_rows(&self, id: TextureId, previous: u64) -> std::ops::Range<u32> {
+        let revision = &self.texture_versions[id.0];
+        if revision.version == previous {
+            0..0
+        } else if revision.version == previous.wrapping_add(1) {
+            revision.rows.clone()
+        } else {
+            0..self.textures[id.0].height
+        }
     }
 
     pub fn model_ids(&self) -> std::ops::Range<usize> {
@@ -608,7 +700,25 @@ impl Assets {
         canonical: &Path,
         payload: ModelPayload,
     ) -> Result<ModelId> {
-        let key = (canonical.to_owned(), payload);
+        self.load_selected_model(canonical, payload, None)
+    }
+
+    /// Load an authored subscene, e.g. Scene1 of a hospital assembly.
+    pub fn load_model_scene(&mut self, path: &Path, scene: usize) -> Result<ModelId> {
+        self.load_selected_model(
+            &super::canonical_path(path)?,
+            ModelPayload::Textures,
+            Some(scene),
+        )
+    }
+
+    fn load_selected_model(
+        &mut self,
+        canonical: &Path,
+        payload: ModelPayload,
+        scene: Option<usize>,
+    ) -> Result<ModelId> {
+        let key = (canonical.to_owned(), payload, scene);
         if let Some(id) = self.model_paths.get(&key) {
             return Ok(*id);
         }
@@ -623,8 +733,10 @@ impl Assets {
             .unwrap_or_default();
         let mut inputs = FileInputs::new();
         let decoded = match format {
-            ModelFormat::Glb => self.decode_glb(canonical, &bytes, payload, &mut inputs),
-            ModelFormat::Fbx => self.decode_fbx(canonical, &bytes, payload, &mut inputs),
+            ModelFormat::Glb => self.decode_glb(canonical, &bytes, payload, scene, &mut inputs),
+            ModelFormat::Fbx => {
+                self.decode_fbx(canonical, &bytes, payload, scene.unwrap_or(0), &mut inputs)
+            }
         };
         self.model_inputs
             .entry(canonical.to_owned())
@@ -633,7 +745,9 @@ impl Assets {
         let mut model = decoded?;
         model.name = name;
         let id = ModelId(self.models.len());
-        self.models.push(model);
+        let order = parent_first(model.nodes.iter().map(|n| n.parent))
+            .with_context(|| format!("loading node hierarchy of {}", canonical.display()))?;
+        self.models.push(StoredModel { model, order });
         self.model_paths.insert(key, id);
         Ok(id)
     }
@@ -643,6 +757,7 @@ impl Assets {
         path: &Path,
         bytes: &[u8],
         payload: ModelPayload,
+        scene: Option<usize>,
         inputs: &mut FileInputs,
     ) -> Result<Model> {
         let sanitized = sanitize_glb(bytes);
@@ -699,13 +814,20 @@ impl Assets {
             reachable(roots).iter().all(|visited| *visited),
             "GLB node hierarchy contains a cycle"
         );
-        let scene = (payload != ModelPayload::Textures)
-            .then(|| {
+        // Exporters may leave orphaned mesh nodes outside the default scene.
+        // Preserve node numbers for animation channels but never display those props.
+        let scene = if let Some(index) = scene {
+            Some(
                 document
-                    .default_scene()
-                    .or_else(|| document.scenes().next())
-            })
-            .flatten();
+                    .scenes()
+                    .nth(index)
+                    .with_context(|| format!("No Scene{index} in {}", path.display()))?,
+            )
+        } else {
+            document
+                .default_scene()
+                .or_else(|| document.scenes().next())
+        };
         let visible = scene.map(|scene| reachable(scene.nodes().collect()));
 
         let mut nodes = Vec::with_capacity(document.nodes().len());
@@ -1071,6 +1193,7 @@ impl Assets {
         path: &Path,
         bytes: &[u8],
         payload: ModelPayload,
+        scene_index: usize,
         inputs: &mut FileInputs,
     ) -> Result<Model> {
         let scene = ufbx::load_memory(
@@ -1102,6 +1225,7 @@ impl Assets {
         );
 
         let root = asset_root(path);
+        let profile = hospital::Profile::load(&root, path, scene_index, inputs)?;
         let palette = if path.starts_with(root.join("models").join("clinic_rooms")) {
             self.load_palette(&root, payload, inputs)?
         } else {
@@ -1122,87 +1246,106 @@ impl Assets {
                 inputs.extend(entry.inputs.iter().cloned());
                 entry.material
             } else {
-                material_cache
-                    .get(&material.element.typed_id)
-                    .copied()
-                    .unwrap_or_else(|| {
-                        let pbr = &material.pbr;
-                        let base = if pbr.base_color.has_value {
-                            [
-                                pbr.base_color.value_vec4.x as f32,
-                                pbr.base_color.value_vec4.y as f32,
-                                pbr.base_color.value_vec4.z as f32,
-                                pbr.base_color.value_vec4.w as f32,
-                            ]
-                        } else {
-                            [0.65, 0.65, 0.65, 1.0]
-                        };
-                        let factor = if pbr.base_factor.has_value {
-                            pbr.base_factor.value_vec4.x as f32
-                        } else {
-                            1.0
-                        };
-                        let mut texture = |map: &ufbx::MaterialMap, srgb| {
-                            if payload == ModelPayload::Geometry || map.feature_disabled {
-                                return None;
-                            }
-                            let file = map.texture.as_deref()?;
-                            let file = if file.has_file {
-                                file
-                            } else {
-                                file.file_textures.get(0)?
-                            };
-                            let key = (file.element.typed_id, srgb);
-                            if let Some(id) = texture_cache.get(&key) {
-                                return Some(*id);
-                            }
-                            let id = self.fbx_texture(path, &root, file, srgb, inputs)?;
-                            texture_cache.insert(key, id);
-                            Some(id)
-                        };
-                        let base_color_texture = texture(&pbr.base_color, true)
-                            .or_else(|| texture(&material.fbx.diffuse_color, true));
-                        let emissive_texture = texture(&pbr.emission_color, true);
-                        let normal_texture = texture(&pbr.normal_map, false)
-                            .or_else(|| texture(&material.fbx.normal_map, false));
-                        self.add_pbr_material(PbrMaterial {
-                            name: material.element.name.to_string(),
-                            base_color: [
-                                base[0] * factor,
-                                base[1] * factor,
-                                base[2] * factor,
-                                base[3],
-                            ],
-                            metallic: if pbr.metalness.has_value {
-                                pbr.metalness.value_vec4.x as f32
-                            } else {
-                                0.0
-                            },
-                            roughness: if pbr.roughness.has_value {
-                                pbr.roughness.value_vec4.x as f32
-                            } else {
-                                0.65
-                            },
-                            emissive: if pbr.emission_color.has_value {
-                                let value = pbr.emission_color.value_vec4;
-                                [value.x as f32, value.y as f32, value.z as f32]
-                            } else {
-                                [0.0; 3]
-                            },
-                            base_color_texture,
-                            emissive_texture,
-                            normal_texture,
-                            double_sided: material.features.double_sided.enabled,
-                            unlit: material.features.unlit.enabled,
-                            ..Default::default()
-                        })
-                    })
+                let pbr = &material.pbr;
+                let mut texture = |map: &ufbx::MaterialMap, srgb| {
+                    if payload == ModelPayload::Geometry || map.feature_disabled {
+                        return None;
+                    }
+                    let file = map.texture.as_deref()?;
+                    let file = if file.has_file {
+                        file
+                    } else {
+                        file.file_textures.first()?
+                    };
+                    let key = (file.element.typed_id, srgb);
+                    if let Some(id) = texture_cache.get(&key) {
+                        return Some(*id);
+                    }
+                    let id = self.fbx_texture(path, &root, file, srgb, inputs)?;
+                    texture_cache.insert(key, id);
+                    Some(id)
+                };
+                let base_color_texture = texture(&pbr.base_color, true)
+                    .or_else(|| texture(&material.fbx.diffuse_color, true));
+                let emissive_texture = texture(&pbr.emission_color, true);
+                let normal_texture = texture(&pbr.normal_map, false)
+                    .or_else(|| texture(&material.fbx.normal_map, false));
+                // FBX stores opacity separately from the RGB vector. An
+                // emissive colour often has a zero multiplier on ordinary
+                // surfaces, even when all three colour channels are white.
+                let scalar = |map: &ufbx::MaterialMap, default: f32| {
+                    if map.has_value && map.value_vec4.x.is_finite() {
+                        map.value_vec4.x as f32
+                    } else {
+                        default
+                    }
+                };
+                let rgb = |map: &ufbx::MaterialMap, default: f32| {
+                    let v = map.value_vec4;
+                    if map.has_value && v.x.is_finite() && v.y.is_finite() && v.z.is_finite() {
+                        [v.x as f32, v.y as f32, v.z as f32]
+                    } else {
+                        [default; 3]
+                    }
+                };
+                let factor = scalar(&pbr.base_factor, 1.0);
+                let [r, g, b] = rgb(
+                    &pbr.base_color,
+                    if base_color_texture.is_some() {
+                        1.0
+                    } else {
+                        0.65
+                    },
+                );
+                let opacity = scalar(&pbr.opacity, 1.0).clamp(0.0, 1.0);
+                let energy = scalar(&pbr.emission_factor, 1.0).max(0.0);
+                let emission = rgb(
+                    &pbr.emission_color,
+                    if emissive_texture.is_some() { 1.0 } else { 0.0 },
+                );
+                let translucent = opacity < 0.999
+                    || base_color_texture.is_some_and(|id| {
+                        self.texture(id)
+                            .rgba
+                            .chunks_exact(4)
+                            .any(|pixel| pixel[3] < 255)
+                    });
+                let mut surface = PbrMaterial {
+                    name: material.element.name.to_string(),
+                    base_color: [r * factor, g * factor, b * factor, opacity],
+                    alpha_mode: if translucent {
+                        AlphaMode::Blend
+                    } else {
+                        AlphaMode::Opaque
+                    },
+                    metallic: scalar(&pbr.metalness, 0.0).clamp(0.0, 1.0),
+                    roughness: scalar(&pbr.roughness, 0.65).clamp(0.0, 1.0),
+                    emissive: emission.map(|v| v * energy),
+                    base_color_texture,
+                    emissive_texture,
+                    normal_texture,
+                    double_sided: material.features.double_sided.enabled,
+                    unlit: material.features.unlit.enabled,
+                    ..Default::default()
+                };
+                if profile.is_some() {
+                    self.hospital_material(&root, path, &mut surface, payload, inputs)?;
+                }
+                self.add_pbr_material(surface)
             };
             material_cache.insert(material.element.typed_id, id);
         }
 
         let mut nodes = Vec::with_capacity(scene.nodes.len());
         for node in &scene.nodes {
+            let placement = if let Some(profile) = &profile {
+                let Some(transform) = profile.placement(node)? else {
+                    continue;
+                };
+                Some(transform)
+            } else {
+                None
+            };
             let mut primitives = Vec::new();
             if let Some(mesh) = &node.mesh {
                 let material_for = |slot: usize| -> Option<u32> {
@@ -1212,9 +1355,14 @@ impl Assets {
                         .map(|material| material.element.typed_id)
                 };
                 for part in &mesh.material_parts {
-                    let Some(part_mesh) = fbx_mesh_part(mesh, part)? else {
+                    let Some(mut part_mesh) = fbx_mesh_part(mesh, part)? else {
                         continue;
                     };
+                    if placement.is_some_and(|matrix| matrix.determinant() < 0.0) {
+                        for triangle in part_mesh.indices.chunks_exact_mut(3) {
+                            triangle.swap(1, 2);
+                        }
+                    }
                     let mesh_id = self.add_model_mesh(part_mesh);
                     let material = material_for(part.index as usize)
                         .and_then(|typed| material_cache.get(&typed).copied())
@@ -1228,6 +1376,21 @@ impl Assets {
                         material,
                     });
                 }
+            }
+            if let Some(mesh_transform) = placement {
+                nodes.push(ModelNode {
+                    name: node.element.name.to_string(),
+                    parent: None,
+                    translation: Vec3::ZERO,
+                    rotation: Quat::IDENTITY,
+                    scale: Vec3::ONE,
+                    mesh_transform,
+                    primitives,
+                    skin: None,
+                    visible: true,
+                    weights: Vec::new(),
+                });
+                continue;
             }
             let t = node.local_transform;
             nodes.push(ModelNode {
@@ -1258,6 +1421,11 @@ impl Assets {
                 weights: Vec::new(),
             });
         }
+        ensure!(
+            profile.is_none() || nodes.iter().any(|node| !node.primitives.is_empty()),
+            "No mesh selected by the import profile of {}",
+            path.display()
+        );
         Ok(Model {
             name: String::new(),
             nodes,
@@ -1658,4 +1826,19 @@ fn fbx_mesh_part(mesh: &ufbx::Mesh, part: &ufbx::MeshPart) -> Result<Option<Mode
         morph_targets: Vec::new(),
         default_weights: Vec::new(),
     }))
+}
+
+#[cfg(test)]
+mod hierarchy_tests {
+    use super::*;
+
+    #[test]
+    fn model_nodes_are_evaluated_once_after_their_parents() {
+        assert_eq!(
+            parent_first([Some(3), Some(0), None, None, Some(3)].into_iter()).unwrap(),
+            [3, 0, 1, 2, 4]
+        );
+        assert!(parent_first([Some(1), Some(0)].into_iter()).is_err());
+        assert!(parent_first([Some(9), None].into_iter()).is_err());
+    }
 }

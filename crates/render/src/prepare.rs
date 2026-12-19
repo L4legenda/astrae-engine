@@ -84,7 +84,7 @@ impl Frustum {
         self.contains_sphere(object.model.w_axis.truncate(), object.radius)
     }
 
-    fn intersects_bounds(&self, min: Vec3, max: Vec3) -> bool {
+    pub(crate) fn intersects_bounds(&self, min: Vec3, max: Vec3) -> bool {
         self.0.iter().all(|plane| {
             let farthest = Vec3::select(plane.truncate().cmpge(Vec3::ZERO), max, min);
             plane.dot(farthest.extend(1.0)) >= -0.001

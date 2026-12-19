@@ -125,13 +125,8 @@ pub fn weld(
 /// Fading borders for the exit leaf and, in the corridor, its WC sign.
 #[derive(Default)]
 pub struct DoorHighlight {
-    panels: Vec<DoorPanel>,
+    panels: Vec<SceneObject>,
     amount: f32,
-}
-
-struct DoorPanel {
-    object: SceneObject,
-    hit_half: Vec3,
 }
 
 impl DoorHighlight {
@@ -164,30 +159,9 @@ impl DoorHighlight {
         if self.amount > 0.0 {
             let alpha = self.amount * self.amount * (3.0 - 2.0 * self.amount);
             objects.extend(self.panels.iter().map(|panel| {
-                PbrObject::new(
-                    panel.object.mesh,
-                    panel.object.material,
-                    panel.object.transform,
-                )
-                .with_opacity(alpha)
+                PbrObject::new(panel.mesh, panel.material, panel.transform).with_opacity(alpha)
             }));
         }
-    }
-    pub fn hit(&self, origin: Vec3, direction: Vec3, limit: f32) -> Option<f32> {
-        self.panels
-            .iter()
-            .filter_map(|panel| {
-                let inverse = panel.object.transform.inverse();
-                crate::navigation::ray_box(
-                    inverse.transform_point3(origin),
-                    inverse.transform_vector3(direction),
-                    Vec3::ZERO,
-                    panel.hit_half,
-                    glam::Quat::IDENTITY,
-                    limit,
-                )
-            })
-            .min_by(f32::total_cmp)
     }
 }
 
@@ -197,7 +171,7 @@ fn panel(
     name: &str,
     clearance: f32,
     width: f32,
-) -> Option<DoorPanel> {
+) -> Option<SceneObject> {
     let transform = *level.named.get(name)?;
     let inverse = transform.inverse();
     if !inverse.is_finite() {
@@ -269,15 +243,12 @@ fn panel(
         hover_border_width: width,
         ..Default::default()
     });
-    Some(DoorPanel {
-        object: SceneObject {
-            motion_id: None,
-            mesh,
-            material,
-            transform: transform * Mat4::from_translation((min + max) * 0.5),
-            skin: None,
-        },
-        hit_half: (max - min) * 0.5,
+    Some(SceneObject {
+        motion_id: None,
+        mesh,
+        material,
+        transform: transform * Mat4::from_translation((min + max) * 0.5),
+        skin: None,
     })
 }
 
@@ -339,10 +310,15 @@ mod tests {
             if room == Room::Corridor {
                 // The plaque sits above the leaf, and both belong to the same portal.
                 let plaque = &door.panels[1];
-                let transform = plaque.object.transform;
+                let transform = plaque.transform;
                 let center = transform.w_axis.truncate();
                 let forward = transform.z_axis.truncate().normalize();
-                assert!(door.hit(center + forward, -forward, 2.0).is_some());
+                let ray = crate::picking::Ray {
+                    origin: center + forward,
+                    direction: -forward,
+                };
+                let (index, _) = ray.level(&assets, &level).expect("WC plaque surface");
+                assert!(level.groups["ToiletEntrance"].contains(&index));
             }
             let mut objects = Vec::new();
             door.append(&mut objects);

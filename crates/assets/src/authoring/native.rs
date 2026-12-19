@@ -75,6 +75,25 @@ pub fn read_source(path: &Path) -> Result<Scene> {
     Scene::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))
 }
 
+/// Keep authored IDs and game-specific components while resolving model
+/// moves and nested scene instances exactly as in an editor preview.
+/// Takes a validated document, including unsaved editor state.
+pub fn resolve_runtime_scene(mut scene: Scene, root: &Path) -> Result<Scene> {
+    let index = registry::index(root)?;
+    bind_scene_refs(&mut scene, &index);
+    if scene
+        .entities
+        .iter()
+        .any(|entity| entity.instance.is_some())
+    {
+        let resolved = resolve(&scene, root)?;
+        scene.entities = resolved.entities;
+        scene.resources = resolved.resources;
+        scene.settings = resolved.settings;
+    }
+    Ok(scene)
+}
+
 pub fn external_references(path: &Path) -> Result<Vec<(String, Option<String>)>> {
     let (resources, settings) = if is_packed(path) {
         let bytes = format::read_limited(path, 512 << 20)?;
@@ -107,10 +126,10 @@ pub fn external_references(path: &Path) -> Result<Vec<(String, Option<String>)>>
     } else {
         settings.get("environment").and_then(import_environment)
     };
-    if let Some(env) = environment {
-        if let Some(map) = env.map {
-            result.push((path_string(&map), env.map_uid));
-        }
+    if let Some(env) = environment
+        && let Some(map) = env.map
+    {
+        result.push((path_string(&map), env.map_uid));
     }
     Ok(result)
 }
@@ -309,22 +328,13 @@ fn project(scene: ResolvedScene, root: &Path) -> Result<Document> {
             .as_deref()
             .and_then(|parent| ids.get(parent).copied());
         (node.transform, node.axis_scale) = project_transform(entity.transform);
-        if let Some(display) = entity.components.get(DISPLAY) {
-            if let Some(visible) = display["visible"].as_bool() {
-                node.visible = visible;
-            }
-            if let Ok(color) = serde_json::from_value(display["color"].clone()) {
-                node.color = color;
-            }
+        if let Some(display) = entity.components.get(DISPLAY)
+            && let Ok(color) = serde_json::from_value(display["color"].clone())
+        {
+            node.color = color;
         }
-        if let Some(light) = entity.components.get(SCENE_LIGHT) {
-            node.light = serde_json::from_value(light.clone())?;
-        } else if let Some(light) = entity.components.get("light") {
-            node.light = import_light(light);
-            if !entity.components.contains_key(DISPLAY) && light["enabled"] == false {
-                node.visible = false;
-            }
-        }
+        node.light = entity_light(entity)?;
+        node.visible = entity_visible(entity);
         node.camera = if let Some(lens) = entity.components.get(CAMERA_LENS) {
             serde_json::from_value(lens.clone())?
         } else {
@@ -427,6 +437,30 @@ pub(super) fn import_camera(value: &serde_json::Value) -> Option<CameraLens> {
     })
 }
 
+pub fn entity_visible(entity: &Entity) -> bool {
+    if let Some(display) = entity.components.get(DISPLAY) {
+        return display["visible"].as_bool().unwrap_or(true);
+    }
+    entity.components.contains_key(SCENE_LIGHT)
+        || !entity
+            .components
+            .get("light")
+            .is_some_and(|light| light["enabled"] == false)
+}
+
+/// A null light is a deliberate deletion of the original imported component.
+pub fn entity_light(entity: &Entity) -> Result<Option<SceneLight>> {
+    if let Some(light) = entity.components.get(SCENE_LIGHT) {
+        let light: Option<SceneLight> = serde_json::from_value(light.clone())?;
+        if let Some(value) = light {
+            value.validate()?;
+        }
+        Ok(light)
+    } else {
+        Ok(entity.components.get("light").and_then(import_light))
+    }
+}
+
 pub(super) fn import_light(value: &serde_json::Value) -> Option<SceneLight> {
     if !value.is_object() {
         return None;
@@ -440,14 +474,12 @@ pub(super) fn import_light(value: &serde_json::Value) -> Option<SceneLight> {
     };
     let mut light = SceneLight::new(kind);
     if let Ok(color) = serde_json::from_value::<[f32; 3]>(value["color"].clone()) {
-        light.color = color.map(|value| value.clamp(0., 1.));
+        light.color = color.map(|value| srgb_to_linear(value.clamp(0., 1.)));
     }
     if let Some(intensity) = value["intensity"].as_f64() {
-        let scale = match kind {
-            LightKind::Point | LightKind::Spot | LightKind::Rect => std::f32::consts::TAU * 2.,
-            LightKind::Directional => 10_000.,
-        };
-        light.intensity = ((intensity as f32) / scale).clamp(0., 100_000.);
+        // Match native_lights_with_poses and the game. The PBR path
+        // consumes scaled scene intensities, not raw lumens or candelas.
+        light.intensity = (intensity as f32 * 0.001).clamp(0., 100_000.);
     }
     if let Some(range) = value["range"].as_f64() {
         light.range = (range as f32).clamp(0.01, 10_000.);
@@ -470,6 +502,9 @@ pub(super) fn import_light(value: &serde_json::Value) -> Option<SceneLight> {
     Some(light)
 }
 
+/// The exposure reference for scenes imported in Astrae's PBR light units.
+pub const BEVY_NEUTRAL_EV100: f32 = 6.0;
+
 pub(super) fn import_environment(value: &serde_json::Value) -> Option<Environment> {
     let settings = value.as_object()?;
     if ![
@@ -486,13 +521,13 @@ pub(super) fn import_environment(value: &serde_json::Value) -> Option<Environmen
     }
     let mut environment = Environment::default();
     if let Ok(rgb) = serde_json::from_value::<[f32; 3]>(value["ambient_color"].clone()) {
-        environment.ambient_color = rgb.map(|channel| channel.clamp(0., 1.));
+        environment.ambient_color = rgb.map(|channel| srgb_to_linear(channel.clamp(0., 1.)));
     }
     if let Some(brightness) = value["ambient_brightness"].as_f64() {
-        environment.ambient = (brightness as f32 * (0.35 / 80.)).clamp(0., 8.);
+        environment.ambient = (brightness as f32 * 0.004).clamp(0., 8.);
     }
     if let Some(exposure) = value["exposure_ev100"].as_f64() {
-        environment.exposure = (9.7 - exposure as f32).clamp(-12., 12.);
+        environment.exposure = (BEVY_NEUTRAL_EV100 - exposure as f32).clamp(-12., 12.);
     }
     environment.map = value["hdri_asset"]["asset"]
         .as_str()

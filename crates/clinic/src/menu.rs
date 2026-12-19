@@ -91,7 +91,7 @@ fn menu_button(ui: &mut egui::Ui, caption: &str, value: &str, width: f32) -> boo
     painter.rect_stroke(
         rect,
         4.0,
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0_f32, BORDER),
         egui::StrokeKind::Inside,
     );
     let text = if value.is_empty() {

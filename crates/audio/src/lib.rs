@@ -27,6 +27,14 @@ impl AudioHandle {
         self.player.set_volume(volume.clamp(0.0, 4.0));
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        if paused {
+            self.player.pause();
+        } else {
+            self.player.play();
+        }
+    }
+
     pub fn set_speed(&self, speed: f32) {
         self.player.set_speed(speed.max(0.05));
     }
@@ -41,7 +49,7 @@ pub struct Audio {
     device: Option<MixerDeviceSink>,
     mixer: Option<rodio::mixer::Mixer>,
     root: PathBuf,
-    cache: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    cache: Mutex<HashMap<String, Arc<[u8]>>>,
     volume_bits: AtomicU32,
     pitch_step: AtomicU64,
 }
@@ -96,7 +104,7 @@ impl Audio {
     }
 
     /// Read an OGG file from the asset root. Results are cached in memory.
-    fn bytes(&self, path: &str) -> Option<Arc<Vec<u8>>> {
+    fn bytes(&self, path: &str) -> Option<Arc<[u8]>> {
         if let Ok(cache) = self.cache.lock()
             && let Some(bytes) = cache.get(path)
         {
@@ -104,7 +112,7 @@ impl Audio {
         }
         let full = self.root.join(path);
         let bytes = match std::fs::read(&full) {
-            Ok(bytes) => Arc::new(bytes),
+            Ok(bytes) => Arc::<[u8]>::from(bytes),
             Err(error) => {
                 eprintln!("couldn't read audio {}: {error}", full.display());
                 return None;
@@ -124,17 +132,16 @@ impl Audio {
         let mixer = self.mixer.as_ref()?;
         let bytes = self.bytes(path)?;
         let volume = (self.volume() * gain).clamp(0.0, 4.0);
-        let cursor = Cursor::new(bytes.as_ref().clone());
-        let player = if looping {
-            let decoder = rodio::Decoder::new(cursor).ok()?;
-            let player = Player::connect_new(mixer);
-            player.append(decoder.repeat_infinite());
-            player
-        } else {
-            rodio::play(mixer, cursor).ok()?
-        };
+        // Share the cached encoded audio, including for rapid typing ticks.
+        let decoder = rodio::Decoder::new(Cursor::new(bytes)).ok()?;
+        let player = Player::connect_new(mixer);
         player.set_volume(volume);
         player.set_speed(speed.max(0.05));
+        if looping {
+            player.append(decoder.repeat_infinite());
+        } else {
+            player.append(decoder);
+        }
         Some(AudioHandle { player })
     }
 

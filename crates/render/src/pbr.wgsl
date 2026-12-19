@@ -1,4 +1,4 @@
-const MAX_LIGHTS: u32 = 16u;
+const MAX_LIGHTS: u32 = 128u;
 const PI: f32 = 3.141592653589793;
 
 struct Camera {
@@ -50,6 +50,8 @@ struct Material {
 @group(0) @binding(1) var<uniform> lights: Lights;
 @group(0) @binding(2) var<storage, read> joint_matrices: array<mat4x4<f32>>;
 @group(0) @binding(3) var shadow_maps: texture_depth_2d_array;
+@group(0) @binding(12) var shadow_sampler: sampler_comparison;
+override fast_shadow_filter: bool = false;
 @group(0) @binding(4) var reflection_texture: texture_2d<f32>;
 @group(0) @binding(5) var reflection_sampler: sampler;
 @group(0) @binding(6) var<uniform> directional_shadow: mat4x4<f32>;
@@ -198,6 +200,17 @@ fn pbr_vertex(input: PbrVertex) -> VertexOutput {
         );
     }
     var world = model * local_position;
+    if ((flags & 8u) != 0u) {
+        // Unlit particle vertices use the normal slot as their local quad center.
+        // Normalized projection rows also work for the reflected view.
+        let center = normal;
+        let offset = position - center;
+        let axes = transpose(camera.view_projection);
+        let right = normalize(axes[0].xyz) * length(model_x.xyz);
+        let up = normalize(axes[1].xyz) * length(model_y.xyz);
+        world = model * vec4<f32>(center, 1.0) + vec4<f32>(right * offset.x + up * offset.y, 0.0);
+        local_normal = vec3<f32>(0.0, 1.0, 0.0);
+    }
     let a = model[0].xyz;
     let b = model[1].xyz;
     let c = model[2].xyz;
@@ -298,6 +311,22 @@ fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
 }
 
 
+// Linear comparison samplers filter visibility instead of interpolating the depth.
+// Apple GPUs use a single 2x2 PCF lookup, like the original office renderer.
+// Four bilinear taps give the wider tent filter on the other backends.
+fn shadow_visibility(uv: vec2<f32>, layer: i32, depth: f32) -> f32 {
+    if fast_shadow_filter {
+        return textureSampleCompareLevel(shadow_maps, shadow_sampler, uv, layer, depth);
+    }
+    let offset = vec2<f32>(0.75) / vec2<f32>(textureDimensions(shadow_maps));
+    return 0.25 * (
+        textureSampleCompareLevel(shadow_maps, shadow_sampler, uv - offset, layer, depth) +
+        textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + offset, layer, depth) +
+        textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2<f32>(-offset.x, offset.y), layer, depth) +
+        textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2<f32>(offset.x, -offset.y), layer, depth)
+    );
+}
+
 // Cube-map direction to face UVs. The six face cameras are built with the up
 // vectors documented in point_face_matrix() in pbr.rs.
 fn point_shadow(
@@ -346,19 +375,7 @@ fn point_shadow(
     let near = 0.05;
     let depth = far / (far - near) - (far * near) / ((far - near) * max(w, 1e-4));
     let bias = 0.0025;
-    let dims = textureDimensions(shadow_maps);
-    let size = vec2<i32>(i32(dims.x), i32(dims.y));
-    let center = vec2<i32>(uv * vec2<f32>(size));
-    let layer = i32(base_layer) + i32(face);
-    var visibility = 0.0;
-    for (var y = -1; y <= 1; y = y + 1) {
-        for (var x = -1; x <= 1; x = x + 1) {
-            let p = clamp(center + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
-            let stored = textureLoad(shadow_maps, p, layer, 0);
-            visibility += select(0.0, 1.0, depth - bias <= stored);
-        }
-    }
-    return visibility / 9.0;
+    return shadow_visibility(uv, i32(base_layer) + i32(face), depth - bias);
 }
 
 // Orthographic shadow map for the single shadowed directional light.
@@ -379,19 +396,7 @@ fn directional_shadow_visibility(world_position: vec3<f32>, marker: f32) -> f32 
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
-    let dims = textureDimensions(shadow_maps);
-    let size = vec2<i32>(i32(dims.x), i32(dims.y));
-    let center = vec2<i32>(uv * vec2<f32>(size));
-    let bias = 0.0025;
-    var visibility = 0.0;
-    for (var y = -1; y <= 1; y = y + 1) {
-        for (var x = -1; x <= 1; x = x + 1) {
-            let p = clamp(center + vec2<i32>(x, y), vec2<i32>(0), size - vec2<i32>(1));
-            let stored = textureLoad(shadow_maps, p, 24, 0);
-            visibility += select(0.0, 1.0, ndc.z - bias <= stored);
-        }
-    }
-    return visibility / 9.0;
+    return shadow_visibility(uv, 24, ndc.z - 0.0025);
 }
 
 @fragment
@@ -461,17 +466,20 @@ fn sample_base_color(uv: vec2<f32>) -> vec4<f32> {
     if (max(length(dx * size), length(dy * size)) <= 1.0) {
         return base;
     }
-    // Average the screen pixel footprint so minification retains thin ink strokes.
+    // Average printed ink in perceptual space. A linear radiance average
+    // washes out thin strokes at the distance of the desk camera.
     var ink = vec4<f32>(0.0);
     for (var y = 0u; y < 4u; y += 1u) {
         for (var x = 0u; x < 4u; x += 1u) {
             let offset = (vec2<f32>(f32(x), f32(y)) + 0.5) * 0.25 - 0.5;
-            ink += textureSampleLevel(
+            let tap = textureSampleLevel(
                 base_color_texture, material_sampler, uv + dx * offset.x + dy * offset.y, 0.0,
             );
+            ink += vec4<f32>(sqrt(tap.rgb), tap.a);
         }
     }
-    return ink / 16.0;
+    ink *= 0.0625;
+    return vec4<f32>(ink.rgb * ink.rgb, ink.a);
 }
 
 fn interaction_gradient(height: f32) -> vec3<f32> {
@@ -495,6 +503,18 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
     if (dot(camera.clip_plane.xyz, input.world_position) + camera.clip_plane.w < 0.0) {
         discard;
     }
+    if (material.flags.x > 0.5 && material.base_color.a * sample_base_color(input.uv).a * input.color.a < material.flags.y) {
+        discard;
+    }
+    return shade(input, front);
+}
+
+@fragment
+fn fs_opaque(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    return shade(input, front);
+}
+
+fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
     if (material.surface_options.w > 0.0) {
         return hover_border(input.uv, input.color.r, material.surface_options.w, input.opacity);
     }
@@ -502,7 +522,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         let uv = input.clip_position.xy / camera.viewport.xy;
         let reflected = textureSample(reflection_texture, reflection_sampler, uv).rgb;
         // Reflection target stores linear HDR; the post pass tonemaps it once.
-        return vec4<f32>(reflected * vec3<f32>(0.87, 0.92, 0.94), 1.0);
+        return vec4<f32>(reflected * vec3<f32>(0.87, 0.92, 0.94) + vec3<f32>(0.025, 0.029, 0.031), 1.0);
     }
     let front_face = front != (camera.viewport.z > 0.5);
     var base = material.base_color * sample_base_color(input.uv) * input.color;
@@ -530,9 +550,6 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         let border = step(uv.x, 0.025) + step(0.975, uv.x) + step(0.975, uv.y);
         let fabric = base.rgb * (0.88 + checker * 0.12 + weave);
         base = vec4<f32>(mix(fabric, vec3<f32>(0.95, 0.57, 0.28), min(border, 1.0)), 1.0);
-    }
-    if (material.flags.x > 0.5 && base.a < material.flags.y) {
-        discard;
     }
     let alpha = select(base.a, 1.0, material.emissive.w > 0.5) * input.opacity;
     if (camera.ambient.w > 0.5) {
@@ -586,7 +603,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         let light = lights.lights[i];
         let kind = light.direction_kind.w;
         if (kind < 0.0) {
-            continue;
+            break;
         }
         let rect = kind > 2.5;
         let sample_count = select(1u, 4u, rect);
@@ -596,7 +613,6 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
             var radiance = light.color_intensity.rgb * light.color_intensity.w;
             if (kind < 0.5) {
                 l = normalize(-light.direction_kind.xyz);
-                radiance *= directional_shadow_visibility(input.world_position, light.shadow.x);
             } else {
                 var emitter = light.position_range.xyz;
                 if (rect) {
@@ -613,7 +629,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
                 }
                 l = offset / max(distance, 1e-5);
                 contact_length = min(contact_length, distance);
-                let falloff = clamp(1.0 - pow(distance / max(range, 1e-4), 4.0), 0.0, 1.0);
+                let ratio = distance / max(range, 1e-4);
+                let falloff = 1.0 - (ratio * ratio) * (ratio * ratio);
                 radiance *= falloff * falloff / (distance * distance + 0.25);
                 if (rect) {
                     radiance *= max(dot(-l, light.direction_kind.xyz), 0.0) * 0.25;
@@ -623,12 +640,17 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
                         let cone = (angle - light.shadow.z) / max(light.shadow.y - light.shadow.z, 1e-5);
                         radiance *= smoothstep(0.0, 1.0, cone);
                     }
-                    radiance *= point_shadow(light.position_range.xyz, light.shadow.x, range, input.world_position);
+
                 }
             }
             let n_dot_l = max(dot(n, l), 0.0);
             if (n_dot_l <= 0.0) {
                 continue;
+            }
+            if (kind < 0.5) {
+                radiance *= directional_shadow_visibility(input.world_position, light.shadow.x);
+            } else if (!rect && light.shadow.x >= 0.0) {
+                radiance *= point_shadow(light.position_range.xyz, light.shadow.x, light.position_range.w, input.world_position);
             }
             if (camera.contact_shadows.z > 0.0 && light.shadow.w > 0.5
                 && contact_length > 0.002 && any(radiance > vec3<f32>(0.0))) {
@@ -640,7 +662,9 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
             let h_dot_v = max(dot(h, v), 0.0);
             let distribution = distribution_ggx(n_dot_h, roughness);
             let geometry = geometry_smith(n_dot_v, n_dot_l, roughness);
-            let fresnel = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - h_dot_v, 5.0);
+            let grazing = 1.0 - h_dot_v;
+            let grazing2 = grazing * grazing;
+            let fresnel = f0 + (vec3<f32>(1.0) - f0) * (grazing2 * grazing2 * grazing);
             let specular = distribution * geometry * fresnel / max(4.0 * n_dot_v * n_dot_l, 1e-4);
             let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
             color += (kd * diffuse_color / PI + specular) * radiance * n_dot_l;

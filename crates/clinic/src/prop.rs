@@ -18,6 +18,7 @@ struct PropPart {
     settled_mesh: Option<ModelMeshId>,
     material: PbrMaterialId,
     original_material: PbrMaterialId,
+    mesh_transform: Mat4,
     node: usize,
     skin: Option<usize>,
 }
@@ -37,6 +38,7 @@ pub struct ModelProp {
     node_offsets: std::collections::HashMap<usize, Vec3>,
     node_scales: std::collections::HashMap<usize, Vec3>,
     poses: Vec<NodePose>,
+    adjusted_poses: Vec<NodePose>,
     world: Vec<Mat4>,
     world_overrides: std::collections::HashMap<usize, Mat4>,
     joint_sets: Vec<Vec<Mat4>>,
@@ -65,6 +67,9 @@ impl ModelProp {
             animation.and_then(|name| model.animations.iter().position(|clip| clip.name == name));
         let mut parts = Vec::new();
         for (node_index, node) in model.nodes.iter().enumerate() {
+            if !node.visible {
+                continue;
+            }
             for primitive in &node.primitives {
                 parts.push(PropPart {
                     motion_id: astrae_render::MotionId::new(),
@@ -72,6 +77,7 @@ impl ModelProp {
                     settled_mesh: None,
                     material: primitive.material,
                     original_material: primitive.material,
+                    mesh_transform: node.mesh_transform,
                     node: node_index,
                     skin: node.skin,
                 });
@@ -113,6 +119,7 @@ impl ModelProp {
             node_offsets: std::collections::HashMap::new(),
             node_scales: std::collections::HashMap::new(),
             poses,
+            adjusted_poses: Vec::new(),
             world,
             world_overrides: std::collections::HashMap::new(),
             joint_sets,
@@ -136,6 +143,7 @@ impl ModelProp {
         self.overlays.clear();
         self.time = 0.0;
         self.looping = looping;
+        self.speed = 1.0;
         true
     }
 
@@ -177,8 +185,8 @@ impl ModelProp {
         } else {
             0.0
         };
-        let mut poses = model.rest_pose();
-        let mut weights = model.rest_weights();
+        model.reset_pose(&mut self.poses);
+        model.reset_weights(&mut self.weights);
         for (clip, offset) in &self.overlays {
             let clip_duration = model.animation_duration(*clip);
             let local = if clip_duration > 0.0 {
@@ -186,16 +194,10 @@ impl ModelProp {
             } else {
                 0.0
             };
-            model.sample_animation(*clip, local, &mut poses);
-            model.sample_weights(*clip, local, &mut weights);
+            model.sample_animation(*clip, local, &mut self.poses);
+            model.sample_weights(*clip, local, &mut self.weights);
         }
-        self.poses = poses;
-        self.weights = weights;
         self.rebuild(assets);
-    }
-
-    pub fn set_speed(&mut self, speed: f32) {
-        self.speed = speed;
     }
 
     /// Start a named clip from the beginning (or from its end when playing
@@ -231,17 +233,22 @@ impl ModelProp {
             return false;
         };
         let duration = model.animation_duration(index);
+        let time = time.clamp(0.0, duration);
+        if self.animation == Some(index) && self.time == time && self.speed == 0.0 {
+            return true;
+        }
         self.animation = Some(index);
+        self.overlays.clear();
         self.looping = false;
-        self.time = time.clamp(0.0, duration);
+        self.time = time;
         self.speed = 0.0;
-        let mut poses = model.rest_pose();
-        model.sample_animation(index, self.time, &mut poses);
-        self.poses = poses;
+        model.reset_pose(&mut self.poses);
+        model.sample_animation(index, self.time, &mut self.poses);
         self.rebuild(assets);
         true
     }
 
+    #[cfg(test)]
     pub fn animation_time(&self) -> f32 {
         self.time
     }
@@ -276,23 +283,6 @@ impl ModelProp {
                     .contains(needle)
             })
             .map(|part| part.original_material)
-    }
-
-    /// Current material of a part whose original material name contains `needle`.
-    pub fn current_material_containing(
-        &self,
-        assets: &Assets,
-        needle: &str,
-    ) -> Option<PbrMaterialId> {
-        self.parts
-            .iter()
-            .find(|part| {
-                assets
-                    .pbr_material(part.original_material)
-                    .name
-                    .contains(needle)
-            })
-            .map(|part| part.material)
     }
 
     /// Replace the material of every part whose original material name contains
@@ -397,12 +387,14 @@ impl ModelProp {
         let Some(node) = model.nodes.iter().position(|node| node.name == name) else {
             return false;
         };
-        if offset.length_squared() < 1e-10 {
-            self.node_offsets.remove(&node);
+        let changed = if offset.length_squared() < 1e-10 {
+            self.node_offsets.remove(&node).is_some()
         } else {
-            self.node_offsets.insert(node, offset);
+            self.node_offsets.insert(node, offset) != Some(offset)
+        };
+        if changed {
+            self.rebuild(assets);
         }
-        self.rebuild(assets);
         true
     }
 
@@ -415,15 +407,18 @@ impl ModelProp {
         else {
             return false;
         };
-        if scale == Vec3::ONE {
-            self.node_scales.remove(&node);
+        let changed = if scale == Vec3::ONE {
+            self.node_scales.remove(&node).is_some()
         } else {
-            self.node_scales.insert(node, scale);
+            self.node_scales.insert(node, scale) != Some(scale)
+        };
+        if changed {
+            self.rebuild(assets);
         }
-        self.rebuild(assets);
         true
     }
 
+    #[cfg(test)]
     pub fn node_world_position(&self, assets: &Assets, name: &str) -> Option<Vec3> {
         let model = assets.model(self.model);
         let node = model.nodes.iter().position(|node| node.name == name)?;
@@ -463,6 +458,7 @@ impl ModelProp {
         self.world_overrides.insert(node, transform);
     }
 
+    #[cfg(test)]
     pub fn visible_part_count(&self) -> usize {
         if !self.visible {
             return 0;
@@ -500,12 +496,15 @@ impl ModelProp {
                 self.time = self.time.clamp(0.0, duration);
             }
         }
-        let mut poses = model.rest_pose();
-        model.sample_animation(animation, self.time, &mut poses);
-        let mut weights = model.rest_weights();
-        model.sample_weights(animation, self.time, &mut weights);
-        self.poses = poses;
-        self.weights = weights;
+        if self.speed == 0.0 && self.morph_base.is_empty() {
+            return;
+        }
+        model.reset_pose(&mut self.poses);
+        model.sample_animation(animation, self.time, &mut self.poses);
+        if !self.morph_base.is_empty() {
+            model.reset_weights(&mut self.weights);
+            model.sample_weights(animation, self.time, &mut self.weights);
+        }
         self.rebuild(assets);
         self.update_morphs(assets);
     }
@@ -587,18 +586,16 @@ impl ModelProp {
     /// Page01, Page02) active at their endpoints while another page turns.
     pub fn set_clip_fractions(&mut self, assets: &mut Assets, clips: &[(&str, f32)]) {
         let model = assets.model(self.model);
-        let mut weights = model.rest_weights();
-        let poses = model.rest_pose();
+        model.reset_weights(&mut self.weights);
+        model.reset_pose(&mut self.poses);
         for (name, fraction) in clips {
             let Some(index) = model.animations.iter().position(|clip| clip.name == *name) else {
                 continue;
             };
             let duration = model.animation_duration(index);
             let time = fraction.clamp(0.0, 1.0) * duration;
-            model.sample_weights(index, time, &mut weights);
+            model.sample_weights(index, time, &mut self.weights);
         }
-        self.weights = weights;
-        self.poses = poses;
         self.animation = None;
         self.overlays.clear();
         self.rebuild(assets);
@@ -606,27 +603,48 @@ impl ModelProp {
     }
 
     /// Sum of the currently sampled morph weights (test/debug).
+    #[cfg(test)]
     pub fn morph_weight_sum(&self) -> f32 {
         self.weights.iter().flat_map(|weights| weights.iter()).sum()
     }
 
     fn rebuild(&mut self, assets: &Assets) {
         let model = assets.model(self.model);
-        let mut poses = self.poses.clone();
-        for (&node, &offset) in &self.node_offsets {
-            if let Some(pose) = poses.get_mut(node) {
-                pose.translation += offset;
+        let poses = if self.node_offsets.is_empty() && self.node_scales.is_empty() {
+            &self.poses
+        } else {
+            self.adjusted_poses.clone_from(&self.poses);
+            for (&node, &offset) in &self.node_offsets {
+                self.adjusted_poses[node].translation += offset;
             }
-        }
-        for (&node, &scale) in &self.node_scales {
-            if let Some(pose) = poses.get_mut(node) {
-                pose.scale *= scale;
+            for (&node, &scale) in &self.node_scales {
+                self.adjusted_poses[node].scale *= scale;
             }
-        }
-        self.world = model.world_matrices(&poses);
+            &self.adjusted_poses
+        };
+        assets.write_world_matrices(self.model, poses, &mut self.world);
         for (index, set) in self.joint_sets.iter_mut().enumerate() {
-            *set = model.joint_matrices(index, &self.world);
+            model.write_joint_matrices(index, &self.world, set);
         }
+    }
+
+    /// Animated visitors also occlude the floor behind them.
+    pub fn occludes(&self, assets: &Assets, ray: crate::picking::Ray, distance: f32) -> bool {
+        self.visible
+            && self.parts.iter().any(|part| {
+                if self.hidden_nodes.contains(&part.node) {
+                    return false;
+                }
+                let joints = part.skin.map(|slot| self.joint_sets[slot].as_slice());
+                let transform = if joints.is_some() {
+                    self.transform
+                } else {
+                    self.node_world_transform(part.node) * part.mesh_transform
+                };
+                let double_sided = assets.pbr_material(part.material).double_sided;
+                ray.mesh(assets, part.mesh, transform, joints, double_sided, distance)
+                    .is_some()
+            })
     }
 
     pub fn append_objects<'a>(&'a self, out: &mut Vec<PbrObject<'a>>) {
@@ -664,10 +682,13 @@ impl ModelProp {
                     }
                 }
                 None => {
-                    let object =
-                        PbrObject::new(mesh, part.material, self.node_world_transform(part.node))
-                            .with_glow(rim)
-                            .with_opacity(self.opacity);
+                    let object = PbrObject::new(
+                        mesh,
+                        part.material,
+                        self.node_world_transform(part.node) * part.mesh_transform,
+                    )
+                    .with_glow(rim)
+                    .with_opacity(self.opacity);
                     if rim[3] > 0.001 {
                         object.with_outline()
                     } else {
