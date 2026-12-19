@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use egui::{Rect, Sense, Ui, Vec2, pos2, vec2};
 
@@ -15,10 +18,33 @@ use crate::{
 
 use super::{Action, filename, menu};
 
+pub(super) fn folder_rows(
+    children: &HashMap<PathBuf, Vec<PathBuf>>,
+    expanded: &HashSet<PathBuf>,
+) -> Vec<(PathBuf, usize)> {
+    let mut rows = Vec::new();
+    let mut remaining = vec![(Path::new(""), 0)];
+    while let Some((path, depth)) = remaining.pop() {
+        let root = path.as_os_str().is_empty();
+        rows.push((path.to_owned(), depth));
+        if (root || expanded.contains(path))
+            && let Some(items) = children.get(path)
+        {
+            remaining.extend(
+                items
+                    .iter()
+                    .rev()
+                    .map(|child| (child.as_path(), depth + usize::from(!root))),
+            );
+        }
+    }
+    rows
+}
+
 pub(super) fn folder_row(
     ui: &mut Ui,
     browser: &Browser,
-    children: &HashMap<&Path, Vec<&Path>>,
+    has_children: bool,
     path: &Path,
     depth: usize,
     action: &mut Option<Action>,
@@ -31,7 +57,7 @@ pub(super) fn folder_row(
     let toggle = Rect::from_min_size(row.min + vec2(indent, 2.), vec2(19., 24.));
     let item = Rect::from_min_max(pos2(toggle.right() + 2., row.top()), row.max);
     if !root
-        && children.contains_key(path)
+        && has_children
         && ui
             .put(
                 toggle,
@@ -83,18 +109,6 @@ pub(super) fn folder_row(
     if !root {
         menu(&response, &browser.folder, Some((path, true)), action);
     }
-    if open && let Some(items) = children.get(path) {
-        for child in items {
-            folder_row(
-                ui,
-                browser,
-                children,
-                child,
-                depth + usize::from(!root),
-                action,
-            );
-        }
-    }
 }
 
 #[cfg(test)]
@@ -106,11 +120,20 @@ mod tests {
         let assets = tempfile::tempdir().unwrap();
         let browser = Browser::new(assets.path()).unwrap();
         let root = Path::new("");
-        let children = HashMap::from([(root, vec![Path::new("models")])]);
+        let children = HashMap::from([(root.to_owned(), vec![PathBuf::from("models")])]);
         let context = egui::Context::default();
         crate::theme::style(&context);
         let output = context.run_ui(egui::RawInput::default(), |ui| {
-            folder_row(ui, &browser, &children, root, 0, &mut None);
+            for (path, depth) in folder_rows(&children, &browser.expanded) {
+                folder_row(
+                    ui,
+                    &browser,
+                    children.contains_key(&path),
+                    &path,
+                    depth,
+                    &mut None,
+                );
+            }
         });
 
         for name in ["Ассеты", "models"] {

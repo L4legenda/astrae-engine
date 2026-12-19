@@ -99,7 +99,7 @@ impl View {
         if let Some((id, drag)) = self.drag.take()
             && let Some(tab) = editor.tabs.iter_mut().find(|tab| tab.id == id)
         {
-            tab.document = drag.before;
+            tab.cancel_edit(drag.before);
         }
         self.marquee = None;
         self.navigator.cancel();
@@ -183,6 +183,7 @@ impl View {
             let tab = editor.tab();
             pilot.before.get_or_insert_with(|| tab.document.clone());
             pilot.camera.write_pose(&mut tab.document.camera);
+            tab.mark_document_changed();
         }
     }
 }

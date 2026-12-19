@@ -4,6 +4,12 @@ use anyhow::Result;
 use astrae_platform::WindowSurface;
 use winit::{dpi::LogicalSize, event_loop::ActiveEventLoop, window::Window};
 
+use super::{
+    card_capture::{CaptureReadback, CaptureTarget, PendingCapture},
+    profile::{ProfileLog, Profiler, Sample, measure},
+    repaint::Repaint,
+};
+
 use crate::{
     editor::{Editor, deletion::CaptureRequest},
     effects,
@@ -25,13 +31,22 @@ pub(super) struct Display {
     pub(super) placement: Placement,
     pub(super) scene_input: SceneInput,
     ui: egui_wgpu::Renderer,
-    capture: Option<egui_wgpu::capture::CaptureState>,
+    capture: Option<CaptureTarget>,
+    pending_capture: Option<PendingCapture>,
+    captured: Option<(u64, Option<egui::ColorImage>)>,
     preview: Preview,
     scene: PreviewScene,
+    profiler: Option<Profiler>,
+    pub(super) repaint: Repaint,
 }
 
 impl Display {
-    pub(super) fn new(events: &ActiveEventLoop, zoom: Option<f32>, manager: bool) -> Result<Self> {
+    pub(super) fn new(
+        events: &ActiveEventLoop,
+        zoom: Option<f32>,
+        manager: bool,
+        profile: Option<ProfileLog>,
+    ) -> Result<Self> {
         let (title, size, minimum) = if manager {
             (
                 "Astrae Editor — проекты",
@@ -54,7 +69,10 @@ impl Display {
         let attributes = astrae_platform::window::attributes(attributes);
         let window = Arc::new(events.create_window(attributes)?);
         Placement::fit(&window);
-        let surface = WindowSurface::new(window.clone(), false)?;
+        let mut surface = WindowSurface::with_profiling(window.clone(), false, profile.is_some())?;
+        if !manager {
+            surface.enable_copy_source();
+        }
         astrae_platform::window::round_corners(&window);
         let gpu = &surface.gpu;
         let config = &surface.config;
@@ -82,6 +100,7 @@ impl Display {
             effects::install_handles(&mut ui, &gpu.device, config.format);
         }
         let preview = Preview::new(gpu, &mut ui);
+        let profiler = profile.map(|log| Profiler::new(log, gpu));
         Ok(Self {
             window,
             surface,
@@ -92,8 +111,12 @@ impl Display {
             scene_input: SceneInput::default(),
             ui,
             capture: None,
+            pending_capture: None,
+            captured: None,
             preview,
             scene: PreviewScene::default(),
+            profiler,
+            repaint: Repaint::default(),
         })
     }
 
@@ -114,8 +137,20 @@ impl Display {
         if size.width == 0 || size.height == 0 {
             return Ok(());
         }
-        editor.check_player();
-        self.sync_preview(editor)?;
+        let mut sample = self.start_profile(editor.browser.visible);
+        editor.poll_trash_update(&self.context);
+        if let Some((id, snapshot)) = self.captured.take() {
+            measure(
+                &mut sample,
+                |s| &mut s.capture_cpu,
+                || editor.receive_browser_snapshot(id, snapshot),
+            );
+        }
+        measure(
+            &mut sample,
+            |s| &mut s.scene_sync,
+            || self.sync_preview(editor),
+        )?;
 
         if !view.piloting()
             && editor
@@ -126,16 +161,22 @@ impl Display {
                 .init_camera_image(&self.surface.gpu, &mut self.ui);
         }
         let raw = self.input.take_egui_input(&self.window);
-        let output = self.context.run_ui(raw, |ui| {
-            shell.show(
-                ui,
-                editor,
-                view,
-                self.preview.content(&self.scene),
-                (&self.window, &mut self.placement),
-                &self.scene_input,
-            )
-        });
+        let output = measure(
+            &mut sample,
+            |s| &mut s.ui_layout,
+            || {
+                self.context.run_ui(raw, |ui| {
+                    shell.show(
+                        ui,
+                        editor,
+                        view,
+                        self.preview.content(&self.scene),
+                        (&self.window, &mut self.placement),
+                        &self.scene_input,
+                    )
+                })
+            },
+        );
         self.scene_input.end_frame();
         if editor.exit {
             return Ok(());
@@ -149,15 +190,23 @@ impl Display {
                 view.rect,
                 output.pixels_per_point,
             );
-            self.sync_preview(editor)?;
+            measure(
+                &mut sample,
+                |s| &mut s.scene_sync,
+                || self.sync_preview(editor),
+            )?;
         }
-        let capture = editor.browser_capture_request();
-        let capture_id = capture.map(|request| request.id);
-        let snapshot =
-            self.present(output, render_scene.then_some((&*editor, view)), capture)?;
-        if let Some(id) = capture_id {
-            editor.receive_browser_snapshot(id, snapshot);
-        }
+        let capture = if self.pending_capture.is_none() && self.captured.is_none() {
+            editor.browser_capture_request()
+        } else {
+            None
+        };
+        self.present(
+            output,
+            render_scene.then_some((&*editor, view)),
+            capture,
+            sample,
+        )?;
         Ok(())
     }
 
@@ -168,13 +217,46 @@ impl Display {
         }
         let raw = self.input.take_egui_input(&self.window);
         let mut action = None;
-        let output = self.context.run_ui(raw, |ui| {
-            if let Some(next) = manager.show(ui, &self.window, &mut self.placement) {
-                action = Some(next);
-            }
-        });
-        let _ = self.present(output, None, None)?;
+        let mut sample = self.start_profile(false);
+        let output = measure(
+            &mut sample,
+            |s| &mut s.ui_layout,
+            || {
+                self.context.run_ui(raw, |ui| {
+                    if let Some(next) = manager.show(ui, &self.window, &mut self.placement) {
+                        action = Some(next);
+                    }
+                })
+            },
+        );
+        self.present(output, None, None, sample)?;
         Ok(action)
+    }
+
+    pub(super) fn gpu_pending(&self) -> bool {
+        self.pending_capture.is_some() || self.profiler.as_ref().is_some_and(Profiler::pending)
+    }
+
+    pub(super) fn poll_gpu(&mut self) -> Result<()> {
+        if let Some(pending) = &self.pending_capture {
+            self.surface.gpu.device.poll(wgpu::PollType::Poll)?;
+            if let Some(result) = pending.complete() {
+                self.pending_capture = None;
+                self.captured = Some(result);
+                self.context.request_repaint();
+            }
+        }
+        if let Some(profiler) = &mut self.profiler {
+            profiler.collect(&self.surface.gpu)?;
+        }
+        Ok(())
+    }
+
+    fn start_profile(&self, browser_open: bool) -> Option<Sample> {
+        Some(self.profiler.as_ref()?.begin(
+            [self.surface.config.width, self.surface.config.height],
+            browser_open,
+        ))
     }
 
     fn present(
@@ -182,7 +264,8 @@ impl Display {
         mut output: egui::FullOutput,
         scene: Option<(&Editor, &View)>,
         capture: Option<CaptureRequest>,
-    ) -> Result<Option<egui::ColorImage>> {
+        mut sample: Option<Sample>,
+    ) -> Result<()> {
         let pixels_per_point = output.pixels_per_point;
         if let Some(cursor) = self
             .chrome_input
@@ -192,9 +275,14 @@ impl Display {
         }
         self.input
             .handle_platform_output(&self.window, output.platform_output);
-        let jobs = self
-            .context
-            .tessellate(output.shapes, output.pixels_per_point);
+        let jobs = measure(
+            &mut sample,
+            |s| &mut s.ui_encode,
+            || {
+                self.context
+                    .tessellate(output.shapes, output.pixels_per_point)
+            },
+        );
         for (id, delta) in &output.textures_delta.set {
             self.ui.update_texture(
                 &self.surface.gpu.device,
@@ -203,261 +291,185 @@ impl Display {
                 delta,
             );
         }
-        let mut captured = None;
-        if let Some(frame) = self.surface.acquire()? {
+        let mut slot = None;
+        let mut frame_presented = false;
+        if let Some(frame) = measure(&mut sample, |s| &mut s.acquire, || self.surface.acquire())? {
             let swap_view = frame.texture.texture.create_view(&Default::default());
-            let capture_target = if capture.is_some() {
-                let state = self.capture.get_or_insert_with(|| {
-                    egui_wgpu::capture::CaptureState::new(
-                        &self.surface.gpu.device,
-                        &frame.texture.texture,
-                    )
+            let capture_target = capture
+                .filter(|_| {
+                    !self
+                        .surface
+                        .config
+                        .usage
+                        .contains(wgpu::TextureUsages::COPY_SRC)
+                })
+                .map(|_| {
+                    let gpu = &self.surface.gpu;
+                    let size = [self.surface.config.width, self.surface.config.height];
+                    let format = self.surface.config.format;
+                    let state = self
+                        .capture
+                        .get_or_insert_with(|| CaptureTarget::new(gpu, size, format));
+                    state.resize(gpu, size);
+                    state
                 });
-                state.update(&self.surface.gpu.device, &frame.texture.texture);
-                let format = state.texture.format();
-                Some((state.texture.create_view(&Default::default()), format))
-            } else {
-                None
-            };
             let target_view = capture_target
                 .as_ref()
-                .map_or(&swap_view, |(view, _)| view);
+                .map_or(&swap_view, |target| &target.view);
             let mut encoder = self.surface.gpu.encoder();
-            if let Some((editor, view)) = scene {
-                self.preview
-                    .encode(&self.surface.gpu, &mut encoder, &mut self.scene, view)?;
-                if view.camera_card_visible
-                    && let Some(tab) = editor.active_scene()
-                {
-                    self.preview.encode_camera(
-                        &self.surface.gpu,
-                        &mut encoder,
-                        &mut self.scene,
-                        tab.document.camera,
-                        tab.document.light,
-                    )?;
+            if let Some(profiler) = &self.profiler {
+                slot = profiler.available_slot();
+                if let Some(slot) = slot {
+                    profiler.mark(slot, &mut encoder, 0);
                 }
+            }
+            measure(
+                &mut sample,
+                |s| &mut s.viewport_encode,
+                || -> Result<()> {
+                    if let Some((editor, view)) = scene {
+                        self.preview.encode(
+                            &self.surface.gpu,
+                            &mut encoder,
+                            &mut self.scene,
+                            view,
+                        )?;
+                        if view.camera_card_visible
+                            && let Some(tab) = editor.active_scene()
+                        {
+                            self.preview.encode_camera(
+                                &self.surface.gpu,
+                                &mut encoder,
+                                &mut self.scene,
+                                tab.document.camera,
+                                tab.document.light,
+                            )?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            if let Some((profiler, slot)) = self.profiler.as_ref().zip(slot) {
+                profiler.mark(slot, &mut encoder, 1);
             }
             let screen = egui_wgpu::ScreenDescriptor {
                 size_in_pixels: [self.surface.config.width, self.surface.config.height],
                 pixels_per_point: output.pixels_per_point,
             };
-            let command_buffers = self.ui.update_buffers(
-                &self.surface.gpu.device,
-                &self.surface.gpu.queue,
-                &mut encoder,
-                &jobs,
-                &screen,
-            );
-            {
-                let mut pass = encoder
-                    .begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("Editor UI"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: target_view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        ..Default::default()
-                    })
-                    .forget_lifetime();
-                self.ui.render(&mut pass, &jobs, &screen);
-            }
-            let capture_buffer = if capture.is_some() {
-                self.capture.as_mut().map(|state| {
-                    state.copy_textures(
+            let command_buffers = measure(
+                &mut sample,
+                |s| &mut s.ui_encode,
+                || {
+                    let command_buffers = self.ui.update_buffers(
                         &self.surface.gpu.device,
-                        &frame.texture,
+                        &self.surface.gpu.queue,
                         &mut encoder,
-                    )
-                })
+                        &jobs,
+                        &screen,
+                    );
+                    {
+                        let mut pass = encoder
+                            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("Editor UI"),
+                                timestamp_writes: self
+                                    .profiler
+                                    .as_ref()
+                                    .zip(slot)
+                                    .map(|(profiler, slot)| profiler.ui_timestamps(slot)),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: target_view,
+                                    resolve_target: None,
+                                    depth_slice: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                ..Default::default()
+                            })
+                            .forget_lifetime();
+                        self.ui.render(&mut pass, &jobs, &screen);
+                    }
+                    command_buffers
+                },
+            );
+            let readback = if let Some(request) = capture {
+                if let Some(sample) = &mut sample {
+                    sample.capture = true;
+                }
+                let readback = measure(
+                    &mut sample,
+                    |s| &mut s.capture_cpu,
+                    || {
+                        let source = if let Some(target) = capture_target {
+                            target.composite(&mut encoder, &swap_view);
+                            &target.texture
+                        } else {
+                            &frame.texture.texture
+                        };
+                        CaptureReadback::encode(
+                            &self.surface.gpu,
+                            &mut encoder,
+                            source,
+                            request.id,
+                            request.rect,
+                            pixels_per_point,
+                        )
+                    },
+                );
+                if readback.is_none() {
+                    self.captured = Some((request.id, None));
+                    self.context.request_repaint();
+                }
+                readback
             } else {
                 None
             };
+            if let Some((profiler, slot)) = self.profiler.as_ref().zip(slot) {
+                profiler.resolve(slot, &mut encoder);
+            }
             self.surface
                 .gpu
                 .queue
                 .submit(command_buffers.into_iter().chain([encoder.finish()]));
             self.window.pre_present_notify();
             frame.texture.present();
+            frame_presented = true;
+            if let Some(sample) = &mut sample {
+                sample.presented = true;
+            }
             if frame.suboptimal {
                 self.surface.reconfigure();
             }
-            if let (Some(buffer), Some((_, format))) = (capture_buffer, capture_target.as_ref())
-                && let Some(request) = capture
-            {
-                let width = self.surface.config.width;
-                let height = self.surface.config.height;
-                if let Some(image) = read_capture(&self.surface.gpu.device, &buffer, *format, width, height)
-                {
-                    let ppp = pixels_per_point;
-                    let min_x = (request.rect.min.x * ppp).floor().max(0.) as usize;
-                    let min_y = (request.rect.min.y * ppp).floor().max(0.) as usize;
-                    let max_x = ((request.rect.max.x * ppp).ceil() as usize).min(image.size[0]);
-                    let max_y = ((request.rect.max.y * ppp).ceil() as usize).min(image.size[1]);
-                    if max_x > min_x && max_y > min_y {
-                        captured = Some(image.region_by_pixels(
-                            [min_x, min_y],
-                            [max_x - min_x, max_y - min_y],
-                        ));
-                    }
-                }
+            if let Some(readback) = readback {
+                self.pending_capture = Some(readback.map());
             }
+        }
+        if !frame_presented {
+            self.context
+                .request_repaint_after(std::time::Duration::from_millis(33));
         }
         for id in &output.textures_delta.free {
             self.ui.free_texture(id);
         }
-        Ok(captured)
+        if let Some((profiler, sample)) = self.profiler.as_mut().zip(sample) {
+            profiler.finish(slot, sample)?;
+        }
+        Ok(())
     }
 
     fn sync_preview(&mut self, editor: &mut Editor) -> Result<()> {
+        let changed_files = std::mem::take(&mut editor.changed_files);
+        if !changed_files.is_empty() && !editor.assets_changed {
+            self.scene.invalidate_files(&editor.root, &changed_files);
+        }
         if let Some(tab) = editor.active_tab() {
             self.scene
-                .sync(&tab.document, &editor.root, editor.assets_changed)?;
+                .sync_tab(tab, &editor.root, editor.assets_changed)?;
             if std::mem::take(&mut editor.assets_changed) {
                 self.preview.reset_assets(&self.surface.gpu);
             }
         }
         Ok(())
-    }
-}
-
-fn read_capture(
-    device: &wgpu::Device,
-    buffer: &wgpu::Buffer,
-    format: wgpu::TextureFormat,
-    width: u32,
-    height: u32,
-) -> Option<egui::ColorImage> {
-    let channels = match format {
-        wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb => [0, 1, 2, 3],
-        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb => [2, 1, 0, 3],
-        _ => return None,
-    };
-    let slice = buffer.slice(..);
-    let (sender, receiver) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |result| {
-        let _ = sender.send(result);
-    });
-    device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-    receiver.recv().ok()?.ok()?;
-    let data = slice.get_mapped_range();
-    let row_bytes = width as usize * 4;
-    let padded = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-    let mut pixels = Vec::with_capacity(width as usize * height as usize);
-    for row in data.chunks(padded) {
-        for pixel in row[..row_bytes].chunks_exact(4) {
-            pixels.push(egui::Color32::from_rgba_premultiplied(
-                pixel[channels[0]],
-                pixel[channels[1]],
-                pixel[channels[2]],
-                pixel[channels[3]],
-            ));
-        }
-    }
-    drop(data);
-    buffer.unmap();
-    Some(egui::ColorImage::new(
-        [width as usize, height as usize],
-        pixels,
-    ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::read_capture;
-
-    #[test]
-    #[ignore = "requires a GPU"]
-    fn capture_readback_unpads_rows_and_swaps_bgra() {
-        let instance = astrae_render::platform_instance();
-        let gpu = pollster::block_on(astrae_render::Gpu::new(&instance, None, false)).unwrap();
-        for (format, bgra) in [
-            (wgpu::TextureFormat::Rgba8UnormSrgb, false),
-            (wgpu::TextureFormat::Bgra8UnormSrgb, true),
-        ] {
-            let width = 5u32;
-            let height = 3u32;
-            let mut bytes = Vec::new();
-            for index in 0..(width * height) {
-                let rgba = [index as u8 * 3, index as u8 * 5, index as u8 * 7, 255];
-                if bgra {
-                    bytes.extend([rgba[2], rgba[1], rgba[0], rgba[3]]);
-                } else {
-                    bytes.extend(rgba);
-                }
-            }
-            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("capture readback test"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            gpu.queue.write_texture(
-                texture.as_image_copy(),
-                &bytes,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(width * 4),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            let padded = (width as usize * 4)
-                .next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
-            let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("capture readback buffer"),
-                size: (padded * height as usize) as u64,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            });
-            let mut encoder = gpu.encoder();
-            encoder.copy_texture_to_buffer(
-                texture.as_image_copy(),
-                wgpu::TexelCopyBufferInfo {
-                    buffer: &buffer,
-                    layout: wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(padded as u32),
-                        rows_per_image: Some(height),
-                    },
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
-            gpu.queue.submit([encoder.finish()]);
-            let image = read_capture(&gpu.device, &buffer, format, width, height).unwrap();
-            assert_eq!(image.size, [width as usize, height as usize]);
-            for (index, pixel) in image.pixels.into_iter().enumerate() {
-                assert_eq!(
-                    pixel,
-                    egui::Color32::from_rgba_premultiplied(
-                        index as u8 * 3,
-                        index as u8 * 5,
-                        index as u8 * 7,
-                        255
-                    )
-                );
-            }
-        }
     }
 }

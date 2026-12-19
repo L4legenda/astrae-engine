@@ -75,11 +75,16 @@ mod windows {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{Drag, ResizeDrag};
+pub use macos::{Drag, ResizeDrag, set_application_icon};
 
 #[cfg(target_os = "macos")]
 mod macos {
-    use objc2_app_kit::{NSView, NSWindow};
+    use objc2::ClassType;
+    use objc2_app_kit::{
+        NSApplication, NSBitmapFormat, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage, NSView,
+        NSWindow,
+    };
+    use objc2_foundation::{MainThreadMarker, NSSize};
     use winit::{
         dpi::{LogicalPosition, PhysicalPosition},
         platform::macos::WindowAttributesExtMacOS,
@@ -89,6 +94,47 @@ mod macos {
 
     pub(super) fn attributes(attributes: WindowAttributes) -> WindowAttributes {
         attributes.with_accepts_first_mouse(true)
+    }
+
+    /// Set the icon shown in the Dock, including for a standalone Cargo binary.
+    pub fn set_application_icon(rgba: &[u8], width: u16, height: u16) {
+        let Some(main) = MainThreadMarker::new() else {
+            return;
+        };
+        let stride = usize::from(width) * 4;
+        if width == 0 || height == 0 || rgba.len() != stride * usize::from(height) {
+            return;
+        }
+        // SAFETY: AppKit allocates the RGBA plane when the planes pointer is null.
+        let bitmap = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                width as isize,
+                height as isize,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                NSBitmapFormat::AlphaNonpremultiplied,
+                stride as isize,
+                32,
+            )
+        };
+        let Some(bitmap) = bitmap else { return };
+        // SAFETY: The owned bitmap keeps the allocated plane alive and has the validated stride.
+        unsafe {
+            let pixels = bitmap.bitmapData();
+            if pixels.is_null() {
+                return;
+            }
+            pixels.copy_from_nonoverlapping(rgba.as_ptr(), rgba.len());
+            let size = NSSize::new(f64::from(width), f64::from(height));
+            let image = NSImage::initWithSize(NSImage::alloc(), size);
+            image.addRepresentation(&bitmap);
+            NSApplication::sharedApplication(main).setApplicationIconImage(Some(&image));
+        }
     }
 
     pub(super) fn round_corners(window: &Window) {

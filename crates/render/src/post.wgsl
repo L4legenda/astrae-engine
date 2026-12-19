@@ -6,11 +6,11 @@ struct PostUniform {
     exposure_tonemap: vec4<f32>,
     // gamma, bloom_intensity, bloom_threshold, bloom_softness
     grading: vec4<f32>,
-    // rgb tint multiplier, unused
+    // rgb tint multiplier, deband dither
     tint: vec4<f32>,
     // ao_strength, ao_radius, ao_bias, time
     effects: vec4<f32>,
-    // camera position xyz, unused
+    // camera position xyz, FXAA enabled
     camera: vec4<f32>,
     // width, height, 1/width, 1/height
     size: vec4<f32>,
@@ -216,11 +216,11 @@ fn fxaa_luma(color: vec3<f32>) -> f32 {
 
 // Compact FXAA 3.11-style edge-directed blur on the HDR scene colour.
 fn fxaa_color(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
-    let rgb_m = textureSample(scene_tex, linear_sampler, uv).rgb;
-    let rgb_nw = textureSample(scene_tex, linear_sampler, uv + vec2<f32>(-1.0, -1.0) * texel).rgb;
-    let rgb_ne = textureSample(scene_tex, linear_sampler, uv + vec2<f32>(1.0, -1.0) * texel).rgb;
-    let rgb_sw = textureSample(scene_tex, linear_sampler, uv + vec2<f32>(-1.0, 1.0) * texel).rgb;
-    let rgb_se = textureSample(scene_tex, linear_sampler, uv + vec2<f32>(1.0, 1.0) * texel).rgb;
+    let rgb_m = textureSampleLevel(scene_tex, linear_sampler, uv, 0.0).rgb;
+    let rgb_nw = textureSampleLevel(scene_tex, linear_sampler, uv + vec2<f32>(-1.0, -1.0) * texel, 0.0).rgb;
+    let rgb_ne = textureSampleLevel(scene_tex, linear_sampler, uv + vec2<f32>(1.0, -1.0) * texel, 0.0).rgb;
+    let rgb_sw = textureSampleLevel(scene_tex, linear_sampler, uv + vec2<f32>(-1.0, 1.0) * texel, 0.0).rgb;
+    let rgb_se = textureSampleLevel(scene_tex, linear_sampler, uv + vec2<f32>(1.0, 1.0) * texel, 0.0).rgb;
     let luma_m = fxaa_luma(rgb_m);
     let luma_nw = fxaa_luma(rgb_nw);
     let luma_ne = fxaa_luma(rgb_ne);
@@ -240,12 +240,12 @@ fn fxaa_color(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
     let rcp_dir_min = 1.0 / (min(abs(dir.x), abs(dir.y)) + dir_reduce);
     dir = clamp(dir * rcp_dir_min, vec2<f32>(-8.0), vec2<f32>(8.0)) * texel;
     let rgb_a = 0.5 * (
-        textureSample(scene_tex, linear_sampler, uv + dir * (1.0 / 3.0 - 0.5)).rgb
-        + textureSample(scene_tex, linear_sampler, uv + dir * (2.0 / 3.0 - 0.5)).rgb
+        textureSampleLevel(scene_tex, linear_sampler, uv + dir * (1.0 / 3.0 - 0.5), 0.0).rgb
+        + textureSampleLevel(scene_tex, linear_sampler, uv + dir * (2.0 / 3.0 - 0.5), 0.0).rgb
     );
     let rgb_b = rgb_a * 0.5 + 0.25 * (
-        textureSample(scene_tex, linear_sampler, uv + dir * -0.5).rgb
-        + textureSample(scene_tex, linear_sampler, uv + dir * 0.5).rgb
+        textureSampleLevel(scene_tex, linear_sampler, uv + dir * -0.5, 0.0).rgb
+        + textureSampleLevel(scene_tex, linear_sampler, uv + dir * 0.5, 0.0).rgb
     );
     let luma_b = fxaa_luma(rgb_b);
     if (luma_b < luma_min || luma_b > luma_max) {
@@ -254,11 +254,82 @@ fn fxaa_color(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
     return rgb_b;
 }
 
+const BLOOM_KERNEL = array<f32, 5>(0.2865048, 0.7316156, 1.0, 0.7316156, 0.2865048);
+
+fn bloom_axis(uv: f32, size: f32, step: f32) -> array<vec2<f32>, 3> {
+    let position = uv * size - 0.5;
+    let base = floor(position - 2.0 * step);
+    var weights: array<f32, 6>;
+    if step == 1.0 {
+        let fraction = fract(position);
+        weights[0] = BLOOM_KERNEL[0] * (1.0 - fraction);
+        for (var i = 1; i < 5; i += 1) {
+            weights[i] = mix(BLOOM_KERNEL[i], BLOOM_KERNEL[i - 1], fraction);
+        }
+        weights[5] = BLOOM_KERNEL[4] * fraction;
+    } else {
+        // A half-size target rounds down on odd dimensions. Deposit each
+        // tap into the two texels it would have sampled before packing.
+        for (var i = 0; i < 5; i += 1) {
+            let sample_position = position + f32(i - 2) * step - base;
+            let left = min(u32(max(floor(sample_position), 0.0)), 4u);
+            let fraction = clamp(sample_position - f32(left), 0.0, 1.0);
+            weights[left] += BLOOM_KERNEL[i] * (1.0 - fraction);
+            weights[left + 1u] += BLOOM_KERNEL[i] * fraction;
+        }
+    }
+    var result: array<vec2<f32>, 3>;
+    for (var i = 0u; i < 3u; i += 1u) {
+        let left = weights[i * 2u];
+        let right = weights[i * 2u + 1u];
+        let weight = left + right;
+        let offset = right / max(weight, 1e-6);
+        result[i] = vec2<f32>((base + f32(i * 2u) + 0.5 + offset) / size, weight);
+    }
+    return result;
+}
+
+fn sample_bloom(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
+    let size = vec2<f32>(textureDimensions(bloom_tex));
+    let step = min(size * texel * 2.0, vec2<f32>(1.0));
+    let xs = bloom_axis(uv.x, size.x, step.x);
+    let ys = bloom_axis(uv.y, size.y, step.y);
+    var bloom = vec3<f32>(0.0);
+    for (var y = 0; y < 3; y += 1) {
+        for (var x = 0; x < 3; x += 1) {
+            bloom += textureSampleLevel(bloom_tex, linear_sampler, vec2<f32>(xs[x].x, ys[y].x), 0.0).rgb
+                * xs[x].y * ys[y].y;
+        }
+    }
+    let sum = 1.0 + 2.0 * (BLOOM_KERNEL[0] + BLOOM_KERNEL[1]);
+    return bloom / (sum * sum);
+}
+
+fn deband(color: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
+    let encoded = select(
+        1.055 * pow(color, vec3<f32>(1.0 / 2.4)) - 0.055,
+        12.92 * color,
+        color <= vec3<f32>(0.0031308),
+    );
+    let noise = fract(52.9829189 * fract(dot(floor(pixel), vec2<f32>(0.06711056, 0.00583715))));
+    let dithered = clamp(encoded + (noise - 0.5) / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
+    return select(
+        pow((dithered + 0.055) / 1.055, vec3<f32>(2.4)),
+        dithered / 12.92,
+        dithered <= vec3<f32>(0.04045),
+    );
+}
+
 @fragment
 fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let uv = position.xy * post.size.zw;
     let texel = post.size.zw;
-    var color = textureSample(scene_tex, linear_sampler, uv).rgb;
+    let scene = textureSample(scene_tex, linear_sampler, uv);
+    let alpha = scene.a;
+    if alpha == 0.0 {
+        return vec4<f32>(0.0);
+    }
+    var color = scene.rgb;
     if (post.camera.w > 0.5) {
         color = fxaa_color(uv, texel);
     }
@@ -271,7 +342,7 @@ fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
             for (var x = -1; x <= 1; x = x + 1) {
                 let weight = f32(2 - abs(x)) * f32(2 - abs(y));
                 let offset = vec2<f32>(f32(x), f32(y)) * texel * 1.5;
-                ao += textureSample(ao_tex, linear_sampler, uv + offset).r * weight;
+                ao += textureSampleLevel(ao_tex, linear_sampler, uv + offset, 0.0).r * weight;
                 total += weight;
             }
         }
@@ -280,20 +351,9 @@ fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
 
     let bloom_intensity = post.grading.y;
     if (bloom_intensity > 0.001) {
-        var bloom = vec3<f32>(0.0);
-        var total = 0.0;
-        for (var y = -2; y <= 2; y = y + 1) {
-            for (var x = -2; x <= 2; x = x + 1) {
-                let weight = exp(-0.5 * f32(x * x + y * y) / 1.6);
-                let offset = vec2<f32>(f32(x), f32(y)) * texel * 2.0;
-                bloom += textureSample(bloom_tex, linear_sampler, uv + offset).rgb * weight;
-                total += weight;
-            }
-        }
-        color += bloom / max(total, 1e-4) * bloom_intensity;
+        color += sample_bloom(uv, texel) * bloom_intensity;
     }
 
-    let alpha = textureSample(scene_tex, linear_sampler, uv).a;
     color /= max(alpha, 1e-5);
     color *= post.exposure_tonemap.x;
     let kind = post.exposure_tonemap.y;
@@ -316,6 +376,9 @@ fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     let saturation = max(post.exposure_tonemap.z, 0.0);
     let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
     color = mix(vec3<f32>(luminance), color, saturation);
-    color *= post.tint.rgb;
-    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)) * alpha, alpha);
+    color = clamp(color * post.tint.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if (post.tint.w > 0.5) {
+        color = deband(color, position.xy);
+    }
+    return vec4<f32>(color * alpha, alpha);
 }

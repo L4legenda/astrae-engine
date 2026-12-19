@@ -140,7 +140,7 @@ pub(super) fn title_bar(
 }
 
 pub(crate) fn scene_tab(ui: &mut Ui, tab: &Tab, active: bool) -> (egui::Response, egui::Response) {
-    let dirty = tab.dirty();
+    let dirty = tab.dirty_for_display();
     ui.push_id(tab.id, |ui| {
         Frame::new()
             .corner_radius(10.)

@@ -140,7 +140,9 @@ pub fn track_focus(ctx: &egui::Context) {
     }
 }
 
-pub const LOGO: &[u8] = include_bytes!("../art/logo.rgba");
+pub const LOGO_SIDE: u16 = 48;
+pub const LOGO: &[u8; LOGO_SIDE as usize * LOGO_SIDE as usize * 4] =
+    include_bytes!("../art/logo.rgba");
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {

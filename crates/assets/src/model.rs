@@ -2,8 +2,8 @@
 //! skeletons and skeletal animations. The older flat `Mesh`/`Material` API in
 //! `lib.rs` stays available for the editor and simple scenes.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
@@ -11,6 +11,41 @@ use glam::{Mat4, Quat, Vec3};
 use serde::Deserialize;
 
 use crate::Assets;
+
+type FileInputs = HashSet<PathBuf>;
+
+#[derive(Clone)]
+pub(crate) struct PaletteEntry {
+    pub(crate) material: PbrMaterialId,
+    pub(crate) inputs: FileInputs,
+}
+
+pub(crate) type MaterialPalette = HashMap<String, PaletteEntry>;
+
+struct GlbTextures<'a> {
+    blob: &'a [u8],
+    base: &'a Path,
+    ids: HashMap<(usize, bool), TextureId>,
+    inputs: &'a mut FileInputs,
+}
+
+fn track_file(inputs: &mut FileInputs, path: &Path) -> Option<PathBuf> {
+    // Also keep the requested path so restoring a missing input invalidates its users.
+    let mut requested = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                requested.pop();
+            }
+            _ => requested.push(part.as_os_str()),
+        }
+    }
+    inputs.insert(requested);
+    let canonical = path.canonicalize().ok()?;
+    inputs.insert(canonical.clone());
+    Some(canonical)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ModelId(pub usize);
@@ -69,16 +104,34 @@ pub struct PbrMaterial {
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    /// Dielectric reflectance control. A value of 0.5 gives F0 = 0.04.
+    pub reflectance: f32,
     pub emissive: [f32; 3],
     pub base_color_texture: Option<TextureId>,
+    /// Reverse-side albedo, sampled with mirrored U on a two-sided surface.
+    pub back_face_texture: Option<TextureId>,
     pub metallic_roughness_texture: Option<TextureId>,
     pub emissive_texture: Option<TextureId>,
     pub normal_texture: Option<TextureId>,
     pub alpha_mode: AlphaMode,
     pub double_sided: bool,
     pub unlit: bool,
-    /// Optional vertex flutter: `[amplitude_m, frequency_hz]` (paper/cloth).
-    pub flutter: [f32; 2],
+    pub tile_grid: Option<TileGrid>,
+    /// Area-filter the base texture to preserve fine printed strokes.
+    pub print_filter: bool,
+    /// Width in pixels of an unlit gradient border drawn inside UV bounds.
+    pub hover_border_width: f32,
+    /// Add the UV weave, checker and trim of the fabric swatch.
+    pub woven_pattern: bool,
+}
+
+/// Procedural grid in the world XZ plane. Dimensions are in metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileGrid {
+    pub size: f32,
+    pub joint_width: f32,
+    pub grout_color: [f32; 3],
+    pub grout_roughness: f32,
 }
 
 impl Default for PbrMaterial {
@@ -88,15 +141,20 @@ impl Default for PbrMaterial {
             base_color: [0.8, 0.8, 0.8, 1.0],
             metallic: 0.0,
             roughness: 0.8,
+            reflectance: 0.5,
             emissive: [0.0; 3],
             base_color_texture: None,
+            back_face_texture: None,
             metallic_roughness_texture: None,
             emissive_texture: None,
             normal_texture: None,
             alpha_mode: AlphaMode::Opaque,
             double_sided: false,
             unlit: false,
-            flutter: [0.0, 0.0],
+            tile_grid: None,
+            print_filter: false,
+            hover_border_width: 0.0,
+            woven_pattern: false,
         }
     }
 }
@@ -419,6 +477,7 @@ impl Assets {
         let id = ModelMeshId(self.model_meshes.len());
         self.model_meshes.push(mesh);
         self.model_mesh_versions.push(0);
+        self.pbr_revision = self.pbr_revision.wrapping_add(1);
         id
     }
 
@@ -432,6 +491,7 @@ impl Assets {
         if let Some(version) = self.model_mesh_versions.get_mut(id.0) {
             *version = version.wrapping_add(1);
         }
+        self.pbr_revision = self.pbr_revision.wrapping_add(1);
         true
     }
 
@@ -442,12 +502,15 @@ impl Assets {
     pub fn add_pbr_material(&mut self, material: PbrMaterial) -> PbrMaterialId {
         let id = PbrMaterialId(self.pbr_materials.len());
         self.pbr_materials.push(material);
+        self.pbr_revision = self.pbr_revision.wrapping_add(1);
         id
     }
 
     pub fn add_texture(&mut self, texture: Texture) -> TextureId {
         let id = TextureId(self.textures.len());
         self.textures.push(texture);
+        self.texture_versions.push(0);
+        self.pbr_revision = self.pbr_revision.wrapping_add(1);
         id
     }
 
@@ -465,6 +528,24 @@ impl Assets {
 
     pub fn texture(&self, id: TextureId) -> &Texture {
         &self.textures[id.0]
+    }
+
+    /// Replace RGBA8 pixels while keeping the texture's size, format and ID.
+    pub fn update_texture_pixels(&mut self, id: TextureId, rgba: Vec<u8>) -> bool {
+        let Some(texture) = self.textures.get_mut(id.0) else {
+            return false;
+        };
+        if rgba.len() != texture.rgba.len() {
+            return false;
+        }
+        texture.rgba = rgba;
+        self.texture_versions[id.0] = self.texture_versions[id.0].wrapping_add(1);
+        self.pbr_revision = self.pbr_revision.wrapping_add(1);
+        true
+    }
+
+    pub fn texture_version(&self, id: TextureId) -> u64 {
+        self.texture_versions[id.0]
     }
 
     pub fn model_ids(&self) -> std::ops::Range<usize> {
@@ -489,6 +570,10 @@ impl Assets {
         let canonical = path
             .canonicalize()
             .with_context(|| format!("resolving texture {}", path.display()))?;
+        self.load_canonical_texture(canonical, srgb)
+    }
+
+    fn load_canonical_texture(&mut self, canonical: PathBuf, srgb: bool) -> Result<TextureId> {
         let key = (canonical.clone(), srgb);
         if let Some(id) = self.texture_paths.get(&key) {
             return Ok(*id);
@@ -536,10 +621,16 @@ impl Assets {
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut model = match format {
-            ModelFormat::Glb => self.decode_glb(canonical, &bytes, payload)?,
-            ModelFormat::Fbx => self.decode_fbx(canonical, &bytes, payload)?,
+        let mut inputs = FileInputs::new();
+        let decoded = match format {
+            ModelFormat::Glb => self.decode_glb(canonical, &bytes, payload, &mut inputs),
+            ModelFormat::Fbx => self.decode_fbx(canonical, &bytes, payload, &mut inputs),
         };
+        self.model_inputs
+            .entry(canonical.to_owned())
+            .or_default()
+            .extend(inputs);
+        let mut model = decoded?;
         model.name = name;
         let id = ModelId(self.models.len());
         self.models.push(model);
@@ -547,7 +638,13 @@ impl Assets {
         Ok(id)
     }
 
-    fn decode_glb(&mut self, path: &Path, bytes: &[u8], payload: ModelPayload) -> Result<Model> {
+    fn decode_glb(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        payload: ModelPayload,
+        inputs: &mut FileInputs,
+    ) -> Result<Model> {
         let sanitized = sanitize_glb(bytes);
         let document =
             gltf::Gltf::from_slice(sanitized.as_deref().unwrap_or(bytes)).context("parsing GLB")?;
@@ -562,13 +659,17 @@ impl Assets {
             ),
             "expected embedded GLB geometry buffers"
         );
-        let base = path.parent().unwrap_or(Path::new("."));
-        let mut texture_cache: HashMap<(usize, bool), TextureId> = HashMap::new();
+        let mut textures = GlbTextures {
+            blob,
+            base: path.parent().unwrap_or(Path::new(".")),
+            ids: HashMap::new(),
+            inputs,
+        };
         let mut material_cache: HashMap<usize, PbrMaterialId> = HashMap::new();
         let default_material = self.add_pbr_material(PbrMaterial::default());
         for material in document.materials() {
             let index = material.index().unwrap_or(0);
-            let id = self.glb_material(blob, base, &material, &mut texture_cache, payload);
+            let id = self.glb_material(&material, &mut textures, payload);
             material_cache.insert(index, id);
         }
 
@@ -866,10 +967,8 @@ impl Assets {
 
     fn glb_material(
         &mut self,
-        blob: &[u8],
-        base: &Path,
         material: &gltf::Material<'_>,
-        texture_cache: &mut HashMap<(usize, bool), TextureId>,
+        textures: &mut GlbTextures<'_>,
         payload: ModelPayload,
     ) -> PbrMaterialId {
         let pbr = material.pbr_metallic_roughness();
@@ -880,20 +979,16 @@ impl Assets {
         let mut normal_texture = None;
         if payload != ModelPayload::Geometry {
             if let Some(info) = pbr.base_color_texture() {
-                base_color_texture =
-                    self.glb_texture(blob, base, &info.texture(), true, texture_cache);
+                base_color_texture = self.glb_texture(&info.texture(), true, textures);
             }
             if let Some(info) = pbr.metallic_roughness_texture() {
-                metallic_roughness_texture =
-                    self.glb_texture(blob, base, &info.texture(), false, texture_cache);
+                metallic_roughness_texture = self.glb_texture(&info.texture(), false, textures);
             }
             if let Some(info) = material.emissive_texture() {
-                emissive_texture =
-                    self.glb_texture(blob, base, &info.texture(), true, texture_cache);
+                emissive_texture = self.glb_texture(&info.texture(), true, textures);
             }
             if let Some(info) = material.normal_texture() {
-                normal_texture =
-                    self.glb_texture(blob, base, &info.texture(), false, texture_cache);
+                normal_texture = self.glb_texture(&info.texture(), false, textures);
             }
         }
         let alpha_mode = match material.alpha_mode() {
@@ -908,30 +1003,33 @@ impl Assets {
             base_color: base_factor,
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor().clamp(0.04, 1.0),
+            reflectance: 0.5,
             emissive: Vec3::from_array(emissive_factor)
                 .to_array()
                 .map(|v| v * emissive_strength),
             base_color_texture,
+            back_face_texture: None,
             metallic_roughness_texture,
             emissive_texture,
             normal_texture,
             alpha_mode,
             double_sided: material.double_sided(),
             unlit: material.unlit(),
-            flutter: [0.0, 0.0],
+            tile_grid: None,
+            print_filter: false,
+            hover_border_width: 0.0,
+            woven_pattern: false,
         })
     }
 
     fn glb_texture(
         &mut self,
-        blob: &[u8],
-        base: &Path,
         texture: &gltf::Texture<'_>,
         srgb: bool,
-        cache: &mut HashMap<(usize, bool), TextureId>,
+        textures: &mut GlbTextures<'_>,
     ) -> Option<TextureId> {
         let index = texture.index();
-        if let Some(id) = cache.get(&(index, srgb)) {
+        if let Some(id) = textures.ids.get(&(index, srgb)) {
             return Some(*id);
         }
         let image = texture.source();
@@ -947,7 +1045,7 @@ impl Assets {
                 }
                 let start = view.offset();
                 let end = start + view.length();
-                let bytes = blob.get(start..end)?;
+                let bytes = textures.blob.get(start..end)?;
                 let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
                 let (width, height) = rgba.dimensions();
                 self.add_texture(Texture {
@@ -960,15 +1058,21 @@ impl Assets {
             }
             gltf::image::Source::Uri { uri, .. } => {
                 let relative = uri.replace("%20", " ");
-                let path = base.join(relative);
-                self.load_texture_file(&path, srgb).ok()?
+                let path = track_file(textures.inputs, &textures.base.join(relative))?;
+                self.load_canonical_texture(path, srgb).ok()?
             }
         };
-        cache.insert((index, srgb), id);
+        textures.ids.insert((index, srgb), id);
         Some(id)
     }
 
-    fn decode_fbx(&mut self, path: &Path, bytes: &[u8], payload: ModelPayload) -> Result<Model> {
+    fn decode_fbx(
+        &mut self,
+        path: &Path,
+        bytes: &[u8],
+        payload: ModelPayload,
+        inputs: &mut FileInputs,
+    ) -> Result<Model> {
         let scene = ufbx::load_memory(
             bytes,
             ufbx::LoadOpts {
@@ -999,7 +1103,7 @@ impl Assets {
 
         let root = asset_root(path);
         let palette = if path.starts_with(root.join("models").join("clinic_rooms")) {
-            self.load_palette(&root, payload)?
+            self.load_palette(&root, payload, inputs)?
         } else {
             None
         };
@@ -1009,12 +1113,14 @@ impl Assets {
         for material in &scene.materials {
             let id = if let Some(palette) = &palette {
                 let name: &str = &material.element.name;
-                *palette.get(name).with_context(|| {
+                let entry = palette.get(name).with_context(|| {
                     format!(
                         "FBX {} references clinic material {name:?} missing from materials.json",
                         path.display()
                     )
-                })?
+                })?;
+                inputs.extend(entry.inputs.iter().cloned());
+                entry.material
             } else {
                 material_cache
                     .get(&material.element.typed_id)
@@ -1050,7 +1156,7 @@ impl Assets {
                             if let Some(id) = texture_cache.get(&key) {
                                 return Some(*id);
                             }
-                            let id = self.fbx_texture(path, &root, file, srgb)?;
+                            let id = self.fbx_texture(path, &root, file, srgb, inputs)?;
                             texture_cache.insert(key, id);
                             Some(id)
                         };
@@ -1166,6 +1272,7 @@ impl Assets {
         root: &Path,
         file: &ufbx::Texture,
         srgb: bool,
+        inputs: &mut FileInputs,
     ) -> Option<TextureId> {
         let bytes = if file.content.is_empty() {
             file.video
@@ -1187,23 +1294,24 @@ impl Assets {
         }
         let parent = model.parent()?;
         let relative = file.relative_filename.replace('\\', "/");
-        let candidate = parent.join(relative).canonicalize().ok()?;
+        let candidate = track_file(inputs, &parent.join(relative))?;
         if !candidate.starts_with(root) || !candidate.is_file() {
             return None;
         }
-        self.load_texture_file(&candidate, srgb).ok()
+        self.load_canonical_texture(candidate, srgb).ok()
     }
 
     fn load_palette(
         &mut self,
         root: &Path,
         payload: ModelPayload,
-    ) -> Result<Option<HashMap<String, PbrMaterialId>>> {
+        inputs: &mut FileInputs,
+    ) -> Result<Option<MaterialPalette>> {
         let path = root
             .join("models")
             .join("clinic_rooms")
             .join("materials.json");
-        let Ok(path) = path.canonicalize() else {
+        let Some(path) = track_file(inputs, &path) else {
             return Ok(None);
         };
         let key = (path.clone(), payload);
@@ -1216,9 +1324,11 @@ impl Assets {
             .with_context(|| format!("parsing material palette {}", path.display()))?;
         let mut palette = HashMap::with_capacity(entries.len());
         for (name, entry) in entries {
+            let mut inputs = FileInputs::new();
             let mut texture = |name: Option<&str>, srgb: bool| -> Option<TextureId> {
                 let name = name.filter(|_| payload != ModelPayload::Geometry)?;
-                self.load_texture_file(&root.join(name), srgb).ok()
+                let path = track_file(&mut inputs, &root.join(name))?;
+                self.load_canonical_texture(path, srgb).ok()
             };
             let base_color_texture = texture(entry.base_color_texture.as_deref(), true);
             let metallic_roughness_texture =
@@ -1229,8 +1339,10 @@ impl Assets {
                 base_color: entry.base_color,
                 metallic: entry.metallic,
                 roughness: entry.roughness.clamp(0.04, 1.0),
+                reflectance: 0.5,
                 emissive: entry.emissive,
                 base_color_texture,
+                back_face_texture: None,
                 metallic_roughness_texture,
                 emissive_texture,
                 normal_texture: None,
@@ -1241,9 +1353,12 @@ impl Assets {
                 },
                 double_sided: entry.double_sided,
                 unlit: entry.unlit,
-                flutter: [0.0, 0.0],
+                tile_grid: None,
+                print_filter: false,
+                hover_border_width: 0.0,
+                woven_pattern: false,
             });
-            palette.insert(name, material);
+            palette.insert(name, PaletteEntry { material, inputs });
         }
         self.palettes.insert(key, palette.clone());
         Ok(Some(palette))

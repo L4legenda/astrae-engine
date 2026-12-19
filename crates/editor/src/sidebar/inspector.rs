@@ -1,3 +1,4 @@
+use astrae_assets::authoring::{Document, Node};
 use egui::{Frame, Rect, RichText, Sense, Stroke, Ui, vec2};
 use glam::Vec3;
 
@@ -65,7 +66,6 @@ pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str) {
     if tab.selection.active().is_none() {
         return;
     }
-    let before = tab.document.clone();
     let mut found = false;
     if let Some(index) = tab
         .document
@@ -73,15 +73,26 @@ pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str) {
         .iter()
         .position(|node| tab.selected_node() == Some(node.id))
     {
-        found = node_properties(ui, tab, index, query);
+        let mut node = tab.document.nodes[index].clone();
+        found = node_properties(ui, &tab.document, &mut node, query);
+        if node != tab.document.nodes[index] {
+            let before = tab.document.clone();
+            let parent_changed = node.parent != before.nodes[index].parent;
+            tab.document.nodes[index] = node;
+            if parent_changed && tab.document.world_poses().is_err() {
+                tab.document.nodes[index].parent = before.nodes[index].parent;
+                ui.label(RichText::new("Группа уже находится внутри объекта").color(AMBER));
+            }
+            tab.checkpoint(before);
+        }
     } else if tab.selection.active() == Some(Target::Camera) {
+        let mut camera = tab.document.camera;
         found |= section(
             ui,
             "Преобразование",
             "положение поворот наклон",
             query,
             |ui| {
-                let camera = &mut tab.document.camera;
                 row3(ui, "Положение", &mut camera.position, 0.05);
                 number(ui, "Поворот", &mut camera.yaw_degrees, 0.2, -360.0..=360.);
                 number(ui, "Наклон", &mut camera.pitch_degrees, 0.2, -89.0..=89.);
@@ -93,50 +104,45 @@ pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str) {
             "fov обзор проекция",
             query,
             |ui| {
-                number(
-                    ui,
-                    "Обзор, °",
-                    &mut tab.document.camera.fov_degrees,
-                    0.2,
-                    2.0..=178.,
-                );
+                number(ui, "Обзор, °", &mut camera.fov_degrees, 0.2, 2.0..=178.);
             },
         );
+        if camera != tab.document.camera {
+            let before = tab.document.clone();
+            tab.document.camera = camera;
+            tab.checkpoint(before);
+        }
     } else if tab.selection.active() == Some(Target::Environment) {
+        let mut light = tab.document.light;
         found = section(
             ui,
             "Свет сцены",
             "направление цвет",
             query,
             |ui| {
-                row3(ui, "Направление", &mut tab.document.light.direction, 0.01);
-                if Vec3::from_array(tab.document.light.direction).length_squared() < 1e-8 {
-                    tab.document.light.direction = before.light.direction;
+                row3(ui, "Направление", &mut light.direction, 0.01);
+                if Vec3::from_array(light.direction).length_squared() < 1e-8 {
+                    light.direction = tab.document.light.direction;
                 }
                 ui.horizontal(|ui| {
                     ui.label("Цвет");
-                    edit_color(ui, &mut tab.document.light.color);
+                    edit_color(ui, &mut light.color);
                 });
             },
         );
+        if light != tab.document.light {
+            let before = tab.document.clone();
+            tab.document.light = light;
+            tab.checkpoint(before);
+        }
     }
     if !found && !query.is_empty() {
         ui.label(RichText::new("Свойства не найдены").size(12.).color(MUTED));
     }
-    tab.checkpoint(before);
 }
 
-fn node_properties(ui: &mut Ui, tab: &mut Tab, index: usize, query: &str) -> bool {
-    let id = tab.document.nodes[index].id;
-    let parents: Vec<_> = tab
-        .document
-        .nodes
-        .iter()
-        .filter(|node| node.id != id && node.mesh.is_none())
-        .map(|node| (node.id, node.name.clone()))
-        .collect();
-    let node = &mut tab.document.nodes[index];
-    let old_parent = node.parent;
+fn node_properties(ui: &mut Ui, document: &Document, node: &mut Node, query: &str) -> bool {
+    let id = node.id;
     let mut found = section(
         ui,
         "Объект",
@@ -145,17 +151,26 @@ fn node_properties(ui: &mut Ui, tab: &mut Tab, index: usize, query: &str) -> boo
         |ui| {
             ui.add(egui::TextEdit::singleline(&mut node.name).desired_width(f32::INFINITY));
             ui.checkbox(&mut node.visible, "Виден");
-            let label = parents
-                .iter()
-                .find(|(id, _)| Some(*id) == node.parent)
-                .map(|(_, name)| name.as_str())
+            let label = node
+                .parent
+                .and_then(|parent| {
+                    document
+                        .nodes
+                        .iter()
+                        .find(|entry| entry.id == parent && entry.mesh.is_none())
+                })
+                .map(|entry| entry.name.as_str())
                 .unwrap_or("Корень");
             egui::ComboBox::from_id_salt(("parent", id))
                 .selected_text(label)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut node.parent, None, "Корень");
-                    for (parent, name) in &parents {
-                        ui.selectable_value(&mut node.parent, Some(*parent), name);
+                    for parent in document
+                        .nodes
+                        .iter()
+                        .filter(|entry| entry.id != id && entry.mesh.is_none())
+                    {
+                        ui.selectable_value(&mut node.parent, Some(parent.id), &parent.name);
                     }
                 });
         },
@@ -192,10 +207,6 @@ fn node_properties(ui: &mut Ui, tab: &mut Tab, index: usize, query: &str) -> boo
                 edit_color(ui, &mut node.color);
             });
         });
-    }
-    if node.parent != old_parent && tab.document.world_poses().is_err() {
-        tab.document.nodes[index].parent = old_parent;
-        ui.label(RichText::new("Группа уже находится внутри объекта").color(AMBER));
     }
     found
 }

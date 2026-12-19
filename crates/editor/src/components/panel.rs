@@ -1,7 +1,7 @@
 use egui::{Color32, Rect, Ui};
 
 use crate::{
-    effects::{StarPanel, paint_stars},
+    effects::{StarPanel, paint_stars, request_ambient_frame},
     theme,
 };
 
@@ -45,6 +45,7 @@ impl PanelBackground {
         if let Some(panel) = self.stars {
             let bounds = rect.intersect(ui.clip_rect());
             if bounds.is_positive() {
+                request_ambient_frame(ui.ctx());
                 paint_stars(
                     ui.painter(),
                     bounds,

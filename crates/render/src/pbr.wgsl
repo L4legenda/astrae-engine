@@ -4,21 +4,25 @@ const PI: f32 = 3.141592653589793;
 struct Camera {
     view_projection: mat4x4<f32>,
     camera_position: vec4<f32>,
+    // rgb = ambient light, w = base-color-only preview
     ambient: vec4<f32>,
     viewport: vec4<f32>,
     clip_plane: vec4<f32>,
-    // x = environment intensity, y = environment rotation (radians)
+    // x = intensity, y = yaw radians, z = prefiltered authored HDRI
     environment: vec4<f32>,
+    inverse_view_projection: mat4x4<f32>,
+    // x = ray length, y = blocker thickness, z = step limit (0 disables)
+    contact_shadows: vec4<f32>,
 };
 
 struct Light {
     // xyz = position, w = range (point/spot)
     position_range: vec4<f32>,
-    // xyz = direction (for directional lights, the direction the light travels), w = kind (0 directional, 1 point, -1 unused)
+    // xyz = direction (for directional lights, the direction the light travels), w = kind (0 directional, 1 point, 2 spot, -1 unused)
     direction_kind: vec4<f32>,
     // rgb = colour, w = intensity
     color_intensity: vec4<f32>,
-    // x = first shadow-map layer of this light (6 faces) or -1 when it casts no shadows
+    // x = first shadow-map layer or -1, y = contacts enabled, zw = spot cone cosines
     shadow: vec4<f32>,
 };
 
@@ -31,8 +35,13 @@ struct Material {
     emissive: vec4<f32>,
     // x = metallic, y = roughness, z = unlit (1.0)
     metallic_roughness: vec4<f32>,
-    // x = alpha cutoff enabled, y = cutoff
+    // x = alpha cutoff enabled, y = cutoff, z = woven fabric pattern
     flags: vec4<f32>,
+    grout_color: vec4<f32>,
+    // x = grid period, y = half-width of grout, z = grout roughness
+    tile_grid: vec4<f32>,
+    // x = print area filter, y = back face texture, z = dielectric reflectance, w = hover border width
+    surface_options: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -44,6 +53,9 @@ struct Material {
 @group(0) @binding(6) var<uniform> directional_shadow: mat4x4<f32>;
 @group(0) @binding(7) var environment_map: texture_cube<f32>;
 @group(0) @binding(8) var environment_sampler: sampler;
+@group(0) @binding(9) var contact_depth: texture_depth_2d;
+@group(0) @binding(10) var environment_diffuse: texture_cube<f32>;
+@group(0) @binding(11) var environment_skybox: texture_cube<f32>;
 
 @group(1) @binding(0) var<uniform> material: Material;
 @group(1) @binding(1) var material_sampler: sampler;
@@ -51,9 +63,10 @@ struct Material {
 @group(1) @binding(3) var metallic_roughness_texture: texture_2d<f32>;
 @group(1) @binding(4) var emissive_texture: texture_2d<f32>;
 @group(1) @binding(5) var normal_texture: texture_2d<f32>;
+@group(1) @binding(6) var back_face_texture: texture_2d<f32>;
 
 struct VertexOutput {
-    @builtin(position) clip_position: vec4<f32>,
+    @invariant @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
@@ -66,6 +79,32 @@ struct VertexOutput {
 struct ShadowOutput {
     @builtin(position) clip_position: vec4<f32>,
 };
+
+fn environment_direction(direction: vec3<f32>) -> vec3<f32> {
+    let yaw_cos = cos(camera.environment.y);
+    let yaw_sin = sin(camera.environment.y);
+    return vec3<f32>(
+        direction.x * yaw_cos + direction.z * yaw_sin,
+        direction.y,
+        -direction.x * yaw_sin + direction.z * yaw_cos,
+    );
+}
+
+@vertex
+fn vs_skybox(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4<f32> {
+    let corner = vec2<f32>(f32(vertex >> 1u), f32(vertex & 1u)) * 2.0;
+    return vec4<f32>(corner * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 1.0, 1.0);
+}
+
+@fragment
+fn fs_skybox(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let ndc = position.xy / camera.viewport.xy * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0);
+    let near = camera.inverse_view_projection * vec4<f32>(ndc, 0.0, 1.0);
+    let far = camera.inverse_view_projection * vec4<f32>(ndc, 0.999, 1.0);
+    let direction = normalize(far.xyz / far.w - near.xyz / near.w);
+    let sky = textureSampleLevel(environment_skybox, environment_sampler, environment_direction(direction), 0.0);
+    return vec4<f32>(sky.rgb * camera.environment.x, 1.0);
+}
 
 fn skin_transform(
     position: vec3<f32>,
@@ -80,8 +119,19 @@ fn skin_transform(
         + joint_matrices[joint_base + joints.w] * weights.w;
 }
 
-@vertex
-fn vs_main(
+// Lift the sheet in local Y. The strip under the clamp stays flat.
+fn paper_lift(position: vec3<f32>, time: f32, strength: f32) -> f32 {
+    let v = clamp(position.z / 0.297 + 0.5, 0.0, 1.0);
+    let x = position.x / 0.105;
+    let free = smoothstep(0.08, 1.0, v);
+    let wave = 0.023
+        + 0.009 * sin(time * 45.0 - v * 8.0 + x * 1.5)
+        + 0.004 * sin(time * 73.0 - v * 15.0 - x * 2.0)
+        + 0.004 * x * sin(time * 31.0 - v * 4.0);
+    return strength * free * free * wave;
+}
+
+struct PbrVertex {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
@@ -97,8 +147,31 @@ fn vs_main(
     @location(12) glow: vec4<f32>,
     @location(13) indent: vec4<f32>,
     @location(14) indent_normal: vec4<f32>,
-    @location(15) opacity: f32,
-) -> VertexOutput {
+    @location(15) opacity_and_paper: vec3<f32>,
+};
+
+@vertex
+fn vs_main(input: PbrVertex) -> VertexOutput {
+    return pbr_vertex(input);
+}
+
+fn pbr_vertex(input: PbrVertex) -> VertexOutput {
+    let position = input.position;
+    let normal = input.normal;
+    let uv = input.uv;
+    let joints = input.joints;
+    let weights = input.weights;
+    let color = input.color;
+    let model_x = input.model_x;
+    let model_y = input.model_y;
+    let model_z = input.model_z;
+    let model_w = input.model_w;
+    let joint_base = input.joint_base;
+    let flags = input.flags;
+    let glow = input.glow;
+    let indent = input.indent;
+    let indent_normal = input.indent_normal;
+    let opacity_and_paper = input.opacity_and_paper;
     let model = mat4x4<f32>(model_x, model_y, model_z, model_w);
     var local_position = vec4<f32>(position, 1.0);
     var local_normal = normal;
@@ -106,6 +179,21 @@ fn vs_main(
         let skin = skin_transform(position, normal, joints, weights, joint_base);
         local_position = skin * local_position;
         local_normal = (skin * vec4<f32>(normal, 0.0)).xyz;
+    }
+    let paper_time = opacity_and_paper.y;
+    let paper_strength = opacity_and_paper.z;
+    if (paper_strength > 0.0) {
+        let epsilon = 0.0005;
+        let sx = vec3<f32>(epsilon, 0.0, 0.0);
+        let sz = vec3<f32>(0.0, 0.0, epsilon);
+        local_position.y += paper_lift(position, paper_time, paper_strength);
+        let dx = (paper_lift(position + sx, paper_time, paper_strength)
+            - paper_lift(position - sx, paper_time, paper_strength)) / (2.0 * epsilon);
+        let dz = (paper_lift(position + sz, paper_time, paper_strength)
+            - paper_lift(position - sz, paper_time, paper_strength)) / (2.0 * epsilon);
+        local_normal = vec3<f32>(
+            local_normal.x - dx * local_normal.y, local_normal.y, local_normal.z - dz * local_normal.y,
+        );
     }
     var world = model * local_position;
     let a = model[0].xyz;
@@ -145,20 +233,6 @@ fn vs_main(
             }
         }
     }
-    // Paper/cloth flutter: material.flags.z = amplitude (m), flags.w = Hz.
-    // A couple of travelling waves plus corner curl imitate the original
-    // clipboard paper folds; the fragment shader derives the deformed normal
-    // from screen-space derivatives so the folds catch the light.
-    if (material.flags.z > 0.0) {
-        let flutter_time = camera.viewport.w * material.flags.w * 6.2831853;
-        let wave = sin(flutter_time + uv.y * 8.0 + uv.x * 3.0) * 0.55
-            + sin(flutter_time * 1.7 + uv.x * 11.0 - uv.y * 5.0) * 0.30
-            + sin(flutter_time * 0.55 + uv.y * 3.0) * 0.15;
-        let corner = pow(abs(uv.x - 0.5) * 2.0, 2.0) * (0.35 + 0.65 * uv.y);
-        let curl = corner * 0.25 * sin(flutter_time * 1.3 + uv.x * 5.0 + uv.y * 2.0);
-        let lift = (wave * (0.35 + 0.65 * uv.y) + curl) * material.flags.z;
-        world = vec4<f32>(world.xyz + normalize(world_normal) * lift, world.w);
-    }
     var output: VertexOutput;
     output.clip_position = camera.view_projection * world;
     output.world_position = world.xyz;
@@ -166,7 +240,7 @@ fn vs_main(
     output.uv = uv;
     output.glow = glow;
     output.mirror = select(0.0, 1.0, (flags & 2u) != 0u);
-    output.opacity = opacity;
+    output.opacity = opacity_and_paper.x;
     output.color = color;
     return output;
 }
@@ -189,11 +263,15 @@ fn vs_shadow(
     @location(9) model_w: vec4<f32>,
     @location(10) joint_base: u32,
     @location(11) flags: u32,
+    @location(15) opacity_and_paper: vec3<f32>,
 ) -> ShadowOutput {
     let model = mat4x4<f32>(model_x, model_y, model_z, model_w);
     var local_position = vec4<f32>(position, 1.0);
     if ((flags & 1u) != 0u) {
         local_position = skin_transform(position, normal, joints, weights, joint_base) * local_position;
+    }
+    if (opacity_and_paper.z > 0.0) {
+        local_position.y += paper_lift(position, opacity_and_paper.y, opacity_and_paper.z);
     }
     var output: ShadowOutput;
     output.clip_position = shadow_camera * (model * local_position);
@@ -315,9 +393,108 @@ fn directional_shadow_visibility(world_position: vec3<f32>, marker: f32) -> f32 
 }
 
 @fragment
+fn fs_contact_depth(input: VertexOutput) {
+    if (material.flags.x > 0.5) {
+        let alpha = material.base_color.a * input.color.a
+            * textureSample(base_color_texture, material_sampler, input.uv).a;
+        if (alpha < material.flags.y) {
+            discard;
+        }
+    }
+}
+
+fn contact_shadow(
+    position: vec3<f32>,
+    pixel: vec2<f32>,
+    normal: vec3<f32>,
+    direction: vec3<f32>,
+    ray_length: f32,
+) -> f32 {
+    let origin = position + normal * 0.0015;
+    let start = camera.view_projection * vec4<f32>(origin, 1.0);
+    let ray = camera.view_projection * vec4<f32>(direction * ray_length, 0.0);
+    let end = start + ray;
+    if (start.w <= 0.0 || end.w <= 0.0) {
+        return 1.0;
+    }
+    let extent = abs((end.xy / end.w - start.xy / start.w) * camera.viewport.xy * 0.5);
+    let steps = u32(clamp(ceil(max(extent.x, extent.y)), 1.0, camera.contact_shadows.z));
+    let noise = fract(52.9829189 * fract(dot(floor(pixel), vec2<f32>(0.06711056, 0.00583715))));
+    let depth_size = vec2<f32>(textureDimensions(contact_depth));
+    let receiver = vec2<i32>(pixel);
+    for (var i = 0u; i < steps; i += 1u) {
+        let t = (f32(i) + max(noise, 0.1)) / f32(steps);
+        let clip = start + t * ray;
+        let ndc = clip.xyz / clip.w;
+        let uv = ndc.xy * vec2<f32>(0.5, -0.5) + 0.5;
+        if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))
+            || ndc.z < 0.0 || ndc.z >= 1.0) {
+            break;
+        }
+        let tap = vec2<i32>(uv * depth_size);
+        if (all(tap == receiver)) {
+            continue;
+        }
+        let depth = textureLoad(contact_depth, tap, 0);
+        if (depth >= ndc.z) {
+            continue;
+        }
+        let blocker = camera.inverse_view_projection * vec4<f32>(ndc.xy, depth, 1.0);
+        let distance = length(origin + direction * (ray_length * t) - blocker.xyz / blocker.w);
+        if (distance > 0.001 && distance < camera.contact_shadows.y) {
+            return smoothstep(0.5, 1.0, distance / camera.contact_shadows.y);
+        }
+    }
+    return 1.0;
+}
+
+fn sample_base_color(uv: vec2<f32>) -> vec4<f32> {
+    let base = textureSample(base_color_texture, material_sampler, uv);
+    if (material.surface_options.x < 0.5) {
+        return base;
+    }
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    let size = vec2<f32>(textureDimensions(base_color_texture));
+    if (max(length(dx * size), length(dy * size)) <= 1.0) {
+        return base;
+    }
+    // Average the screen pixel footprint so minification retains thin ink strokes.
+    var ink = vec4<f32>(0.0);
+    for (var y = 0u; y < 4u; y += 1u) {
+        for (var x = 0u; x < 4u; x += 1u) {
+            let offset = (vec2<f32>(f32(x), f32(y)) + 0.5) * 0.25 - 0.5;
+            ink += textureSampleLevel(
+                base_color_texture, material_sampler, uv + dx * offset.x + dy * offset.y, 0.0,
+            );
+        }
+    }
+    return ink / 16.0;
+}
+
+fn interaction_gradient(height: f32) -> vec3<f32> {
+    let t = smoothstep(0.10, 0.82, height);
+    return mix(vec3<f32>(1.0, 0.78, 0.33), vec3<f32>(0.18, 0.94, 1.0), t);
+}
+
+fn hover_border(uv: vec2<f32>, height: f32, width: f32, amount: f32) -> vec4<f32> {
+    let uv_per_pixel = max(fwidth(uv), vec2<f32>(0.000001));
+    let edge = min(uv, vec2<f32>(1.0) - uv) / uv_per_pixel;
+    let distance = min(edge.x, edge.y);
+    let line = 1.0 - smoothstep(width - 0.75, width + 0.75, distance);
+    let falloff = max(distance - width, 0.0);
+    let halo = exp(-0.25 * falloff * falloff);
+    let opacity = min(0.96, line * 0.93 + halo * 0.26);
+    return vec4<f32>(interaction_gradient(height) * 1.75, amount * opacity);
+}
+
+@fragment
 fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (dot(camera.clip_plane.xyz, input.world_position) + camera.clip_plane.w < 0.0) {
         discard;
+    }
+    if (material.surface_options.w > 0.0) {
+        return hover_border(input.uv, input.color.r, material.surface_options.w, input.opacity);
     }
     if (input.mirror > 0.5) {
         let uv = input.clip_position.xy / camera.viewport.xy;
@@ -325,13 +502,40 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         // Reflection target stores linear HDR; the post pass tonemaps it once.
         return vec4<f32>(reflected * vec3<f32>(0.87, 0.92, 0.94), 1.0);
     }
-    let base = material.base_color
-        * textureSample(base_color_texture, material_sampler, input.uv)
-        * input.color;
+    let front_face = front != (camera.viewport.z > 0.5);
+    var base = material.base_color * sample_base_color(input.uv) * input.color;
+    if (material.surface_options.y > 0.5 && !front_face) {
+        let mirrored_uv = vec2<f32>(-input.uv.x, input.uv.y);
+        let back = textureSampleLevel(back_face_texture, material_sampler, mirrored_uv, 0.0);
+        base = vec4<f32>(back.rgb, 1.0);
+    }
+    var tile_interior = 1.0;
+    if (material.tile_grid.x > 0.0) {
+        let grid = input.world_position.xz / material.tile_grid.x;
+        let distance = (vec2<f32>(0.5) - abs(fract(grid) - vec2<f32>(0.5))) * material.tile_grid.x;
+        let pixel_size = max(fwidth(input.world_position.xz), vec2<f32>(0.0001));
+        let joint = vec2<f32>(material.tile_grid.y);
+        let coverage = smoothstep(joint, joint + pixel_size, distance);
+        tile_interior = coverage.x * coverage.y;
+        let variation = fract(sin(dot(floor(grid), vec2<f32>(127.1, 311.7))) * 43758.5453);
+        let tile = material.base_color.rgb * (0.98 + variation * 0.04);
+        base = vec4<f32>(mix(material.grout_color.rgb, tile, tile_interior), base.a);
+    }
+    if (material.flags.z > 0.5) {
+        let uv = input.uv;
+        let weave = sin(uv.x * 600.0) * sin(uv.y * 600.0) * 0.025;
+        let checker = fract((floor(uv.x * 16.0) + floor(uv.y * 16.0)) * 0.5) * 2.0;
+        let border = step(uv.x, 0.025) + step(0.975, uv.x) + step(0.975, uv.y);
+        let fabric = base.rgb * (0.88 + checker * 0.12 + weave);
+        base = vec4<f32>(mix(fabric, vec3<f32>(0.95, 0.57, 0.28), min(border, 1.0)), 1.0);
+    }
     if (material.flags.x > 0.5 && base.a < material.flags.y) {
         discard;
     }
-    let alpha = select(base.a * input.opacity, 1.0, material.emissive.w > 0.5);
+    let alpha = select(base.a, 1.0, material.emissive.w > 0.5) * input.opacity;
+    if (camera.ambient.w > 0.5) {
+        return vec4<f32>(base.rgb, alpha);
+    }
     let mr = textureSample(metallic_roughness_texture, material_sampler, input.uv);
     let emissive_texture_value = textureSample(emissive_texture, material_sampler, input.uv).rgb;
     let emissive = material.emissive.rgb * emissive_texture_value;
@@ -345,10 +549,8 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
     }
     let v = normalize(camera.camera_position.xyz - input.world_position);
     var n = normalize(input.normal);
-    if (material.flags.z > 0.0) {
-        // Derive the deformed geometric normal of fluttering paper/cloth.
-        let geometric = normalize(cross(dpdx(input.world_position), dpdy(input.world_position)));
-        n = select(geometric, -geometric, dot(geometric, v) < 0.0);
+    if (material.surface_options.y > 0.5) {
+        n = select(-n, n, front_face);
     } else if (!front && camera.viewport.z < 0.5) {
         n = -n;
     }
@@ -367,9 +569,15 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         }
     }
     let metallic = clamp(material.metallic_roughness.x * mr.b, 0.0, 1.0);
-    let roughness = clamp(material.metallic_roughness.y * mr.g, 0.04, 1.0);
+    let roughness = clamp(
+        mix(material.tile_grid.z, material.metallic_roughness.y * mr.g, tile_interior),
+        0.04,
+        1.0,
+    );
     let albedo = base.rgb;
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let reflectance = material.surface_options.z;
+    let dielectric_f0 = 0.16 * reflectance * reflectance;
+    let f0 = mix(vec3<f32>(dielectric_f0), albedo, metallic);
     let diffuse_color = albedo * (1.0 - metallic);
     var color = albedo * camera.ambient.rgb * (0.5 + 0.5 * n.y);
     for (var i = 0u; i < MAX_LIGHTS; i = i + 1u) {
@@ -380,6 +588,7 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         }
         var l: vec3<f32>;
         var radiance: vec3<f32>;
+        var contact_length = camera.contact_shadows.x;
         if (kind < 0.5) {
             l = normalize(-light.direction_kind.xyz);
             radiance = light.color_intensity.rgb * light.color_intensity.w;
@@ -392,8 +601,18 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
                 continue;
             }
             l = offset / max(distance, 1e-5);
+            contact_length = min(contact_length, distance);
+            var cone = 1.0;
+            if (kind > 1.5) {
+                let angle = dot(-l, light.direction_kind.xyz);
+                if (angle <= light.shadow.w) {
+                    continue;
+                }
+                cone = clamp((angle - light.shadow.w) / max(light.shadow.z - light.shadow.w, 1e-4), 0.0, 1.0);
+                cone *= cone;
+            }
             let falloff = clamp(1.0 - pow(distance / max(range, 1e-4), 4.0), 0.0, 1.0);
-            radiance = light.color_intensity.rgb * light.color_intensity.w * falloff * falloff
+            radiance = light.color_intensity.rgb * light.color_intensity.w * falloff * falloff * cone
                 / (distance * distance + 0.25);
             radiance *= point_shadow(
                 light.position_range.xyz,
@@ -405,6 +624,10 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         let n_dot_l = max(dot(n, l), 0.0);
         if (n_dot_l <= 0.0) {
             continue;
+        }
+        if (camera.contact_shadows.z > 0.0 && light.shadow.y > 0.5
+            && contact_length > 0.002 && any(radiance > vec3<f32>(0.0))) {
+            radiance *= contact_shadow(input.world_position, input.clip_position.xy, n, l, contact_length);
         }
         let h = normalize(v + l);
         let n_dot_v = max(dot(n, v), 1e-4);
@@ -422,21 +645,16 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
     let env_intensity = camera.environment.x;
     if (env_intensity > 0.001) {
         let env_ndv = max(dot(n, v), 1e-4);
-        let yaw = camera.environment.y;
-        let yaw_cos = cos(yaw);
-        let yaw_sin = sin(yaw);
-        let reflection_dir = reflect(-v, n);
-        let rotated = vec3<f32>(
-            reflection_dir.x * yaw_cos + reflection_dir.z * yaw_sin,
-            reflection_dir.y,
-            -reflection_dir.x * yaw_sin + reflection_dir.z * yaw_cos,
-        );
-        let env = textureSampleLevel(environment_map, environment_sampler, rotated, 0.0).rgb;
+        let reflection_direction = environment_direction(reflect(-v, n));
+        let authored = camera.environment.z > 0.5;
+        let lod = select(0.0, f32(textureNumLevels(environment_map) - 1u) * roughness, authored);
+        let env = textureSampleLevel(environment_map, environment_sampler, reflection_direction, lod).rgb;
         let env_fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - env_ndv, 5.0);
         let env_specular = env_fresnel * (1.0 - roughness * 0.75);
         color += env * env_specular * env_intensity;
-        let irradiance = textureSampleLevel(environment_map, environment_sampler, n, 0.0).rgb;
-        color += albedo * (1.0 - metallic) * irradiance * env_intensity * 0.12;
+        let irradiance_direction = select(n, environment_direction(n), authored);
+        let irradiance = textureSampleLevel(environment_diffuse, environment_sampler, irradiance_direction, 0.0).rgb;
+        color += albedo * (1.0 - metallic) * irradiance * env_intensity * select(0.12, 1.0, authored);
     }
     // Optional per-object mint rim glow, ported from patient_highlight.wesl.
     let glow = input.glow;
@@ -473,6 +691,7 @@ fn vs_outline(
     @location(1) normal: vec3<f32>,
     @location(3) joints: vec4<u32>,
     @location(4) weights: vec4<f32>,
+    @location(5) color: vec4<f32>,
     @location(6) model_x: vec4<f32>,
     @location(7) model_y: vec4<f32>,
     @location(8) model_z: vec4<f32>,
@@ -490,7 +709,12 @@ fn vs_outline(
         local_normal = (skin * vec4<f32>(normal, 0.0)).xyz;
     }
     let world = model * local_position;
-    let world_normal = normalize((model * vec4<f32>(local_normal, 0.0)).xyz);
+    let a = model_x.xyz;
+    let b = model_y.xyz;
+    let c = model_z.xyz;
+    let cofactor = mat3x3<f32>(cross(b, c), cross(c, a), cross(a, b));
+    let orientation = select(1.0, -1.0, dot(a, cofactor[0]) < 0.0);
+    let world_normal = normalize(orientation * (cofactor * local_normal));
     let clip = camera.view_projection * world;
     let clip_normal = camera.view_projection * vec4<f32>(world_normal, 0.0);
     let pixel_normal = (clip_normal.xy * clip.w - clip.xy * clip_normal.w) * camera.viewport.xy;
@@ -500,19 +724,75 @@ fn vs_outline(
     output.clip_position.x += direction.x * OUTLINE_WIDTH * 2.0 / camera.viewport.x * clip.w;
     output.clip_position.y += direction.y * OUTLINE_WIDTH * 2.0 / camera.viewport.y * clip.w;
     output.glow = glow;
-    output.height = world.y - model_w.y;
+    output.height = select(clamp((world.y - model_w.y) / 1.5, 0.0, 1.0), color.r, (flags & 4u) != 0u);
     return output;
 }
 
 @fragment
 fn fs_outline(input: OutlineOutput) -> @location(0) vec4<f32> {
-    // Original interaction_outline.wesl mixes amber at the base into cyan
-    // towards the top of the object; approximate height with world-space Y
-    // above the mesh origin.
-    let t = smoothstep(0.10, 0.82, clamp(input.height / 1.5, 0.0, 1.0));
-    let color = mix(vec3<f32>(1.0, 0.78, 0.33), vec3<f32>(0.18, 0.94, 1.0), t);
+    let color = interaction_gradient(input.height);
     return vec4<f32>(
         color * OUTLINE_INTENSITY,
         clamp(input.glow.a * OUTLINE_ALPHA, 0.0, 1.0),
     );
+}
+
+
+struct PreviousInstance {
+    transform: mat4x4<f32>,
+    // 0 = no correspondence, 1 = rigid, 2 = skinned.
+    kind: u32,
+    joint_base: u32,
+    padding: vec2<u32>,
+};
+
+@group(2) @binding(0) var<storage, read> previous_instances: array<PreviousInstance>;
+@group(2) @binding(1) var<storage, read> previous_joints: array<mat4x4<f32>>;
+
+struct MotionVertex {
+    @invariant @builtin(position) clip_position: vec4<f32>,
+    @location(0) previous_world: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) alpha: f32,
+    @interpolate(flat) @location(3) kind: u32,
+    @location(4) world: vec3<f32>,
+};
+
+@vertex
+fn vs_motion(input: PbrVertex, @builtin(instance_index) index: u32) -> MotionVertex {
+    let current = pbr_vertex(input);
+    let previous = previous_instances[index];
+    var pos = vec4<f32>(input.position, 1.0);
+    if (previous.kind == 2u) {
+        let base = previous.joint_base;
+        let skin = previous_joints[base + input.joints.x] * input.weights.x
+            + previous_joints[base + input.joints.y] * input.weights.y
+            + previous_joints[base + input.joints.z] * input.weights.z
+            + previous_joints[base + input.joints.w] * input.weights.w;
+        pos = skin * pos;
+    }
+    var out: MotionVertex;
+    out.clip_position = current.clip_position;
+    out.previous_world = (previous.transform * pos).xyz;
+    out.uv = current.uv;
+    out.alpha = current.color.a;
+    out.kind = previous.kind;
+    out.world = current.world_position;
+    return out;
+}
+
+@fragment
+fn fs_motion(input: MotionVertex) -> @location(0) vec4<f32> {
+    if (dot(camera.clip_plane.xyz, input.world) + camera.clip_plane.w < 0.0) {
+        discard;
+    }
+    if (material.flags.x > 0.5) {
+        let alpha = material.base_color.a * input.alpha
+            * textureSample(base_color_texture, material_sampler, input.uv).a;
+        if (alpha < material.flags.y) {
+            discard;
+        }
+    }
+    let valid = select(-1.0, 1.0, input.kind != 0u);
+    return vec4<f32>(input.previous_world, valid);
 }

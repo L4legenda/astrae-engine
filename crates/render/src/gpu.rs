@@ -45,8 +45,10 @@ impl Gpu {
             .await
             .context("selecting a graphics adapter")?;
         let mut required_features = wgpu::Features::empty();
-        if profile && adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
-            required_features |= wgpu::Features::TIMESTAMP_QUERY;
+        if profile {
+            required_features |= adapter.features()
+                & (wgpu::Features::TIMESTAMP_QUERY
+                    | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {

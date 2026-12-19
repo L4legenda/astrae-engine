@@ -282,23 +282,31 @@ impl Document {
     /// node transforms. Legacy documents without native metadata return an
     /// empty list (the caller can fall back to `document.light`).
     pub fn native_lights(&self) -> Vec<NativeLight> {
-        let Some(source) = &self.native else {
+        if self.native.is_none() {
             return Vec::new();
-        };
+        }
         let Ok(poses) = self.world_poses() else {
             return Vec::new();
         };
+        self.native_lights_with_poses(&poses)
+    }
+
+    pub(super) fn native_lights_with_poses(
+        &self,
+        poses: &HashMap<u64, (glam::Mat4, bool)>,
+    ) -> Vec<NativeLight> {
+        let Some(source) = &self.native else {
+            return Vec::new();
+        };
+        let authored: HashMap<_, _> = source
+            .scene
+            .entities
+            .iter()
+            .filter_map(|entity| Some((entity.id.as_str(), entity.components.get("light")?)))
+            .collect();
         let mut lights = Vec::new();
         for (numeric, entity_id) in source.ids.iter() {
-            let Some(entity) = source
-                .scene
-                .entities
-                .iter()
-                .find(|entity| &entity.id == entity_id)
-            else {
-                continue;
-            };
-            let Some(light) = entity.components.get("light") else {
+            let Some(light) = authored.get(entity_id.as_str()) else {
                 continue;
             };
             let Some((pose, visible)) = poses.get(numeric) else {
@@ -350,6 +358,10 @@ fn srgb_to_linear(channel: f32) -> f32 {
 }
 
 impl Source {
+    pub fn same_revision(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.scene, &other.scene) && Arc::ptr_eq(&self.ids, &other.ids)
+    }
+
     pub fn remap(&mut self, remap: impl Fn(&Path) -> PathBuf) {
         remap_source(Arc::make_mut(&mut self.scene), remap);
     }

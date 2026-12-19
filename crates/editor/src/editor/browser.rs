@@ -23,6 +23,7 @@ pub struct Browser {
     pub hovered_inside: bool,
     pub expanded: HashSet<PathBuf>,
     pub revision: u64,
+    pub catalog_revision: u64,
 }
 
 impl Browser {
@@ -40,10 +41,38 @@ impl Browser {
             hovered_inside: false,
             expanded: HashSet::new(),
             revision: 0,
+            catalog_revision: 0,
         })
     }
     pub fn catalog_item(&self, path: &Path) -> Option<&CatalogItem> {
         self.catalog.iter().find(|item| item.asset == path)
+    }
+
+    pub(super) fn replace_catalog(&mut self, catalog: Vec<CatalogItem>) {
+        if self.catalog != catalog {
+            self.catalog = catalog;
+            self.catalog_revision = self.catalog_revision.wrapping_add(1);
+        }
+    }
+
+    pub(super) fn update_file(&mut self, path: PathBuf, bytes: Option<u64>) {
+        let entry = Entry {
+            path,
+            directory: false,
+            bytes: bytes.unwrap_or_default(),
+        };
+        match (
+            self.entries.binary_search_by(|item| item.order(&entry)),
+            bytes,
+        ) {
+            (Ok(index), None) => {
+                self.entries.remove(index);
+            }
+            (Ok(index), Some(_)) => self.entries[index] = entry,
+            (Err(index), Some(_)) => self.entries.insert(index, entry),
+            (Err(_), None) => return,
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn enter(&mut self, path: PathBuf) {

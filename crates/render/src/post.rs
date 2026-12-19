@@ -3,7 +3,10 @@
 use bytemuck::{Pod, Zeroable};
 
 use super::gpu::Gpu;
-use super::pbr::Tonemap;
+use super::pbr::{AntiAliasing, Tonemap};
+use super::smaa::{self, Smaa};
+use super::taa::TemporalAa;
+use glam::Mat4;
 
 pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -40,6 +43,9 @@ pub(crate) struct PostProcessor {
     ssao_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
     composite_over_pipeline: wgpu::RenderPipeline,
+    composite_smaa_pipeline: wgpu::RenderPipeline,
+    smaa: Option<Smaa>,
+    taa: Option<TemporalAa>,
     fallback_ao: wgpu::TextureView,
     _fallback_black: wgpu::Texture,
     fallback_black: wgpu::TextureView,
@@ -145,6 +151,12 @@ impl PostProcessor {
             format,
             Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         );
+        let composite_smaa_pipeline = pipeline(
+            "PBR composite for SMAA",
+            "fs_composite",
+            smaa::COLOR_FORMAT,
+            None,
+        );
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("PBR post uniform"),
             size: size_of::<PostUniform>() as u64,
@@ -219,6 +231,9 @@ impl PostProcessor {
             ssao_pipeline,
             composite_pipeline,
             composite_over_pipeline,
+            composite_smaa_pipeline,
+            smaa: None,
+            taa: None,
             fallback_ao,
             _fallback_black: fallback_black,
             fallback_black: fallback_black_view,
@@ -291,6 +306,27 @@ impl PostProcessor {
         });
     }
 
+    pub(crate) fn reset_temporal_history(&mut self) {
+        if let Some(taa) = &mut self.taa {
+            taa.reset();
+        }
+    }
+
+    pub(crate) fn view_projection(
+        &mut self,
+        gpu: &Gpu,
+        size: [u32; 2],
+        frame: &super::pbr::PbrFrame<'_>,
+    ) -> Mat4 {
+        if frame.post.anti_aliasing != AntiAliasing::Taa || frame.post.transparent_background {
+            self.reset_temporal_history();
+            return frame.view_projection;
+        }
+        self.taa
+            .get_or_insert_with(|| TemporalAa::new(gpu, size))
+            .jitter(gpu, size, frame)
+    }
+
     pub(crate) fn scene_view(&self) -> &wgpu::TextureView {
         &self
             .targets
@@ -348,6 +384,7 @@ impl PostProcessor {
         depth: &wgpu::TextureView,
         target: &wgpu::TextureView,
         frame: &super::pbr::PbrFrame<'_>,
+        motion: Option<&wgpu::TextureView>,
     ) {
         let targets = self
             .targets
@@ -375,7 +412,7 @@ impl PostProcessor {
             post.tint[0].max(0.0),
             post.tint[1].max(0.0),
             post.tint[2].max(0.0),
-            0.0,
+            f32::from(post.deband_dither),
         ];
         let effects = [
             post.ao_strength.clamp(0.0, 1.0),
@@ -392,7 +429,7 @@ impl PostProcessor {
                 frame.camera_position.x,
                 frame.camera_position.y,
                 frame.camera_position.z,
-                if post.fxaa { 1.0 } else { 0.0 },
+                f32::from(post.anti_aliasing == AntiAliasing::Fxaa),
             ],
             size: [
                 size[0] as f32,
@@ -406,9 +443,18 @@ impl PostProcessor {
         gpu.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
+        let source = if post.anti_aliasing == AntiAliasing::Taa
+            && !post.transparent_background
+            && let (Some(taa), Some(motion)) = (&mut self.taa, motion)
+        {
+            taa.resolve(gpu, encoder, &targets.scene_view, depth, frame, motion)
+                .clone()
+        } else {
+            targets.scene_view.clone()
+        };
         let source_group = self.bind_group(
             &gpu.device,
-            &targets.scene_view,
+            &source,
             &self.fallback_black,
             depth,
             &self.fallback_ao,
@@ -460,22 +506,24 @@ impl PostProcessor {
         } else {
             &self.fallback_ao
         };
-        let composite_group = self.bind_group(
-            &gpu.device,
-            &targets.scene_view,
-            &targets.bloom_view,
-            depth,
-            ao_view,
-        );
+        let composite_group =
+            self.bind_group(&gpu.device, &source, &targets.bloom_view, depth, ao_view);
+        let smaa = if post.anti_aliasing == AntiAliasing::Smaa {
+            let smaa = self.smaa.get_or_insert_with(|| Smaa::new(gpu, self.format));
+            smaa.ensure(gpu, size);
+            Some(smaa)
+        } else {
+            None
+        };
         let transparent = post.transparent_background;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("PBR composite pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
+                view: smaa.as_ref().map_or(target, |aa| aa.input()),
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
-                    load: if transparent {
+                    load: if transparent && smaa.is_none() {
                         wgpu::LoadOp::Load
                     } else {
                         wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)
@@ -487,14 +535,19 @@ impl PostProcessor {
             timestamp_writes: None,
             ..Default::default()
         });
-        pass.set_pipeline(if transparent {
+        pass.set_pipeline(if smaa.is_some() {
+            &self.composite_smaa_pipeline
+        } else if transparent {
             &self.composite_over_pipeline
         } else {
             &self.composite_pipeline
         });
         pass.set_bind_group(0, &composite_group, &[]);
         pass.draw(0..3, 0..1);
-        let _ = self.format;
+        drop(pass);
+        if let Some(smaa) = smaa {
+            smaa.resolve(encoder, target, transparent);
+        }
     }
 }
 

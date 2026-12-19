@@ -231,6 +231,10 @@ fn paint_button_effect(
             origin,
             click_age,
             click_origin,
+            motion.hover != f32::from(hovered)
+                || motion.press != pressure
+                || age < ripple_end
+                || click_age < 0.55,
         );
         memory.insert_temp(id, motion);
         Some(result)
@@ -247,8 +251,8 @@ fn paint_button_effect(
     if values.is_none() && !idle_effect {
         return egui::Vec2::ZERO;
     }
-    let (hover, press, age, pointer, origin, click_age, click_origin) =
-        values.unwrap_or((0., 0., ripple_end, center, center, 0.55, center));
+    let (hover, press, age, pointer, origin, click_age, click_origin, animating) =
+        values.unwrap_or((0., 0., ripple_end, center, center, 0.55, center, false));
     let scale = ctx.pixels_per_point();
     let details = match style {
         ButtonStyle::Editor { border, .. } => {
@@ -280,7 +284,11 @@ fn paint_button_effect(
             values,
         },
     ));
-    ctx.request_repaint();
+    if animating {
+        ctx.request_repaint();
+    } else {
+        super::request_ambient_frame(ctx);
+    }
     egui::vec2(0., 1.4 * press - 0.8 * hover)
 }
 

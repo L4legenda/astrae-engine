@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::Result;
@@ -10,7 +11,21 @@ use astrae_assets::{
 };
 use glam::{Mat4, Vec3};
 
+use crate::pbr::StaticGeometry;
 use crate::{Frame, Gpu, Light, PbrFrame, PbrObject, PbrRenderer, PostProcess, Tonemap};
+
+#[derive(Default)]
+struct PreparedGeometry {
+    objects: Vec<PbrObject<'static>>,
+    palettes: Vec<Option<Arc<[Mat4]>>>,
+}
+
+impl PreparedGeometry {
+    fn push(&mut self, object: PbrObject<'static>, palette: Option<Arc<[Mat4]>>) {
+        self.objects.push(object);
+        self.palettes.push(palette);
+    }
+}
 
 /// An optional PBR pass for scenes containing imported materials. Simple
 /// scenes stay on the existing static renderer, including its instancing.
@@ -22,21 +37,24 @@ pub struct SceneMaterials {
     meshes: HashMap<MeshId, ModelMeshId>,
     reversed_meshes: HashMap<ModelMeshId, ModelMeshId>,
     materials: HashMap<MaterialId, PbrMaterialId>,
-    objects: Vec<(PbrObject<'static>, Option<Vec<Mat4>>)>,
+    geometry: Arc<PreparedGeometry>,
+    revision: u64,
 }
 
 impl SceneMaterials {
     pub fn prepare(&mut self, assets: &mut Assets, frame: &Frame, authored_lighting: bool) {
-        self.objects.clear();
+        self.revision = self.revision.wrapping_add(1);
         if !authored_lighting
             && !frame
                 .objects
                 .iter()
                 .any(|object| assets.scene_model(object.key().mesh).is_some())
         {
+            self.geometry = Arc::default();
             return;
         }
 
+        let mut geometry = PreparedGeometry::default();
         for object in &frame.objects {
             let key = object.key();
             if let Some(id) = assets.scene_model(key.mesh) {
@@ -46,17 +64,19 @@ impl SceneMaterials {
                     if !node.visible || node.primitives.is_empty() {
                         continue;
                     }
-                    let joints = node.skin.map(|skin| model.joint_matrices(skin, &world));
+                    let joints = node
+                        .skin
+                        .map(|skin| Arc::from(model.joint_matrices(skin, &world)));
                     let transform = if joints.is_some() {
                         object.model
                     } else {
                         object.model * *matrix * node.mesh_transform
                     };
                     for part in &node.primitives {
-                        self.objects.push((
+                        geometry.push(
                             PbrObject::new(part.mesh, part.material, transform),
                             joints.clone(),
-                        ));
+                        );
                     }
                 }
             } else {
@@ -88,12 +108,11 @@ impl SceneMaterials {
                         ..Default::default()
                     })
                 });
-                self.objects
-                    .push((PbrObject::new(mesh, material, object.model), None));
+                geometry.push(PbrObject::new(mesh, material, object.model), None);
             }
         }
         // Reversed winding keeps mirrored single-sided instances visible.
-        for (object, _) in &mut self.objects {
+        for object in &mut geometry.objects {
             if object.transform.determinant() < 0. {
                 object.mesh = *self.reversed_meshes.entry(object.mesh).or_insert_with(|| {
                     let mut mesh = assets.model_mesh(object.mesh).clone();
@@ -104,10 +123,24 @@ impl SceneMaterials {
                 });
             }
         }
+        self.geometry = Arc::new(geometry);
+    }
+
+    /// Reuse CPU scene geometry while keeping an independent set of GPU targets and uniforms.
+    pub fn share_geometry(&mut self, prepared: &Self) {
+        if !Arc::ptr_eq(&self.geometry, &prepared.geometry) {
+            self.geometry = Arc::clone(&prepared.geometry);
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub fn active(&self) -> bool {
-        !self.objects.is_empty()
+        !self.geometry.objects.is_empty()
+    }
+
+    pub fn invalidate_probe(&mut self) {
+        self.probe = None;
+        self.probe_loaded = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -123,30 +156,32 @@ impl SceneMaterials {
         eye: Vec3,
         lighting: Option<&SceneLighting>,
         clear: wgpu::Color,
+        shading: crate::EditorShading,
     ) -> Result<()> {
+        let lit = shading == crate::EditorShading::Lit;
         let probe = lighting.and_then(|lighting| lighting.probe.as_deref());
-        if self.probe.as_deref() != probe {
-            self.renderer = None;
+        let renderer = self
+            .renderer
+            .get_or_insert_with(|| PbrRenderer::new(gpu, format, size[0], size[1]));
+        if lit && self.probe.as_deref() != probe {
             self.probe = probe.map(Path::to_path_buf);
-        }
-        let probe_loaded = &mut self.probe_loaded;
-        let renderer = self.renderer.get_or_insert_with(|| {
-            let mut renderer = PbrRenderer::new(gpu, format, size[0], size[1]);
-            *probe_loaded = probe
+            self.probe_loaded = probe
                 .and_then(|path| std::fs::read(path).ok())
                 .is_some_and(|bytes| renderer.load_environment_ktx2(gpu, &bytes).is_ok());
-            renderer
-        });
-        let (lights, ambient, post) = lighting_settings(frame, lighting);
-        let objects = self
-            .objects
-            .iter()
-            .map(|(object, joints)| PbrObject {
-                joints: joints.as_deref(),
-                ..*object
-            })
-            .collect::<Vec<_>>();
-        renderer.render_into(
+        }
+        let (lights, ambient, post) = if lit {
+            lighting_settings(frame, lighting)
+        } else {
+            (
+                Vec::new(),
+                [0.; 3],
+                PostProcess {
+                    tonemap: Tonemap::Linear,
+                    ..Default::default()
+                },
+            )
+        };
+        renderer.render_scene_into(
             gpu,
             assets,
             encoder,
@@ -157,13 +192,18 @@ impl SceneMaterials {
                 ambient,
                 clear,
                 lights: &lights,
-                objects: &objects,
+                objects: &self.geometry.objects,
                 viewport: size.map(|value| value as f32),
                 clip_plane: [0., 0., 0., 1.],
                 time: 0.,
                 post,
-                environment: [if self.probe_loaded { 0.32 } else { 0. }, 0.],
+                environment: [if lit && self.probe_loaded { 0.32 } else { 0. }, 0.],
             },
+            lit,
+            Some(StaticGeometry {
+                revision: self.revision,
+                palettes: &self.geometry.palettes,
+            }),
         )
     }
 }
@@ -233,7 +273,11 @@ fn lighting_settings(
         ao_strength: 0.62,
         ao_radius: 0.25,
         ao_bias: 0.02,
-        fxaa: true,
+        anti_aliasing: crate::AntiAliasing::Fxaa,
+        temporal_view: 0,
+        skybox: false,
+        deband_dither: false,
+        contact_shadows: None,
         transparent_background: false,
     };
     (lights, ambient, post)

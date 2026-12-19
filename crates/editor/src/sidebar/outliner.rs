@@ -35,7 +35,7 @@ pub(super) fn unfold_ancestors(tab: &mut Tab, id: u64) {
         .collect();
     let mut parent = parents.get(&id).copied().flatten();
     while let Some(id) = parent {
-        tab.folded.remove(&id);
+        tab.unfold(id);
         parent = parents.get(&id).copied().flatten();
     }
 }
@@ -106,11 +106,7 @@ impl TreeAction {
                 tab.checkpoint(before);
             }
             Self::ToggleCamera => tab.camera_visible = !tab.camera_visible,
-            Self::Fold(id) => {
-                if !tab.folded.remove(&id) {
-                    tab.folded.insert(id);
-                }
-            }
+            Self::Fold(id) => tab.toggle_fold(id),
             Self::OpenModel(path) => {
                 let result = editor.open_model(path);
                 editor.report(result);

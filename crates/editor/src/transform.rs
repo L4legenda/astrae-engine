@@ -172,14 +172,23 @@ const RING_SEGMENTS: usize = 96;
 const EDGE_ON: f32 = 0.025;
 
 impl Gizmo {
-    pub fn new(tab: &Tab, camera: CameraView, rect: Rect, tool: Tool, local: bool) -> Option<Self> {
+    pub fn new(
+        tab: &Tab,
+        camera: CameraView,
+        rect: Rect,
+        tool: Tool,
+        local: bool,
+        poses: Option<&std::collections::HashMap<u64, (Mat4, bool)>>,
+    ) -> Option<Self> {
         if tool == Tool::Select {
             return None;
         }
         let (pivot, orientation) = match tab.selection.active()? {
             Target::Node(id) => {
-                let world = tab.document.world_poses().ok()?;
-                let (world, visible) = world[&id];
+                let (world, visible) = match poses {
+                    Some(poses) => *poses.get(&id)?,
+                    None => *tab.document.world_poses().ok()?.get(&id)?,
+                };
                 if !visible {
                     return None;
                 }
@@ -538,12 +547,15 @@ impl TransformDrag {
         (distance > 0.).then(|| start + ray * distance)
     }
 
-    pub fn apply(&self, doc: &mut Document, cursor: Pos2, snap: bool) {
+    pub fn apply(&self, doc: &mut Document, cursor: Pos2, snap: bool) -> (bool, bool) {
         let pivot = self.gizmo.pivot;
         let change = self.change(cursor, snap);
+        let mut nodes_changed = false;
+        let mut camera_changed = false;
         for start in &self.nodes {
             let original = &self.before.nodes[start.index];
             let node = &mut doc.nodes[start.index];
+            let previous = (node.transform, node.axis_scale);
             node.transform = original.transform;
             node.axis_scale = original.axis_scale;
             let point = start.world.w_axis.truncate();
@@ -580,6 +592,7 @@ impl TransformDrag {
                 }
                 _ => {}
             }
+            nodes_changed |= previous != (node.transform, node.axis_scale);
         }
         if self.camera {
             let mut camera = self.before.camera;
@@ -594,8 +607,10 @@ impl TransformDrag {
                 }
                 _ => {}
             }
+            camera_changed = doc.camera != camera;
             doc.camera = camera;
         }
+        (nodes_changed, camera_changed)
     }
 }
 
@@ -615,7 +630,7 @@ mod tests {
         tab.insert("Object".into(), None, pivot);
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(1200., 420.));
         let camera = CameraView::default();
-        let gizmo = Gizmo::new(tab, camera, rect, Tool::Rotate, false).unwrap();
+        let gizmo = Gizmo::new(tab, camera, rect, Tool::Rotate, false, None).unwrap();
         assert!(gizmo.center.distance(rect.center()) > RING_RADIUS);
         for axis in 0..3 {
             let ring = gizmo.ring(axis);
@@ -641,7 +656,7 @@ mod tests {
             },
             9.,
         );
-        let gizmo = Gizmo::new(tab, camera, rect, Tool::Rotate, false).unwrap();
+        let gizmo = Gizmo::new(tab, camera, rect, Tool::Rotate, false, None).unwrap();
         let ring = gizmo.ring(0);
         assert_eq!(ring.len(), 2);
         let from = gizmo.center + Vec2::Y * 40.;

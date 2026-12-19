@@ -368,7 +368,7 @@ mod tests {
             category: String::new(),
         });
         atomic_write(&project.manifest_path, &manifest.bytes().unwrap()).unwrap();
-        Editor::for_project(&project, "astrae".into()).unwrap();
+        Editor::for_project(&project, None).unwrap();
         (temp, project, bytes)
     }
 
@@ -392,7 +392,7 @@ mod tests {
         assert!(root.join("moved/one.fbx").is_file());
         drop(lock);
 
-        Editor::for_project(&project, "astrae".into()).unwrap();
+        Editor::for_project(&project, None).unwrap();
         for path in ["A.astrae.scene", "models/B.astrae.scene"] {
             assert_eq!(fs::read(root.join(path)).unwrap(), original);
         }
@@ -419,12 +419,12 @@ mod tests {
         let scene = root.join("moved/B.astrae.scene");
         let moved = fs::read(&scene).unwrap();
         fs::write(&scene, b"external edit").unwrap();
-        assert!(Editor::for_project(&project, "astrae".into()).is_err());
+        assert!(Editor::for_project(&project, None).is_err());
         assert_eq!(fs::read(&scene).unwrap(), b"external edit");
         assert!(root.join(".astrae-engine").join(JOURNAL).exists());
 
         fs::write(&scene, moved).unwrap();
-        Editor::for_project(&project, "astrae".into()).unwrap();
+        Editor::for_project(&project, None).unwrap();
         assert_eq!(
             fs::read(root.join("models/B.astrae.scene")).unwrap(),
             original
@@ -454,7 +454,7 @@ mod tests {
             }
             drop(lock);
 
-            Editor::for_project(&project, "astrae".into()).unwrap();
+            Editor::for_project(&project, None).unwrap();
             let after = registry::index(root).unwrap();
             assert_eq!(after.uid("moved/one.fbx"), before.uid(MODEL));
             assert_eq!(after.uid("moved/two.fbx"), before.uid(SECOND_MODEL));

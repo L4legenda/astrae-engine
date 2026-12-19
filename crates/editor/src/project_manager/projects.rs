@@ -377,14 +377,13 @@ mod tests {
             project.manifest.startup_scene(&project.asset_root),
             Some("main.scene".into())
         );
-        let workspace = crate::app::Workspace::open(&project, PathBuf::new(), None).unwrap();
+        let workspace = crate::app::Workspace::open(&project, None, None).unwrap();
         assert_eq!(
             workspace.editor.active_scene().unwrap().document.name,
             "Entry Scene"
         );
         let workspace =
-            crate::app::Workspace::open(&project, PathBuf::new(), Some("aaa.scene".into()))
-                .unwrap();
+            crate::app::Workspace::open(&project, None, Some("aaa.scene".into())).unwrap();
         assert_eq!(
             workspace.editor.active_scene().unwrap().document.name,
             "Other Scene"
@@ -402,7 +401,7 @@ mod tests {
         fs::write(&project.manifest_path, manifest.bytes().unwrap()).unwrap();
 
         let project = Project::open(&project.manifest_path).unwrap();
-        let mut editor = crate::app::Workspace::open(&project, PathBuf::new(), None)
+        let mut editor = crate::app::Workspace::open(&project, None, None)
             .unwrap()
             .editor;
         assert_eq!(editor.project, "Orbit Remastered");
@@ -441,7 +440,7 @@ mod tests {
     fn external_renames_keep_the_startup_scene_and_catalog_model_bound() {
         let temp = tempfile::tempdir().unwrap();
         let project = Project::create(temp.path(), "Orbit", true, true).unwrap();
-        let mut workspace = crate::app::Workspace::open(&project, PathBuf::new(), None).unwrap();
+        let mut workspace = crate::app::Workspace::open(&project, None, None).unwrap();
         workspace.editor.create();
         let tab = workspace.editor.active;
         workspace.editor.save(tab, "aaa.scene".into()).unwrap();
@@ -462,7 +461,7 @@ mod tests {
         .unwrap();
 
         let opened = Project::open(&project.root).unwrap();
-        let workspace = crate::app::Workspace::open(&opened, PathBuf::new(), None).unwrap();
+        let workspace = crate::app::Workspace::open(&opened, None, None).unwrap();
         let scene = workspace.editor.active_scene().unwrap();
         assert_eq!(scene.path.as_deref(), Some(Path::new("z-renamed.scene")));
         let card = workspace

@@ -24,6 +24,7 @@ pub struct ViewportContent<'a> {
 
 pub struct Preview {
     viewport: PreviewTarget,
+    last_viewport: Option<ViewportFrame>,
     camera_image: Option<CameraImage>,
 }
 
@@ -31,6 +32,7 @@ impl Preview {
     pub fn new(gpu: &Gpu, ui: &mut egui_wgpu::Renderer) -> Self {
         Self {
             viewport: PreviewTarget::new(gpu, ui, [1, 1]),
+            last_viewport: None,
             camera_image: None,
         }
     }
@@ -50,11 +52,15 @@ impl Preview {
             (rect.height() * pixels).round() as u32,
         ]
         .map(|size| size.clamp(1, limit));
-        self.viewport.resize(gpu, ui, size);
+        if self.viewport.size != size {
+            self.last_viewport = None;
+            self.viewport.resize(gpu, ui, size);
+        }
     }
 
     /// The scene's CPU asset cache was replaced, so its handles may be reused.
     pub fn reset_assets(&mut self, gpu: &Gpu) {
+        self.last_viewport = None;
         self.viewport.reset_assets(gpu);
         if let Some(image) = &mut self.camera_image {
             image.target.reset_assets(gpu);
@@ -69,6 +75,20 @@ impl Preview {
         scene: &mut PreviewScene,
         view: &View,
     ) -> Result<()> {
+        let frame = ViewportFrame {
+            revision: scene.revision,
+            light_direction: scene.frame.light_direction,
+            light_color: scene.frame.light_color,
+            settings: ViewSettings {
+                camera: view.camera(),
+                aspect: aspect(view.rect),
+                shading: view.shading,
+                grid: view.grid && !view.piloting(),
+            },
+        };
+        if self.last_viewport == Some(frame) {
+            return Ok(());
+        }
         self.viewport.encode(
             gpu,
             encoder,
@@ -78,13 +98,10 @@ impl Preview {
             &mut scene.materials_main,
             scene.lighting.as_ref(),
             &self.viewport.target.clone(),
-            ViewSettings {
-                camera: view.camera(),
-                aspect: aspect(view.rect),
-                shading: view.shading,
-                grid: view.grid && !view.piloting(),
-            },
-        )
+            frame.settings,
+        )?;
+        self.last_viewport = Some(frame);
+        Ok(())
     }
 
     pub fn init_camera_image(&mut self, gpu: &Gpu, ui: &mut egui_wgpu::Renderer) {
@@ -135,6 +152,15 @@ struct CameraImage {
     last: Option<(Camera, DirectionalLight, u64)>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ViewportFrame {
+    revision: u64,
+    light_direction: glam::Vec3,
+    light_color: glam::Vec3,
+    settings: ViewSettings,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 struct ViewSettings {
     camera: CameraView,
     aspect: f32,
@@ -222,6 +248,7 @@ impl PreviewTarget {
                 settings.camera.eye(),
                 lighting,
                 wgpu::Color::TRANSPARENT,
+                settings.shading,
             )?;
         } else {
             if self.geometry_revision != Some(revision) {
@@ -279,6 +306,60 @@ mod tests {
     fn gpu() -> Gpu {
         let instance = platform_instance();
         pollster::block_on(Gpu::new(&instance, None, false)).expect("GPU")
+    }
+
+    #[test]
+    #[ignore = "requires a GPU"]
+    fn material_preview_ignores_light_but_scene_light_mode_uses_it() {
+        use astrae_assets::authoring::{Document, Node};
+        use glam::Vec3;
+
+        let root = tempfile::tempdir().unwrap();
+        let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/crate.glb");
+        std::fs::copy(model, root.path().join("crate.glb")).unwrap();
+        let mut document = Document::new("Material preview".into());
+        document
+            .nodes
+            .push(Node::new(1, "Cube".into(), Some("crate.glb".into())));
+        let mut scene = PreviewScene::default();
+        scene.sync(&document, root.path(), false).unwrap();
+        scene
+            .materials_main
+            .prepare(&mut scene.assets, &scene.frame, true);
+
+        let gpu = gpu();
+        let mut ui = egui_wgpu::Renderer::new(&gpu.device, FORMAT, Default::default());
+        let mut target = PreviewTarget::new(&gpu, &mut ui, [128, 128]);
+        let capture = Capture::new(&gpu, 128, 128);
+        let mut render = |shading, color| {
+            scene.frame.light_color = color;
+            let mut encoder = gpu.encoder();
+            target
+                .encode(
+                    &gpu,
+                    &mut encoder,
+                    &scene.assets,
+                    &scene.frame,
+                    scene.revision,
+                    &mut scene.materials_main,
+                    None,
+                    &capture.view,
+                    ViewSettings {
+                        camera: CameraView::default(),
+                        aspect: 1.,
+                        shading,
+                        grid: false,
+                    },
+                )
+                .unwrap();
+            capture.copy(&mut encoder);
+            gpu.queue.submit([encoder.finish()]);
+            capture.rgba(&gpu).unwrap()
+        };
+        assert!(
+            render(EditorShading::Material, Vec3::X) == render(EditorShading::Material, Vec3::Y)
+        );
+        assert!(render(EditorShading::Lit, Vec3::X) != render(EditorShading::Lit, Vec3::Y));
     }
 
     #[test]

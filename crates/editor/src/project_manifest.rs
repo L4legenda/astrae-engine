@@ -20,6 +20,11 @@ pub struct Manifest {
     version: u32,
     pub title: String,
     pub asset_root: PathBuf,
+    /// Optional game logic that the engine player runs for this project
+    /// (for example `clinic` for Clinic of Desires). F5 and `astrae --scene`
+    /// launch that game instead of the generic static scene viewer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game: Option<String>,
     #[serde(default)]
     scenes: Vec<Scene>,
     #[serde(default)]
@@ -51,6 +56,7 @@ impl Manifest {
             version: VERSION,
             title,
             asset_root: "assets".into(),
+            game: None,
             scenes: Vec::new(),
             catalog: Vec::new(),
         }
@@ -81,6 +87,16 @@ impl Manifest {
             portable_path(&self.asset_root),
             "Папка ресурсов должна задаваться путём внутри проекта"
         );
+        if let Some(game) = &self.game {
+            ensure!(
+                !game.is_empty()
+                    && game.len() <= 64
+                    && game
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
+                "Некорректный идентификатор игры {game}"
+            );
+        }
         let mut scenes = HashSet::new();
         for scene in &self.scenes {
             ensure!(
@@ -229,5 +245,25 @@ fn bind(index: &Index, path: &mut PathBuf, uid: &mut Option<String>) {
     if let Some(mut portable) = asset_files::portable_asset_path(path) {
         index.save_ref(&mut portable, uid);
         *path = portable.into();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_field_is_optional_and_validated() {
+        let mut manifest = Manifest::new("Clinic".into());
+        let bytes = manifest.bytes().unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("\"game\""));
+        manifest.game = Some("clinic".into());
+        let bytes = manifest.bytes().unwrap();
+        let parsed: Manifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(parsed.game.as_deref(), Some("clinic"));
+        for invalid in ["", "../escape", "clinic/desires", "clinic desires"] {
+            manifest.game = Some(invalid.into());
+            assert!(manifest.bytes().is_err(), "{invalid:?} must be rejected");
+        }
     }
 }

@@ -40,7 +40,7 @@ mod splitter;
 
 use inspector::{edit_properties, inspector_identity};
 use outliner::{
-    TreeFrame, add_choice, button_info, icon_button, node_row, row_surface, special_row,
+    TreeFrame, TreeRow, add_choice, button_info, icon_button, node_row, row_surface, special_row,
     unfold_ancestors, visible_rows,
 };
 use splitter::{drag_size, splitter};
@@ -54,6 +54,8 @@ pub struct Sidebar {
     tree_collapsed: bool,
     tree_offset: f32,
     tree_drag: TreeDrag,
+    tree_key: Option<(u64, u64, u64)>,
+    tree_rows: Vec<TreeRow>,
     active_gradient: Option<egui::TextureHandle>,
     search_open: bool,
     query: String,
@@ -252,7 +254,12 @@ impl Sidebar {
             .active_gradient
             .get_or_insert_with(|| theme::active_gradient_texture(ui.ctx()))
             .id();
-        let rows = visible_rows(tab);
+        let tree_key = (tab.id, tab.tree_revision, tab.fold_revision);
+        if self.tree_key != Some(tree_key) {
+            self.tree_rows = visible_rows(tab);
+            self.tree_key = Some(tree_key);
+        }
+        let rows = &self.tree_rows;
         let mut tree = region_ui::top_down(ui, "outliner", content);
         tree.spacing_mut().item_spacing.y = 2.;
         let stride = ROW + tree.spacing().item_spacing.y;

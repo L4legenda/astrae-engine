@@ -171,6 +171,9 @@ impl View {
             self.focus_flight = None;
         }
 
+        if self.navigation.is_some() || self.focus_flight.is_some() {
+            ui.ctx().request_repaint();
+        }
         let camera = self.camera();
         let matrix = camera.matrix(aspect(self.rect));
         if self.piloting() {
@@ -186,7 +189,17 @@ impl View {
 
         let rect = self.rect;
         if !self.piloting() {
-            let mut gizmo = Gizmo::new(editor.tab(), camera, rect, self.tool, self.local_space);
+            let make_gizmo = |tab: &crate::editor::Tab| {
+                Gizmo::new(
+                    tab,
+                    camera,
+                    rect,
+                    self.tool,
+                    self.local_space,
+                    preview.scene.poses_for(tab),
+                )
+            };
+            let mut gizmo = make_gizmo(editor.tab());
             let mut hot = if can_start && self.navigation.is_none() {
                 pointer.pos.and_then(|pos| gizmo.as_ref()?.hit(pos))
             } else {
@@ -209,14 +222,20 @@ impl View {
             if let Some((_, drag)) = &self.drag {
                 hot = Some(drag.handle);
                 if let Some(pos) = pointer.pos {
-                    drag.apply(&mut editor.tab().document, pos, self.snap);
+                    let tab = editor.tab();
+                    let (nodes, camera) = drag.apply(&mut tab.document, pos, self.snap);
+                    if nodes {
+                        tab.mark_scene_changed();
+                    } else if camera {
+                        tab.mark_document_changed();
+                    }
                 }
                 if (pointer.released[0] || !pointer.down[0])
                     && let Some((_, drag)) = self.drag.take()
                 {
                     editor.tab().checkpoint(drag.before);
                 }
-                gizmo = Gizmo::new(editor.tab(), camera, rect, self.tool, self.local_space);
+                gizmo = make_gizmo(editor.tab());
             }
             let marker = editor
                 .tab()
@@ -307,7 +326,9 @@ impl View {
             self.badge(&painter, outer, camera);
             let mut local = self.local_space;
             ui.add_enabled_ui(overlay_enabled, |ui| {
-                self.panel.show(ui, panel, editor.tab(), &mut local)
+                let tab = editor.tab();
+                let poses = preview.scene.poses_for(tab);
+                self.panel.show(ui, panel, tab, &mut local, poses);
             });
             self.local_space = local;
         }

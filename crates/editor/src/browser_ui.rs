@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -15,7 +15,7 @@ mod tree;
 
 use card::{card, card_action};
 use navigation::navigation;
-use tree::folder_row;
+use tree::{folder_row, folder_rows};
 
 use crate::{
     components::{
@@ -25,7 +25,7 @@ use crate::{
         panel::PanelBackground,
         region as region_ui,
     },
-    editor::{Dialog, Editor, deletion::CardEffect},
+    editor::{Browser, Dialog, Editor, deletion::CardEffect},
     effects::{StarPanel, paint_black_hole, paint_delete_blocked},
     files::Entry,
     theme::{
@@ -40,6 +40,190 @@ use crate::{
 pub struct Drawer {
     thumbnails: Thumbnails,
     active_breadcrumb: Option<egui::TextureHandle>,
+    listing: Listing,
+}
+
+#[derive(Default)]
+struct Listing {
+    revision: Option<u64>,
+    catalog_revision: Option<u64>,
+    direct: HashMap<PathBuf, Vec<usize>>,
+    descendants: HashMap<PathBuf, Vec<usize>>,
+    search_terms: Vec<[String; 3]>,
+    raw_query: String,
+    folder: PathBuf,
+    query: String,
+    children: HashMap<PathBuf, Vec<PathBuf>>,
+    expanded: HashSet<PathBuf>,
+    folders: Vec<(PathBuf, usize)>,
+    entries: Vec<usize>,
+    folder_count: usize,
+}
+
+impl Listing {
+    fn update(&mut self, browser: &Browser) {
+        let refreshed = self.revision != Some(browser.revision);
+        if refreshed {
+            self.children.clear();
+            self.direct.clear();
+            self.descendants.clear();
+            for (index, entry) in browser.entries.iter().enumerate() {
+                if !shown_in_browser(entry) {
+                    continue;
+                }
+                if let Some(parent) = entry.path.parent() {
+                    self.direct
+                        .entry(parent.to_owned())
+                        .or_default()
+                        .push(index);
+                    if entry.directory {
+                        self.children
+                            .entry(parent.to_owned())
+                            .or_default()
+                            .push(entry.path.clone());
+                    }
+                }
+                // Searching a folder also matches that folder's own name.
+                for ancestor in entry.path.ancestors().skip(usize::from(!entry.directory)) {
+                    self.descendants
+                        .entry(ancestor.to_owned())
+                        .or_default()
+                        .push(index);
+                }
+            }
+            self.revision = Some(browser.revision);
+        }
+        if refreshed || self.expanded != browser.expanded {
+            self.expanded.clone_from(&browser.expanded);
+            self.folders = folder_rows(&self.children, &self.expanded);
+        }
+        let catalog_changed = self.catalog_revision != Some(browser.catalog_revision);
+        if refreshed || catalog_changed {
+            let catalog: HashMap<_, _> = browser
+                .catalog
+                .iter()
+                .map(|item| (item.asset.as_path(), item))
+                .collect();
+            self.search_terms.clear();
+            self.search_terms
+                .extend(browser.entries.iter().map(|entry| {
+                    let (label, category) = catalog.get(entry.path.as_path()).map_or_else(
+                        || (String::new(), String::new()),
+                        |item| (item.label.to_lowercase(), item.category.to_lowercase()),
+                    );
+                    [filename(&entry.path).to_lowercase(), label, category]
+                }));
+            self.catalog_revision = Some(browser.catalog_revision);
+        }
+        let mut query_changed = false;
+        if self.raw_query != browser.query {
+            self.raw_query.clone_from(&browser.query);
+            let query = self.raw_query.trim().to_lowercase();
+            query_changed = self.query != query;
+            self.query = query;
+        }
+        if !refreshed && !catalog_changed && !query_changed && self.folder == browser.folder {
+            return;
+        }
+        self.folder.clone_from(&browser.folder);
+        self.entries.clear();
+        if self.query.is_empty() {
+            self.entries
+                .extend(self.direct.get(&self.folder).into_iter().flatten().copied());
+        } else {
+            self.entries.extend(
+                self.descendants
+                    .get(&self.folder)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&index| {
+                        self.search_terms[index]
+                            .iter()
+                            .any(|term| term.contains(&self.query))
+                    }),
+            );
+        }
+        self.folder_count = self
+            .entries
+            .iter()
+            .filter(|&&index| browser.entries[index].directory)
+            .count();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_search_uses_the_current_subtree_and_catalog_revision() {
+        let root = tempfile::tempdir().unwrap();
+        for file in ["a/deep/item.glb", "b/item.glb"] {
+            let path = root.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, []).unwrap();
+        }
+        let mut browser = Browser::new(root.path()).unwrap();
+        let mut listing = Listing::default();
+        browser.enter("a".into());
+        browser.query = " ITEM ".into();
+        listing.update(&browser);
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(
+            browser.entries[listing.entries[0]].path,
+            Path::new("a/deep/item.glb")
+        );
+
+        browser.query = " Контейнер ".into();
+        listing.update(&browser);
+        assert!(listing.entries.is_empty());
+        browser.catalog.push(crate::project_manifest::CatalogItem {
+            asset: "a/deep/item.glb".into(),
+            uid: None,
+            label: "Контейнер".into(),
+            category: "Модели".into(),
+        });
+        browser.catalog_revision += 1;
+        listing.update(&browser);
+        assert_eq!(listing.entries.len(), 1);
+        browser.enter("b".into());
+        listing.update(&browser);
+        assert!(listing.entries.is_empty());
+    }
+
+    #[test]
+    fn listing_updates_after_navigation_search_and_refresh() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("models")).unwrap();
+        std::fs::write(root.path().join("models/crate.glb"), []).unwrap();
+        let mut browser = Browser::new(root.path()).unwrap();
+        let mut listing = Listing::default();
+        listing.update(&browser);
+        assert_eq!(listing.folder_count, 1);
+        assert_eq!(listing.children[Path::new("")], [PathBuf::from("models")]);
+
+        browser.enter("models".into());
+        listing.update(&browser);
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(
+            browser.entries[listing.entries[0]].path,
+            Path::new("models/crate.glb")
+        );
+        browser.query = "sphere".into();
+        listing.update(&browser);
+        assert!(listing.entries.is_empty());
+
+        std::fs::write(root.path().join("models/sphere.fbx"), []).unwrap();
+        browser.entries = crate::files::scan(root.path()).unwrap();
+        browser.revision += 1;
+        listing.update(&browser);
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(
+            browser.entries[listing.entries[0]].path,
+            Path::new("models/sphere.fbx")
+        );
+    }
 }
 
 enum Action {
@@ -108,6 +292,10 @@ impl Action {
 }
 
 impl Drawer {
+    pub fn suspend_thumbnails(&mut self) {
+        self.thumbnails.suspend();
+    }
+
     pub fn show(&mut self, ui: &mut Ui, editor: &mut Editor, view: &View) {
         let rect = ui.max_rect();
         let clip = rect.intersect(ui.clip_rect());
@@ -118,7 +306,6 @@ impl Drawer {
             .input(|input| input.pointer.hover_pos())
             .is_some_and(|point| rect.contains(point));
         let now = ui.input(|input| input.time);
-        editor.advance_browser_deletion(now);
         let overlays = editor.deletion.overlays(now);
         let hidden_path = editor.deletion.hidden_path().map(ToOwned::to_owned);
         let tracked_paths = editor.deletion.tracked_paths();
@@ -165,6 +352,7 @@ impl Drawer {
 
         let mut action = None;
         let mut hovered_path = None;
+        let mut hovered_entry = None;
         let mut tracked_rects = Vec::new();
         let mut overlay_rects = Vec::new();
         let path = editor.browser.folder.clone();
@@ -194,32 +382,10 @@ impl Drawer {
 
         {
             let browser = &editor.browser;
-            let browsable = browser
-                .entries
-                .iter()
-                .filter(|entry| shown_in_browser(entry));
-            let query = browser.query.trim().to_lowercase();
-            let entries: Vec<&Entry> = browsable
-                .clone()
-                .filter(|entry| {
-                    if query.is_empty() {
-                        entry.path.parent() == Some(path.as_path())
-                    } else {
-                        entry.path.starts_with(&path)
-                            && (filename(&entry.path).to_lowercase().contains(&query)
-                                || browser.catalog_item(&entry.path).is_some_and(|item| {
-                                    item.label.to_lowercase().contains(&query)
-                                        || item.category.to_lowercase().contains(&query)
-                                }))
-                    }
-                })
-                .collect();
-            let mut children = HashMap::<&Path, Vec<&Path>>::new();
-            for entry in browsable.filter(|entry| entry.directory) {
-                if let Some(parent) = entry.path.parent() {
-                    children.entry(parent).or_default().push(&entry.path);
-                }
-            }
+            self.listing.update(browser);
+            let listing = &self.listing;
+            let entries = &listing.entries;
+            let query = &listing.query;
 
             painter.text(
                 folders.min + vec2(14., 21.),
@@ -232,44 +398,52 @@ impl Drawer {
                 Rect::from_min_max(folders.min + vec2(6., 41.), folders.max - vec2(6., 0.));
             let mut tree =
                 region_ui::region(ui, "drawer_tree", tree_rect, Layout::top_down(Align::Min));
+            tree.spacing_mut().item_spacing.y = 2.;
             egui::ScrollArea::vertical()
                 .id_salt("paths")
                 .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
                 .scroll_source(ScrollSource::MOUSE_WHEEL)
-                .show(&mut tree, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    folder_row(ui, browser, &children, Path::new(""), 0, &mut action);
+                .show_rows(&mut tree, 28., listing.folders.len(), |ui, rows| {
+                    for (path, depth) in &listing.folders[rows] {
+                        folder_row(
+                            ui,
+                            browser,
+                            listing.children.contains_key(path),
+                            path,
+                            *depth,
+                            &mut action,
+                        );
+                    }
                 });
 
-            self.thumbnails.update(ui.ctx(), browser.revision);
             let grid_rect = Rect::from_min_max(
                 content.min + vec2(12., BROWSER_FILTER),
                 content.max - vec2(12., 0.),
             );
             if entries.is_empty() {
-            let message = if query.is_empty() {
-                "Папка пуста"
-            } else {
-                "Ничего не найдено"
-            };
-            let detail = if query.is_empty() {
-                "ПКМ — создать папку"
-            } else {
-                "Попробуйте другое название или расширение файла"
-            };
-            EmptyState::new(message)
-                .hint(detail)
-                .title_size(16.)
-                .hint_size(12.)
-                .top(42.)
-                .show(ui, grid_rect);
+                let message = if query.is_empty() {
+                    "Папка пуста"
+                } else {
+                    "Ничего не найдено"
+                };
+                let detail = if query.is_empty() {
+                    "ПКМ — создать папку"
+                } else {
+                    "Попробуйте другое название или расширение файла"
+                };
+                EmptyState::new(message)
+                    .hint(detail)
+                    .title_size(16.)
+                    .hint_size(12.)
+                    .top(42.)
+                    .show(ui, grid_rect);
             }
             let mut grid = region_ui::region(
-            ui,
-            ("drawer_grid", &path, &query),
-            grid_rect,
-            Layout::top_down(Align::Min),
-        );
+                ui,
+                ("drawer_grid", &path, query),
+                grid_rect,
+                Layout::top_down(Align::Min),
+            );
             grid.spacing_mut().item_spacing = Vec2::splat(GAP);
             let background = grid.interact(grid_rect, grid.id().with("empty_area"), Sense::click());
             menu(&background, &path, None, &mut action);
@@ -282,10 +456,18 @@ impl Drawer {
                     CARD_HEIGHT,
                     entries.len().div_ceil(columns),
                     |ui, rows| {
+                        self.thumbnails.focus(
+                            ui.ctx(),
+                            browser.revision,
+                            &path,
+                            query,
+                            rows.start * columns..(rows.end * columns).min(entries.len()),
+                        );
                         for row in rows {
                             ui.horizontal(|ui| {
                                 let end = ((row + 1) * columns).min(entries.len());
-                                for &entry in &entries[row * columns..end] {
+                                for &entry_index in &entries[row * columns..end] {
+                                    let entry = &browser.entries[entry_index];
                                     let overlay = overlays
                                         .iter()
                                         .position(|overlay| overlay.path == entry.path);
@@ -301,11 +483,14 @@ impl Drawer {
                                     );
                                     if response.hovered() {
                                         hovered_path = Some(entry.path.clone());
+                                        hovered_entry = Some(entry);
                                     }
                                     if let Some(index) = overlay {
                                         overlay_rects.push((index, response.rect));
                                     }
-                                    if tracked_paths.iter().any(|path| path == &entry.path) {
+                                    if response.rect.intersects(ui.clip_rect())
+                                        && tracked_paths.iter().any(|path| path == &entry.path)
+                                    {
                                         tracked_rects.push((entry.path.clone(), response.rect));
                                     }
                                     if !hidden {
@@ -331,43 +516,41 @@ impl Drawer {
                     }
                 }
             }
-            let dir_count = entries.iter().filter(|entry| entry.directory).count();
-            let detail = hovered_path
-                .as_ref()
-                .and_then(|path| entries.iter().copied().find(|entry| &entry.path == path))
-                .or_else(|| {
-                    entries
-                        .iter()
-                        .copied()
-                        .find(|entry| browser.selected.as_ref() == Some(&entry.path))
-                });
+            let dir_count = listing.folder_count;
+            let detail = hovered_entry.or_else(|| {
+                let selected = browser.selected.as_ref()?;
+                entries
+                    .iter()
+                    .map(|&index| &browser.entries[index])
+                    .find(|entry| &entry.path == selected)
+            });
             let info = detail.map_or_else(
-            || "Перетащите модель в сцену · ПКМ — создать папку".to_owned(),
-            |entry| {
-                format!(
-                    "{}    {}",
-                    entry.path.to_string_lossy().replace('\\', "/"),
-                    if entry.directory {
-                        "Папка".into()
-                    } else {
-                        file_size(entry.bytes)
-                    }
-                )
-            },
+                || "Перетащите модель в сцену · ПКМ — создать папку".to_owned(),
+                |entry| {
+                    format!(
+                        "{}    {}",
+                        entry.path.to_string_lossy().replace('\\', "/"),
+                        if entry.directory {
+                            "Папка".into()
+                        } else {
+                            file_size(entry.bytes)
+                        }
+                    )
+                },
             );
             let mut bar = region_ui::region(
-            ui,
-            "drawer_status",
-            footer.shrink2(vec2(12., 0.)),
-            Layout::left_to_right(Align::Center),
-        );
+                ui,
+                "drawer_status",
+                footer.shrink2(vec2(12., 0.)),
+                Layout::left_to_right(Align::Center),
+            );
             bar.add(egui::Label::new(
-            RichText::new(format!(
-                "Папок: {dir_count}   ·   Файлов: {}",
-                entries.len() - dir_count
-            ))
-            .size(11.)
-            .color(MUTED),
+                RichText::new(format!(
+                    "Папок: {dir_count}   ·   Файлов: {}",
+                    entries.len() - dir_count
+                ))
+                .size(11.)
+                .color(MUTED),
             ));
             bar.add_space(6.);
             bar.add(egui::Label::new(RichText::new(info).size(11.).color(MUTED)).truncate());

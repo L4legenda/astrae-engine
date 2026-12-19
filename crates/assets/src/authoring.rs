@@ -11,6 +11,8 @@ use crate::{Assets, Camera, DirectionalLight, Material, MeshId, Object, Scene, T
 
 pub mod bevy;
 pub mod native;
+
+pub const SCENE_LIGHT_PROBE: &str = "lighting/office_probe.ktx2";
 pub const SUFFIX: &str = ".scene";
 pub const LEGACY_SUFFIX: &str = ".astrae.scene";
 
@@ -340,15 +342,25 @@ impl Document {
             camera: self.camera,
             light: self.light,
             objects,
-            lighting: self.scene_lighting(root),
+            lighting: self.scene_lighting_with_poses(root, &poses),
         })
     }
 
     pub fn scene_lighting(&self, root: &Path) -> Option<crate::SceneLighting> {
         self.native.as_ref()?;
-        let lights = self.native_lights();
+        let poses = self.world_poses().unwrap_or_default();
+        self.scene_lighting_with_poses(root, &poses)
+    }
+
+    pub fn scene_lighting_with_poses(
+        &self,
+        root: &Path,
+        poses: &HashMap<u64, (Mat4, bool)>,
+    ) -> Option<crate::SceneLighting> {
+        self.native.as_ref()?;
+        let lights = self.native_lights_with_poses(poses);
         let environment = self.native_environment();
-        let probe = resolve_asset(root, Path::new("lighting/office_probe.ktx2"))
+        let probe = resolve_asset(root, Path::new(SCENE_LIGHT_PROBE))
             .ok()
             .filter(|path| path.is_file());
         (!lights.is_empty() || environment.is_some() || probe.is_some()).then_some(

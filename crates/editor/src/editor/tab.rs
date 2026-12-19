@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
 };
@@ -28,6 +29,10 @@ pub struct Tab {
     next_id: u64,
     projected: bool,
     pub initial_camera: astrae_assets::Camera,
+    pub scene_revision: u64,
+    pub tree_revision: u64,
+    pub fold_revision: u64,
+    dirty: Cell<Option<bool>>,
 }
 
 impl Tab {
@@ -58,6 +63,10 @@ impl Tab {
             redo: Vec::new(),
             next_id,
             projected,
+            scene_revision: 0,
+            tree_revision: 0,
+            fold_revision: 0,
+            dirty: Cell::new(None),
         }
     }
 
@@ -81,11 +90,13 @@ impl Tab {
     ) {
         if let Some(source) = source {
             self.document.native = Some(source);
+            self.mark_scene_changed();
         }
         self.saved = Some(self.document.clone());
         self.path = Some(path);
         self.revision = Some(revision);
         self.projected = false;
+        self.dirty.set(Some(false));
     }
 
     pub(super) fn remap_assets(&mut self, old: &Path, new: &Path) {
@@ -101,6 +112,7 @@ impl Tab {
         {
             files::remap(doc, old, new);
         }
+        self.mark_scene_changed();
     }
 
     #[cfg(test)]
@@ -121,10 +133,66 @@ impl Tab {
                     || current.nodes != saved.nodes
             })
     }
+
+    pub fn dirty_for_display(&self) -> bool {
+        if let Some(dirty) = self.dirty.get() {
+            return dirty;
+        }
+        let dirty = self.dirty();
+        self.dirty.set(Some(dirty));
+        dirty
+    }
+
+    pub fn mark_document_changed(&self) {
+        self.dirty.set(None);
+    }
+
+    pub fn mark_scene_changed(&mut self) {
+        self.scene_revision = self.scene_revision.wrapping_add(1);
+        self.mark_document_changed();
+    }
+
+    pub fn toggle_fold(&mut self, id: u64) {
+        if !self.folded.remove(&id) {
+            self.folded.insert(id);
+        }
+        self.fold_revision = self.fold_revision.wrapping_add(1);
+    }
+
+    pub fn unfold(&mut self, id: u64) {
+        if self.folded.remove(&id) {
+            self.fold_revision = self.fold_revision.wrapping_add(1);
+        }
+    }
+
+    fn changed_since(&mut self, before: &Document) {
+        let current = &self.document.nodes;
+        let old = &before.nodes;
+        if current.len() != old.len()
+            || current
+                .iter()
+                .zip(old)
+                .any(|(a, b)| (a.id, a.parent, a.visible) != (b.id, b.parent, b.visible))
+        {
+            self.tree_revision = self.tree_revision.wrapping_add(1);
+        }
+        if current != old || self.document.native != before.native {
+            self.mark_scene_changed();
+        } else {
+            self.mark_document_changed();
+        }
+    }
+
+    pub fn cancel_edit(&mut self, before: Document) {
+        let edited = std::mem::replace(&mut self.document, before);
+        self.changed_since(&edited);
+    }
+
     pub fn checkpoint(&mut self, before: Document) {
         if self.document == before {
             return;
         }
+        self.changed_since(&before);
         if self.undo.len() == 100 {
             self.undo.pop_front();
         }
@@ -133,14 +201,17 @@ impl Tab {
     }
     pub fn undo(&mut self) {
         if let Some(doc) = self.undo.pop_back() {
-            self.redo.push(std::mem::replace(&mut self.document, doc));
+            let before = std::mem::replace(&mut self.document, doc);
+            self.changed_since(&before);
+            self.redo.push(before);
             self.selection.prune(&self.document);
         }
     }
     pub fn redo(&mut self) {
         if let Some(doc) = self.redo.pop() {
-            self.undo
-                .push_back(std::mem::replace(&mut self.document, doc));
+            let before = std::mem::replace(&mut self.document, doc);
+            self.changed_since(&before);
+            self.undo.push_back(before);
             self.selection.prune(&self.document);
         }
     }
@@ -211,7 +282,11 @@ impl Tab {
             .nodes
             .retain(|node| !removed.contains(&node.id));
         self.selection.prune(&self.document);
+        let folded = self.folded.len();
         self.folded.retain(|id| !removed.contains(id));
+        if self.folded.len() != folded {
+            self.fold_revision = self.fold_revision.wrapping_add(1);
+        }
         self.checkpoint(before);
     }
 }

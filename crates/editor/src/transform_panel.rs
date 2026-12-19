@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use astrae_assets::authoring::Document;
 use egui::{Rect, Stroke, Ui, UiBuilder, pos2, vec2};
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 
 use crate::{
     components::{
@@ -91,7 +91,14 @@ impl TransformPanel {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, layout: PanelLayout, tab: &mut Tab, local: &mut bool) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        layout: PanelLayout,
+        tab: &mut Tab,
+        local: &mut bool,
+        poses: Option<&HashMap<u64, (Mat4, bool)>>,
+    ) {
         if layout.tab.is_positive() {
             let response = ui.interact(
                 layout.tab,
@@ -137,7 +144,7 @@ impl TransformPanel {
                     .max_rect(layout.card.shrink(9.)),
             );
             fields.set_clip_rect(layout.reveal.intersect(ui.clip_rect()));
-            let pose = Fields::read(tab, *local);
+            let pose = Fields::read(tab, *local, poses);
             let mut updates = Vec::new();
             egui::ScrollArea::vertical()
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -201,6 +208,11 @@ impl TransformPanel {
                 for (property, axis, value) in updates {
                     set_field(tab, *local, property, axis, value);
                 }
+                if tab.selection.ids().next().is_some() {
+                    tab.mark_scene_changed();
+                } else {
+                    tab.mark_document_changed();
+                }
             }
         }
         if !dragging
@@ -230,12 +242,17 @@ struct Fields {
 }
 
 impl Fields {
-    fn read(tab: &Tab, local: bool) -> Self {
+    fn read(tab: &Tab, local: bool, poses: Option<&HashMap<u64, (Mat4, bool)>>) -> Self {
         let mut result = Self::default();
         let ids: HashSet<_> = tab.selection.ids().collect();
-        let world = (!local && !ids.is_empty())
+        let owned = (!local && !ids.is_empty() && poses.is_none())
             .then(|| tab.document.world_poses().ok())
             .flatten();
+        let world = if local {
+            None
+        } else {
+            poses.or(owned.as_ref())
+        };
         let has_camera = tab.selection.contains(Target::Camera);
         result.camera_selected = has_camera;
         if has_camera {
@@ -254,7 +271,7 @@ impl Fields {
             .iter()
             .filter(|node| ids.contains(&node.id))
         {
-            if let Some(poses) = &world
+            if let Some(poses) = world
                 && node.parent.is_some()
             {
                 let matrix = poses[&node.id].0;

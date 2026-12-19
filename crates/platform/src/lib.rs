@@ -26,9 +26,13 @@ pub struct WindowSurface {
 impl WindowSurface {
     /// Create the surface, GPU device and initial configuration for `window`.
     pub fn new(window: Arc<Window>, prefer_srgb: bool) -> Result<Self> {
+        Self::with_profiling(window, prefer_srgb, false)
+    }
+
+    pub fn with_profiling(window: Arc<Window>, prefer_srgb: bool, profile: bool) -> Result<Self> {
         let instance = platform_instance();
         let surface = instance.create_surface(window.clone())?;
-        let gpu = pollster::block_on(Gpu::new(&instance, Some(&surface), false))?;
+        let gpu = pollster::block_on(Gpu::new(&instance, Some(&surface), profile))?;
         let size = window.inner_size();
         let mut config = surface
             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
@@ -64,6 +68,19 @@ impl WindowSurface {
 
     pub fn reconfigure(&mut self) {
         self.surface().configure(&self.gpu.device, &self.config);
+    }
+
+    pub fn enable_copy_source(&mut self) {
+        let usage = wgpu::TextureUsages::COPY_SRC;
+        if self
+            .surface()
+            .get_capabilities(&self.gpu.adapter)
+            .usages
+            .contains(usage)
+        {
+            self.config.usage |= usage;
+            self.reconfigure();
+        }
     }
 
     pub fn surface(&self) -> &wgpu::Surface<'static> {

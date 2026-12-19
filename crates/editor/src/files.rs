@@ -20,6 +20,15 @@ pub struct Entry {
     pub bytes: u64,
 }
 
+impl Entry {
+    pub fn order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .directory
+            .cmp(&self.directory)
+            .then_with(|| self.path.cmp(&other.path))
+    }
+}
+
 pub fn scan(root: &Path) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     project_files::visit_project_entries(root, usize::MAX, |path, entry, kind| {
@@ -34,11 +43,7 @@ pub fn scan(root: &Path) -> Result<Vec<Entry>> {
         });
         Ok(())
     })?;
-    entries.sort_by(|a, b| {
-        b.directory
-            .cmp(&a.directory)
-            .then_with(|| a.path.cmp(&b.path))
-    });
+    entries.sort_by(Entry::order);
     Ok(entries)
 }
 

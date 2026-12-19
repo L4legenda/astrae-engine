@@ -116,6 +116,13 @@ impl Shell {
             .exact_size(FOOT)
             .show_inside(ui, |ui| footer(ui, editor));
         let drawer_rect = self.file_drawer(&ctx, ui.available_rect_before_wrap(), editor, view);
+        if drawer_rect.is_none() {
+            editor.note_browser_card_rects(&[]);
+        }
+        editor.advance_browser_deletion(ctx.input(|input| input.time), &ctx);
+        if editor.deletion.needs_frame() {
+            ctx.request_repaint();
+        }
         self.sidebar.show(ui, editor, view);
         let resizing = self.sidebar.resizing()
             || self.sidebar.dragging_node()
@@ -181,6 +188,7 @@ impl Shell {
         }
         let max_height = (workspace.height() - 80.).max(0.);
         if progress == 0. || max_height == 0. {
+            self.drawer.suspend_thumbnails();
             return None;
         }
         let min_height = theme::DRAWER_MIN.min(max_height);

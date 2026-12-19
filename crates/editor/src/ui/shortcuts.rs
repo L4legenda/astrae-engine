@@ -64,12 +64,8 @@ pub(super) fn shortcuts(
         return;
     }
     if editor.browser.visible && editor.browser.hovered_inside {
-        if mods.ctrl
-            && !mods.shift
-            && editor.can_restore_deleted_file()
-            && ctrl(Key::Z)
-        {
-            let result = editor.restore_last_deleted_file();
+        if mods.ctrl && !mods.shift && editor.can_restore_deleted_file() && ctrl(Key::Z) {
+            let result = editor.restore_last_deleted_file(ctx);
             editor.report(result);
             return;
         }

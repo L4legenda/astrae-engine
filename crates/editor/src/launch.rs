@@ -1,11 +1,48 @@
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 
-pub const USAGE: &str = "Usage: astrae-editor [--manager | [--project] PROJECT] [--open ASSET_RELATIVE_SCENE] [--player EXE] [--ui-scale FACTOR]";
+pub const USAGE: &str = "Usage: astrae-editor [--manager | [--project] PROJECT] [--open ASSET_RELATIVE_SCENE] [--player EXE] [--ui-scale FACTOR] [--profile-frames FILE]";
+
+pub fn default_player() -> Result<PathBuf> {
+    Ok(find_player(
+        &std::env::current_exe()?,
+        std::env::var_os("PATH"),
+    ))
+}
+
+fn find_player(editor: &Path, path: Option<OsString>) -> PathBuf {
+    let name = format!("astrae{}", std::env::consts::EXE_SUFFIX);
+    let beside = editor.with_file_name(&name);
+    if let Some(profile) = editor.parent()
+        && matches!(
+            profile.file_name().and_then(OsStr::to_str),
+            Some("debug" | "release")
+        )
+        && let Some(target) = profile.parent()
+    {
+        for profile in ["release", "debug"] {
+            let candidate = target.join(profile).join(&name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    } else if beside.is_file() {
+        return beside;
+    }
+    if let Some(path) = path {
+        for directory in std::env::split_paths(&path) {
+            let candidate = directory.join(&name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    beside
+}
 
 #[derive(Debug, Default)]
 pub struct Launch {
@@ -14,6 +51,7 @@ pub struct Launch {
     pub player: Option<PathBuf>,
     pub zoom: Option<f32>,
     pub help: bool,
+    pub profile_frames: Option<PathBuf>,
 }
 
 impl Launch {
@@ -30,6 +68,13 @@ impl Launch {
                 }
                 Some("--open") => launch.scene = Some(args.next().with_context(value)?.into()),
                 Some("--player") => launch.player = Some(args.next().with_context(value)?.into()),
+                Some("--profile-frames") => {
+                    ensure!(
+                        launch.profile_frames.is_none(),
+                        "specify one frame profile file"
+                    );
+                    launch.profile_frames = Some(args.next().with_context(value)?.into());
+                }
                 Some("--ui-scale") => {
                     let factor = args.next().with_context(value)?.to_string_lossy().parse()?;
                     ensure!(
@@ -66,6 +111,46 @@ impl Launch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn prefers_the_release_player_and_falls_back_to_debug_then_path() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("custom-target");
+        let debug = target.join("debug");
+        let release = target.join("release");
+        let installed = root.path().join("bin");
+        for directory in [&debug, &release, &installed] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let path = std::env::join_paths([&installed]).unwrap();
+        let name = format!("astrae{}", std::env::consts::EXE_SUFFIX);
+        let debug_player = debug.join(&name);
+        let release_player = release.join(&name);
+        let installed_player = installed.join(&name);
+        let debug_editor = debug.join("astrae-editor");
+        let release_editor = release.join("astrae-editor");
+        let installed_editor = installed.join("astrae-editor");
+        assert_eq!(find_player(&debug_editor, None), debug_player);
+        fs::write(&installed_player, []).unwrap();
+        assert_eq!(
+            find_player(&debug_editor, Some(path.clone())),
+            installed_player
+        );
+        fs::write(&debug_player, []).unwrap();
+        assert_eq!(find_player(&debug_editor, Some(path.clone())), debug_player);
+        assert_eq!(
+            find_player(&release_editor, Some(path.clone())),
+            debug_player
+        );
+        fs::write(&release_player, []).unwrap();
+        assert_eq!(
+            find_player(&debug_editor, Some(path.clone())),
+            release_player
+        );
+        assert_eq!(find_player(&release_editor, Some(path)), release_player);
+        assert_eq!(find_player(&installed_editor, None), installed_player);
+    }
 
     #[test]
     fn routes_manager_and_direct_editor_launches() {

@@ -149,8 +149,11 @@ impl Audio {
     }
 
     pub fn play_detached(&self, path: &str, gain: f32) {
-        if let Some(handle) = self.play(path, gain) {
-            // `Player::detach` keeps the source playing after the handle drops.
+        self.play_detached_with_speed(path, gain, 1.0);
+    }
+
+    pub fn play_detached_with_speed(&self, path: &str, gain: f32, speed: f32) {
+        if let Some(handle) = self.play_with_speed(path, gain, speed) {
             handle.player.detach();
         }
     }

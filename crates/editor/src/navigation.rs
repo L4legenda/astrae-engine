@@ -145,7 +145,7 @@ impl Pointer {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct CameraView {
     pub pivot: Vec3,
     pub distance: f32,

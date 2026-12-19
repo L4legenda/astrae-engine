@@ -84,6 +84,7 @@ impl SceneRenderer {
                     runtime.camera().position.into(),
                     runtime.lighting.as_ref(),
                     wgpu::Color::BLACK,
+                    astrae_render::EditorShading::Lit,
                 )?;
             } else {
                 self.renderer.prepare_static(gpu, &runtime.frame)?;

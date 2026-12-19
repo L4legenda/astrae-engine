@@ -1,7 +1,13 @@
 use std::{
     collections::HashMap,
+    ops::Range,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    time::Duration,
 };
 
 use astrae_assets::{
@@ -15,6 +21,7 @@ use glam::{Mat4, Vec2, Vec3};
 
 const WIDTH: usize = 224;
 const HEIGHT: usize = 140;
+const UPLOADS_PER_FRAME: usize = 4;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -28,22 +35,35 @@ struct Job {
     path: PathBuf,
     kind: Kind,
     revision: u64,
+    generation: u64,
 }
 
 struct Complete {
     path: PathBuf,
     pixels: Option<ColorImage>,
-    revision: u64,
+    generation: u64,
 }
 
 struct Worker {
     jobs: SyncSender<Job>,
     completed: Receiver<Complete>,
+    generation: Arc<AtomicU64>,
 }
 
 struct Cached {
-    texture: Option<TextureHandle>,
+    image: CachedImage,
     last_seen: u64,
+}
+
+enum CachedImage {
+    Pending(u64),
+    Ready(Option<TextureHandle>),
+}
+
+struct VisibleCards {
+    folder: PathBuf,
+    query: String,
+    entries: Range<usize>,
 }
 
 #[derive(Default)]
@@ -51,31 +71,83 @@ pub struct Thumbnails {
     worker: Option<Worker>,
     entries: HashMap<PathBuf, Cached>,
     revision: u64,
+    visible: Option<VisibleCards>,
+    generation: u64,
+    upload_frame: u64,
+    uploads: usize,
 }
 
 impl Thumbnails {
-    pub fn update(&mut self, ctx: &Context, revision: u64) {
+    pub fn focus(
+        &mut self,
+        ctx: &Context,
+        revision: u64,
+        folder: &Path,
+        query: &str,
+        entries: Range<usize>,
+    ) {
+        let refreshed = revision != self.revision;
+        if refreshed
+            || !self.visible.as_ref().is_some_and(|current| {
+                current.folder == folder && current.query == query && current.entries == entries
+            })
+        {
+            self.visible = Some(VisibleCards {
+                folder: folder.to_owned(),
+                query: query.to_owned(),
+                entries,
+            });
+            self.invalidate_jobs();
+        }
+        self.update(ctx, revision);
+    }
+
+    pub fn suspend(&mut self) {
+        if self.visible.take().is_some() {
+            self.invalidate_jobs();
+        }
+    }
+
+    fn invalidate_jobs(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(worker) = &self.worker {
+            worker.generation.store(self.generation, Ordering::Relaxed);
+        }
+    }
+
+    fn update(&mut self, ctx: &Context, revision: u64) {
         if revision != self.revision {
             self.revision = revision;
             self.entries.clear();
         }
+        let frame = ctx.cumulative_frame_nr();
+        if self.upload_frame != frame {
+            self.upload_frame = frame;
+            self.uploads = 0;
+        }
         if let Some(worker) = &self.worker {
-            for complete in worker.completed.try_iter() {
-                if complete.revision == self.revision
+            while self.uploads < UPLOADS_PER_FRAME {
+                let Ok(complete) = worker.completed.try_recv() else {
+                    break;
+                };
+                if complete.generation == self.generation
                     && let Some(entry) = self.entries.get_mut(&complete.path)
                 {
-                    entry.texture = complete.pixels.map(|pixels| {
+                    entry.image = CachedImage::Ready(complete.pixels.map(|pixels| {
+                        self.uploads += 1;
                         ctx.load_texture(
                             complete.path.display().to_string(),
                             pixels,
                             egui::TextureOptions::LINEAR,
                         )
-                    });
+                    }));
                 }
+            }
+            if self.uploads == UPLOADS_PER_FRAME {
+                ctx.request_repaint();
             }
         }
         if self.entries.len() > 128 {
-            let frame = ctx.cumulative_frame_nr();
             self.entries
                 .retain(|_, item| frame.saturating_sub(item.last_seen) < 120);
         }
@@ -93,6 +165,8 @@ impl Thumbnails {
             let (jobs, waiting) = mpsc::sync_channel::<Job>(24);
             let (finished, completed) = mpsc::channel();
             let ctx = ctx.clone();
+            let generation = Arc::new(AtomicU64::new(self.generation));
+            let current = generation.clone();
             std::thread::spawn(move || {
                 // Reuse decoded models and textures between cards of the same
                 // folder/revision (three clinic scenes share most assets).
@@ -101,6 +175,9 @@ impl Thumbnails {
                 let mut cached_folder = PathBuf::new();
                 let mut cached_assets = Assets::default();
                 for job in waiting {
+                    if job.generation != current.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let folder = job.path.parent().map(Path::to_path_buf).unwrap_or_default();
                     if cached_root != job.root
                         || cached_revision != job.revision
@@ -113,11 +190,14 @@ impl Thumbnails {
                     }
                     let pixels =
                         thumbnail_with_assets(&job.root, &job.path, job.kind, &mut cached_assets);
+                    if job.generation != current.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     if finished
                         .send(Complete {
                             path: job.path,
                             pixels,
-                            revision: job.revision,
+                            generation: job.generation,
                         })
                         .is_err()
                     {
@@ -126,30 +206,38 @@ impl Thumbnails {
                     ctx.request_repaint();
                 }
             });
-            Worker { jobs, completed }
+            Worker {
+                jobs,
+                completed,
+                generation,
+            }
         });
-        if !self.entries.contains_key(path)
-            && worker
-                .jobs
-                .try_send(Job {
-                    root: root.to_owned(),
-                    path: path.to_owned(),
-                    kind,
-                    revision: self.revision,
-                })
-                .is_ok()
-        {
-            self.entries.insert(
-                path.to_owned(),
-                Cached {
-                    texture: None,
-                    last_seen: frame,
-                },
-            );
+        if self.entries.get(path).is_none_or(|entry| {
+            matches!(entry.image, CachedImage::Pending(generation) if generation != self.generation)
+        }) {
+            match worker.jobs.try_send(Job {
+                root: root.to_owned(),
+                path: path.to_owned(),
+                kind,
+                revision: self.revision,
+                generation: self.generation,
+            }) {
+                Ok(()) => {
+                    self.entries.insert(path.to_owned(), Cached {
+                        image: CachedImage::Pending(self.generation),
+                        last_seen: frame,
+                    });
+                }
+                Err(TrySendError::Full(_)) => ctx.request_repaint_after(Duration::from_millis(20)),
+                Err(TrySendError::Disconnected(_)) => {}
+            }
         }
         let entry = self.entries.get_mut(path)?;
         entry.last_seen = frame;
-        entry.texture.as_ref()
+        match &entry.image {
+            CachedImage::Ready(texture) => texture.as_ref(),
+            CachedImage::Pending(_) => None,
+        }
     }
 }
 
@@ -683,6 +771,64 @@ mod tests {
             }
             eprintln!("{name}: worker thumbnail in {:?}", start.elapsed());
         }
+    }
+
+    #[test]
+    fn switching_folders_discards_old_jobs_and_limits_uploads_per_frame() {
+        let ctx = Context::default();
+        let (jobs, _) = mpsc::sync_channel(1);
+        let (send, completed) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let mut thumbnails = Thumbnails {
+            worker: Some(Worker {
+                jobs,
+                completed,
+                generation: generation.clone(),
+            }),
+            ..Default::default()
+        };
+        thumbnails.focus(&ctx, 0, Path::new("old"), "", 0..5);
+        let stale_generation = generation.load(Ordering::Relaxed);
+        thumbnails.focus(&ctx, 0, Path::new("new"), "", 0..5);
+        let active_generation = generation.load(Ordering::Relaxed);
+        assert_ne!(stale_generation, active_generation);
+        let mut queue = |path: PathBuf, generation| {
+            thumbnails.entries.insert(
+                path.clone(),
+                Cached {
+                    image: CachedImage::Pending(generation),
+                    last_seen: 0,
+                },
+            );
+            send.send(Complete {
+                path,
+                pixels: Some(ColorImage::filled([1, 1], egui::Color32::WHITE)),
+                generation,
+            })
+            .unwrap();
+        };
+        let old = Path::new("old/icon.png");
+        queue(old.to_owned(), stale_generation);
+        for i in 0..5 {
+            queue(PathBuf::from(format!("new/{i}.png")), active_generation);
+        }
+        let ready = |thumbs: &Thumbnails| {
+            thumbs
+                .entries
+                .values()
+                .filter(|entry| matches!(entry.image, CachedImage::Ready(Some(_))))
+                .count()
+        };
+        thumbnails.update(&ctx, 0);
+        thumbnails.update(&ctx, 0);
+        assert_eq!(ready(&thumbnails), 4);
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        thumbnails.update(&ctx, 0);
+        assert_eq!(ready(&thumbnails), 5);
+        assert!(matches!(
+            thumbnails.entries[old].image,
+            CachedImage::Pending(_)
+        ));
     }
 
     #[test]

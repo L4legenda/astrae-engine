@@ -1,10 +1,13 @@
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use winit::{
     application::ApplicationHandler,
     event::{DeviceEvent, DeviceId, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
     window::WindowId,
 };
 
@@ -16,7 +19,12 @@ use crate::{
     view::View,
 };
 
+mod card_capture;
 mod display;
+mod profile;
+mod repaint;
+
+use profile::ProfileLog;
 
 use display::Display;
 
@@ -32,7 +40,11 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
-    pub(super) fn open(project: &Project, player: PathBuf, scene: Option<PathBuf>) -> Result<Self> {
+    pub(super) fn open(
+        project: &Project,
+        player: Option<PathBuf>,
+        scene: Option<PathBuf>,
+    ) -> Result<Self> {
         let mut editor = Editor::for_project(project, player)?;
         let scene = match scene {
             Some(scene) => Some(scene),
@@ -51,19 +63,46 @@ impl Workspace {
     }
 }
 
+struct Wake {
+    window: WindowId,
+    deadline: Instant,
+    pass: u64,
+}
+
 struct App {
     mode: Mode,
-    player: PathBuf,
+    player: Option<PathBuf>,
     display: Option<Display>,
     failed: Option<anyhow::Error>,
     zoom: Option<f32>,
+    profile: Option<ProfileLog>,
+    proxy: EventLoopProxy<Wake>,
+    next_player_poll: Option<Instant>,
 }
 
 impl App {
+    fn install_wakeup(proxy: &EventLoopProxy<Wake>, display: &Display) {
+        let window = display.window.id();
+        let proxy = proxy.clone();
+        display.context.set_request_repaint_callback(move |info| {
+            if let Some(deadline) = Instant::now().checked_add(info.delay) {
+                let _ = proxy.send_event(Wake {
+                    window,
+                    deadline,
+                    pass: info.current_cumulative_pass_nr,
+                });
+            }
+        });
+    }
+
     fn draw(&mut self, events: &ActiveEventLoop) -> Result<()> {
         let Some(display) = self.display.as_mut() else {
             return Ok(());
         };
+        if !display.repaint.visible() || display.window.is_minimized().unwrap_or(false) {
+            return Ok(());
+        }
+        display.repaint.begin_frame();
         match &mut self.mode {
             Mode::Workspace(workspace) => {
                 display.draw(
@@ -88,7 +127,8 @@ impl App {
                         return Ok(None);
                     };
                     let mut workspace = Workspace::open(&project, self.player.clone(), None)?;
-                    let next_display = Display::new(events, self.zoom, false)?;
+                    let next_display =
+                        Display::new(events, self.zoom, false, self.profile.clone())?;
                     if let Some(error) = manager.remember(&project) {
                         workspace.editor.status =
                             format!("Не удалось сохранить недавний проект: {error}");
@@ -97,12 +137,16 @@ impl App {
                 });
                 match result {
                     Ok(Some((workspace, next_display))) => {
+                        Self::install_wakeup(&self.proxy, &next_display);
                         next_display.window.request_redraw();
                         self.display = Some(next_display);
                         self.mode = Mode::Workspace(Box::new(workspace));
                     }
                     Ok(None) => {}
-                    Err(error) => manager.report(error),
+                    Err(error) => {
+                        manager.report(error);
+                        display.context.request_repaint();
+                    }
                 }
             }
         }
@@ -110,14 +154,30 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<Wake> for App {
+    fn user_event(&mut self, _: &ActiveEventLoop, wake: Wake) {
+        if let Some(display) = &mut self.display
+            && display.window.id() == wake.window
+            && display
+                .context
+                .cumulative_pass_nr()
+                .saturating_sub(wake.pass)
+                <= 1
+        {
+            display.repaint.request(wake.deadline);
+        }
+    }
+
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.display.is_some() {
             return;
         }
+        #[cfg(target_os = "macos")]
+        set_dock_icon();
         let manager = matches!(self.mode, Mode::Manager(_));
-        match Display::new(events, self.zoom, manager) {
+        match Display::new(events, self.zoom, manager, self.profile.clone()) {
             Ok(display) => {
+                Self::install_wakeup(&self.proxy, &display);
                 display.window.request_redraw();
                 self.display = Some(display);
             }
@@ -151,7 +211,7 @@ impl ApplicationHandler for App {
         }
         display.scene_input.event(&event);
         let response = display.input.on_window_event(&display.window, &event);
-        if response.repaint {
+        if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             display.window.request_redraw();
         }
         match event {
@@ -163,6 +223,10 @@ impl ApplicationHandler for App {
                 Mode::Manager(_) => events.exit(),
             },
             WindowEvent::Resized(size) => display.resize(size.width, size.height),
+            WindowEvent::Occluded(occluded) => {
+                display.repaint.set_occluded(occluded, Instant::now())
+            }
+            WindowEvent::Focused(true) => display.repaint.set_occluded(false, Instant::now()),
             WindowEvent::RedrawRequested => {
                 if let Err(error) = self.draw(events) {
                     self.failed = Some(error);
@@ -187,26 +251,83 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
-        if let Some(display) = &self.display {
-            // Poll the preview process and present while the editor is visible.
-            if !display.window.is_minimized().unwrap_or(false) {
-                display.window.request_redraw();
+        let now = Instant::now();
+        let mut deadline = None;
+        if let Some(display) = &mut self.display {
+            if let Mode::Workspace(workspace) = &mut self.mode
+                && workspace.editor.playing()
+            {
+                if self.next_player_poll.is_none_or(|at| at <= now) {
+                    workspace.editor.check_player();
+                    self.next_player_poll = Some(now + Duration::from_millis(250));
+                    if !workspace.editor.playing() {
+                        display.repaint.request(now);
+                        self.next_player_poll = None;
+                    }
+                }
+                deadline = self.next_player_poll;
+            } else {
+                self.next_player_poll = None;
             }
-            events.set_control_flow(winit::event_loop::ControlFlow::wait_duration(
-                Duration::from_millis(16),
-            ));
+
+            if let Err(error) = display.poll_gpu() {
+                self.failed = Some(error);
+                events.exit();
+                return;
+            }
+            if display.gpu_pending() {
+                deadline = deadline
+                    .into_iter()
+                    .chain([now + Duration::from_millis(8)])
+                    .min();
+            }
+            if !display.window.is_minimized().unwrap_or(false) {
+                if display.repaint.take_due(now) {
+                    display.window.request_redraw();
+                }
+                deadline = deadline.into_iter().chain(display.repaint.deadline()).min();
+            }
         }
+        events.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 
-pub(super) fn run(mode: Mode, player: PathBuf, zoom: Option<f32>) -> Result<()> {
+#[cfg(target_os = "macos")]
+fn set_dock_icon() {
+    use crate::theme::{LOGO, LOGO_SIDE};
+
+    const PADDING: u16 = 5;
+    const SIDE: u16 = LOGO_SIDE + 2 * PADDING;
+    let logo_stride = usize::from(LOGO_SIDE) * 4;
+    let canvas_stride = usize::from(SIDE) * 4;
+    let left = usize::from(PADDING) * 4;
+    let mut canvas = [0; SIDE as usize * SIDE as usize * 4];
+    let rows = canvas
+        .chunks_exact_mut(canvas_stride)
+        .skip(usize::from(PADDING));
+    for (source, destination) in LOGO.chunks_exact(logo_stride).zip(rows) {
+        destination[left..left + logo_stride].copy_from_slice(source);
+    }
+    astrae_platform::window::set_application_icon(&canvas, SIDE, SIDE);
+}
+
+pub(super) fn run(
+    mode: Mode,
+    player: Option<PathBuf>,
+    zoom: Option<f32>,
+    profile: Option<&Path>,
+) -> Result<()> {
+    let event_loop = EventLoop::<Wake>::with_user_event().build()?;
     let mut app = App {
         mode,
         player,
         display: None,
         failed: None,
         zoom,
+        profile: profile.map(ProfileLog::open).transpose()?,
+        proxy: event_loop.create_proxy(),
+        next_player_poll: None,
     };
-    EventLoop::new()?.run_app(&mut app)?;
+    event_loop.run_app(&mut app)?;
     app.failed.map_or(Ok(()), Err)
 }

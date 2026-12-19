@@ -1,9 +1,14 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
+#[cfg(test)]
+use astrae_assets::authoring::Node;
 use astrae_assets::{
     Assets, DirectionalLight, Material, MaterialId, MeshId, SceneLighting,
-    authoring::{Document, Node},
+    authoring::{Document, SCENE_LIGHT_PROBE, native::Source},
 };
 use astrae_render::{Frame, RenderObject, SceneMaterials};
 use egui::Rect;
@@ -15,6 +20,8 @@ use crate::{
     selection::Target,
     selection_outline,
 };
+
+type ModelReference = (PathBuf, Option<String>);
 
 struct RenderNode {
     id: u64,
@@ -32,10 +39,16 @@ pub struct PreviewScene {
     materials: HashMap<[u32; 3], MaterialId>,
     nodes: Vec<RenderNode>,
     node_meshes: HashMap<u64, MeshId>,
+    model_paths: HashSet<PathBuf>,
+    model_refs: HashSet<ModelReference>,
+    resolved_models: HashMap<ModelReference, (PathBuf, MeshId)>,
     poses: HashMap<u64, (Mat4, bool)>,
     children: HashMap<u64, Vec<u64>>,
     pub error: Option<String>,
+    last_tab: Option<(u64, u64)>,
+    #[cfg(test)]
     last: Option<Vec<Node>>,
+    last_source: Option<Source>,
     bounds: HashMap<MeshId, (Vec3, Vec3)>,
     pub(super) lighting: Option<SceneLighting>,
 }
@@ -55,10 +68,16 @@ impl Default for PreviewScene {
             materials: HashMap::new(),
             nodes: Vec::new(),
             node_meshes: HashMap::new(),
+            model_paths: HashSet::new(),
+            model_refs: HashSet::new(),
+            resolved_models: HashMap::new(),
             poses: HashMap::new(),
             children: HashMap::new(),
             error: None,
+            last_tab: None,
+            #[cfg(test)]
             last: None,
+            last_source: None,
             bounds: HashMap::new(),
             lighting: None,
             revision: 0,
@@ -67,13 +86,84 @@ impl Default for PreviewScene {
 }
 
 impl PreviewScene {
-    pub fn sync(&mut self, doc: &Document, root: &Path, reload: bool) -> Result<()> {
+    pub fn invalidate_files(&mut self, root: &Path, files: &BTreeSet<PathBuf>) {
+        let models = self.assets.invalidate_files(files);
+        let cached_model_changed = !self.model_paths.is_disjoint(&models);
+        // A restored model can be absent from the cache. Check the current UID
+        // binding as well as the path hint kept in the document.
+        let restored_model = files
+            .iter()
+            .any(|path| astrae_assets::files::is_model(path))
+            && astrae_assets::registry::index(root).is_ok_and(|index| {
+                self.model_refs.iter().any(|(hint, uid)| {
+                    let portable = hint.to_string_lossy().replace('\\', "/");
+                    let resolved = index.resolve(&portable, uid.as_deref());
+                    files.contains(&root.join(resolved)) || files.contains(&root.join(hint))
+                })
+            });
+        let probe_changed = self.last_source.is_some()
+            && (files.contains(&root.join(SCENE_LIGHT_PROBE))
+                || self
+                    .lighting
+                    .as_ref()
+                    .and_then(|light| light.probe.as_ref())
+                    .is_some_and(|probe| files.contains(probe)));
+        if probe_changed {
+            self.materials_main.invalidate_probe();
+            self.materials_camera.invalidate_probe();
+        }
+        self.resolved_models
+            .retain(|_, (path, _)| !models.contains(path));
+        if restored_model {
+            self.resolved_models.clear();
+        }
+        if cached_model_changed || restored_model || probe_changed {
+            self.last_tab = None;
+            #[cfg(test)]
+            {
+                self.last = None;
+            }
+        }
+    }
+
+    pub fn sync_tab(&mut self, tab: &Tab, root: &Path, reload: bool) -> Result<()> {
+        let key = (tab.id, tab.scene_revision);
+        self.update_light(&tab.document);
+        if !reload && self.last_tab == Some(key) {
+            return Ok(());
+        }
+        self.rebuild(&tab.document, root, reload)?;
+        self.last_tab = Some(key);
+        Ok(())
+    }
+
+    fn update_light(&mut self, doc: &Document) {
         let DirectionalLight { direction, color } = doc.light;
         self.frame.light_direction = Vec3::from_array(direction).normalize_or_zero();
         self.frame.light_color = color.into();
-        if !reload && self.last.as_deref() == Some(doc.nodes.as_slice()) {
+    }
+
+    pub fn poses_for(&self, tab: &Tab) -> Option<&HashMap<u64, (Mat4, bool)>> {
+        (self.last_tab == Some((tab.id, tab.scene_revision))).then_some(&self.poses)
+    }
+
+    #[cfg(test)]
+    pub fn sync(&mut self, doc: &Document, root: &Path, reload: bool) -> Result<()> {
+        self.update_light(doc);
+        let same_source = match (&self.last_source, &doc.native) {
+            (Some(last), Some(source)) => last.same_revision(source),
+            (None, None) => true,
+            _ => false,
+        };
+        if !reload && same_source && self.last.as_deref() == Some(doc.nodes.as_slice()) {
             return Ok(());
         }
+        self.rebuild(doc, root, reload)?;
+        self.last = Some(doc.nodes.clone());
+        Ok(())
+    }
+
+    fn rebuild(&mut self, doc: &Document, root: &Path, reload: bool) -> Result<()> {
         let poses = doc.world_poses()?;
         if reload {
             self.assets = Assets::default();
@@ -81,37 +171,47 @@ impl PreviewScene {
             self.materials_camera = SceneMaterials::default();
             self.materials.clear();
             self.bounds.clear();
+            self.resolved_models.clear();
         }
         self.nodes.clear();
         self.node_meshes.clear();
+        self.model_paths.clear();
+        self.model_refs.clear();
         self.frame.objects.clear();
-        self.lighting = doc.scene_lighting(root);
+        self.lighting = doc.scene_lighting_with_poses(root, &poses);
         let mut errors = Vec::new();
+        let mut models = HashMap::new();
         for node in &doc.nodes {
             let (model, visible) = poses[&node.id];
             if !visible {
                 continue;
             }
-            let resolved = match &node.mesh {
-                Some(path) => {
-                    match crate::preview::scene::resolve_mesh(root, path, node.mesh_uid.as_deref())
-                    {
-                        Ok(path) => Some(path),
-                        Err(error) => {
-                            errors.push(format!("{}: {error:#}", node.name));
-                            continue;
-                        }
-                    }
-                }
-                None => None,
-            };
-            let Some(resolved) = resolved else {
+            let Some(path) = &node.mesh else {
                 continue;
             };
-            let mesh = match self.assets.load_scene_mesh(&resolved) {
-                Ok(mesh) => mesh,
+            let mesh = models
+                .entry((path.as_path(), node.mesh_uid.as_deref()))
+                .or_insert_with(|| -> Result<MeshId, String> {
+                    let reference = (path.clone(), node.mesh_uid.clone());
+                    self.model_refs.insert(reference.clone());
+                    if let Some((resolved, mesh)) = self.resolved_models.get(&reference) {
+                        self.model_paths.insert(resolved.clone());
+                        return Ok(*mesh);
+                    }
+                    let resolved = resolve_mesh(root, path, node.mesh_uid.as_deref())
+                        .map_err(|error| format!("{error:#}"))?;
+                    self.model_paths.insert(resolved.clone());
+                    let mesh = self
+                        .assets
+                        .load_scene_mesh(&resolved)
+                        .map_err(|error| format!("{error:#}"))?;
+                    self.resolved_models.insert(reference, (resolved, mesh));
+                    Ok(mesh)
+                });
+            let mesh = match mesh {
+                Ok(mesh) => *mesh,
                 Err(error) => {
-                    errors.push(format!("{}: {error:#}", node.name));
+                    errors.push(format!("{}: {error}", node.name));
                     continue;
                 }
             };
@@ -152,12 +252,11 @@ impl PreviewScene {
         }
         self.materials_main
             .prepare(&mut self.assets, &self.frame, self.lighting.is_some());
-        self.materials_camera
-            .prepare(&mut self.assets, &self.frame, self.lighting.is_some());
+        self.materials_camera.share_geometry(&self.materials_main);
         self.error = (!errors.is_empty()).then(|| errors.join("\n"));
         self.poses = poses;
         self.children = selection_outline::children(&doc.nodes);
-        self.last = Some(doc.nodes.clone());
+        self.last_source.clone_from(&doc.native);
         self.revision += 1;
         Ok(())
     }
@@ -222,13 +321,13 @@ impl PreviewScene {
                 .get(&id)
                 .and_then(|mesh| self.bounds.get(mesh).copied())
         };
-        if self.last.as_deref() == Some(tab.document.nodes.as_slice()) {
+        if let Some(poses) = self.poses_for(tab) {
             selection_outline::paint(
                 painter,
                 rect,
                 camera,
                 &tab.selection,
-                &self.poses,
+                poses,
                 &self.children,
                 mesh_bounds,
             );
@@ -326,6 +425,95 @@ fn projected_bounds(matrix: Mat4, rect: Rect, bounds: (Vec3, Vec3)) -> Option<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_transform_cancel_tab_switch_and_undo_invalidate_the_preview() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().join("assets");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("crate.glb"),
+            include_bytes!("../../../../assets/crate.glb"),
+        )
+        .unwrap();
+        let mut editor = crate::editor::Editor::new(project.path(), "astrae".into()).unwrap();
+        let tab = editor.tab();
+        tab.insert("Group".into(), None, Vec3::ZERO);
+        tab.insert("Crate".into(), Some("crate.glb".into()), Vec3::ZERO);
+        let checkpoint = tab.document.clone();
+        tab.document.nodes[1].parent = Some(tab.document.nodes[0].id);
+        tab.checkpoint(checkpoint);
+        let child = tab.document.nodes[1].id;
+        let mut scene = PreviewScene::default();
+        scene.sync_tab(tab, &root, false).unwrap();
+        let initial = scene.revision;
+        let tree = tab.tree_revision;
+
+        let before_drag = tab.document.clone();
+        tab.document.nodes[0].transform.translation = Vec3::X.to_array();
+        tab.mark_scene_changed();
+        scene.sync_tab(tab, &root, false).unwrap();
+        assert!(scene.revision > initial);
+        assert_eq!(scene.poses[&child].0.w_axis.x, 1.);
+        assert_eq!(tab.tree_revision, tree);
+
+        tab.cancel_edit(before_drag);
+        scene.sync_tab(tab, &root, false).unwrap();
+        assert_eq!(scene.poses[&child].0.w_axis.x, 0.);
+
+        let visible = tab.document.clone();
+        tab.document.nodes[0].visible = false;
+        tab.checkpoint(visible);
+        scene.sync_tab(tab, &root, false).unwrap();
+        assert!(scene.frame.objects.is_empty());
+        assert_ne!(tab.tree_revision, tree);
+        tab.undo();
+        scene.sync_tab(tab, &root, false).unwrap();
+        assert_eq!(scene.frame.objects.len(), 1);
+        tab.redo();
+        scene.sync_tab(tab, &root, false).unwrap();
+        assert!(scene.frame.objects.is_empty());
+        tab.undo();
+
+        editor.create();
+        scene.sync_tab(editor.tab(), &root, false).unwrap();
+        assert!(scene.frame.objects.is_empty());
+        editor.activate(0);
+        scene.sync_tab(editor.tab(), &root, false).unwrap();
+        assert_eq!(scene.frame.objects.len(), 1);
+    }
+
+    #[test]
+    fn unrelated_file_changes_keep_the_viewport_revision_and_cached_meshes() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let model = root.join("crate.glb");
+        std::fs::write(&model, include_bytes!("../../../../assets/crate.glb")).unwrap();
+        let mut document = Document::new("Room".into());
+        document
+            .nodes
+            .push(Node::new(1, "Crate".into(), Some("crate.glb".into())));
+        let mut scene = PreviewScene::default();
+        scene.sync(&document, &root, false).unwrap();
+        let revision = scene.revision;
+        let old_mesh = scene.node_meshes[&1];
+
+        scene.invalidate_files(&root, &BTreeSet::from([root.join("unused.png")]));
+        scene.sync(&document, &root, false).unwrap();
+        assert_eq!(scene.revision, revision);
+        assert_eq!(scene.node_meshes[&1], old_mesh);
+
+        std::fs::remove_file(&model).unwrap();
+        scene.invalidate_files(&root, &BTreeSet::from([model.clone()]));
+        scene.sync(&document, &root, false).unwrap();
+        assert!(scene.frame.objects.is_empty());
+        assert_ne!(scene.revision, revision);
+
+        std::fs::write(&model, include_bytes!("../../../../assets/crate.glb")).unwrap();
+        scene.invalidate_files(&root, &BTreeSet::from([model]));
+        scene.sync(&document, &root, false).unwrap();
+        assert_eq!(scene.frame.objects.len(), 1);
+    }
 
     #[test]
     fn preview_and_player_resolve_the_same_mesh_when_the_path_hint_is_stale() {

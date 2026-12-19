@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -60,12 +60,15 @@ pub struct Assets {
     scene_models: HashMap<MeshId, Option<model::ModelId>>,
     model_meshes: Vec<model::ModelMesh>,
     model_mesh_versions: Vec<u64>,
+    pbr_revision: u64,
     pbr_materials: Vec<model::PbrMaterial>,
     textures: Vec<model::Texture>,
+    texture_versions: Vec<u64>,
     models: Vec<model::Model>,
     model_paths: HashMap<(PathBuf, model::ModelPayload), model::ModelId>,
+    model_inputs: HashMap<PathBuf, HashSet<PathBuf>>,
     texture_paths: HashMap<(PathBuf, bool), model::TextureId>,
-    palettes: HashMap<(PathBuf, model::ModelPayload), HashMap<String, model::PbrMaterialId>>,
+    palettes: HashMap<(PathBuf, model::ModelPayload), model::MaterialPalette>,
 }
 
 impl Assets {
@@ -76,7 +79,7 @@ impl Assets {
     /// mesh/material handles). Path entries that already exist in `self` keep
     /// the existing ID to avoid duplicate loads.
     pub fn append(&mut self, mut other: Assets) -> AssetOffsets {
-        use model::{ModelId, PbrMaterialId, TextureId};
+        use model::{ModelId, TextureId};
 
         let offsets = AssetOffsets {
             mesh: self.meshes.len(),
@@ -86,6 +89,12 @@ impl Assets {
             texture: self.textures.len(),
             model: self.models.len(),
         };
+        if !other.model_meshes.is_empty()
+            || !other.pbr_materials.is_empty()
+            || !other.textures.is_empty()
+        {
+            self.pbr_revision = self.pbr_revision.wrapping_add(1);
+        }
 
         for material in &mut other.pbr_materials {
             for texture in [
@@ -116,6 +125,7 @@ impl Assets {
             .append(&mut other.model_mesh_versions);
         self.pbr_materials.append(&mut other.pbr_materials);
         self.textures.append(&mut other.textures);
+        self.texture_versions.append(&mut other.texture_versions);
         self.models.append(&mut other.models);
 
         for (path, (id, color)) in other.mesh_paths {
@@ -139,24 +149,55 @@ impl Assets {
                 .entry(path)
                 .or_insert(ModelId(id.0 + offsets.model));
         }
+        for (path, inputs) in other.model_inputs {
+            self.model_inputs.entry(path).or_default().extend(inputs);
+        }
         for (key, id) in other.texture_paths {
             self.texture_paths
                 .entry(key)
                 .or_insert(TextureId(id.0 + offsets.texture));
         }
-        for (path, palette) in other.palettes {
-            self.palettes.entry(path).or_insert_with(|| {
-                palette
-                    .into_iter()
-                    .map(|(name, id)| (name, PbrMaterialId(id.0 + offsets.pbr_material)))
-                    .collect()
-            });
+        for (path, mut palette) in other.palettes {
+            for entry in palette.values_mut() {
+                entry.material.0 += offsets.pbr_material;
+            }
+            self.palettes.entry(path).or_insert(palette);
         }
         offsets
     }
 
+    /// Drop lookup entries for the changed inputs and the models that read them.
+    /// Existing handles stay valid so unchanged geometry can stay on the GPU.
+    pub fn invalidate_files(&mut self, files: &BTreeSet<PathBuf>) -> HashSet<PathBuf> {
+        let mut models = HashSet::new();
+        self.model_inputs.retain(|model, inputs| {
+            let affected = files.contains(model) || inputs.iter().any(|path| files.contains(path));
+            if affected {
+                models.insert(model.clone());
+            }
+            !affected
+        });
+        self.model_paths
+            .retain(|(path, _), _| !models.contains(path));
+        self.mesh_paths.retain(|path, _| !models.contains(path));
+        self.material_paths.retain(|path, _| !files.contains(path));
+        self.texture_paths
+            .retain(|(path, _), _| !files.contains(path));
+        self.palettes.retain(|(path, _), palette| {
+            !files.contains(path)
+                && palette
+                    .values()
+                    .all(|entry| entry.inputs.iter().all(|path| !files.contains(path)))
+        });
+        models
+    }
+
     pub fn mesh(&self, id: MeshId) -> &Mesh {
         &self.meshes[id.0]
+    }
+
+    pub fn pbr_revision(&self) -> u64 {
+        self.pbr_revision
     }
 
     pub fn material(&self, id: MaterialId) -> &Material {
@@ -439,6 +480,33 @@ struct ObjectDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updating_texture_pixels_keeps_existing_handles_after_append() {
+        let mut original = Assets::default();
+        let mut incoming = Assets::default();
+        let texture = model::Texture {
+            label: "dynamic texture".into(),
+            width: 1,
+            height: 1,
+            rgba: vec![0, 0, 0, 255],
+            srgb: true,
+        };
+        let existing = original.add_texture(texture.clone());
+        let updated = incoming.add_texture(texture);
+        assert!(incoming.update_texture_pixels(updated, vec![255, 0, 0, 255]));
+        let offsets = original.append(incoming);
+        let updated = model::TextureId(updated.0 + offsets.texture);
+        let revision = original.pbr_revision();
+        assert!(!original.update_texture_pixels(updated, vec![0]));
+        assert_eq!(original.pbr_revision(), revision);
+        assert_eq!(original.texture_version(updated), 1);
+        assert!(original.update_texture_pixels(updated, vec![0, 0, 255, 255]));
+        assert_eq!(original.texture_ids().len(), 2);
+        assert_eq!(original.texture_version(updated), 2);
+        assert_eq!(original.texture(updated).rgba, [0, 0, 255, 255]);
+        assert_eq!(original.texture(existing).rgba, [0, 0, 0, 255]);
+    }
 
     fn example() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scene.json")

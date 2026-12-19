@@ -40,7 +40,7 @@ pub fn paint_orbital(ui: &egui::Ui, rect: Rect) {
     let time = ui.input(|input| input.time as f32);
     ui.painter_at(rect)
         .add(Callback::new_paint_callback(rect, Orbital { rect, time }));
-    ui.ctx().request_repaint();
+    super::request_ambient_frame(ui.ctx());
 }
 
 impl CallbackTrait for Orbital {

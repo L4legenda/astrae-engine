@@ -1,4 +1,5 @@
 mod buffers;
+mod environment;
 mod gpu;
 mod measurement;
 pub mod pbr;
@@ -6,10 +7,16 @@ mod post;
 mod prepare;
 mod renderer;
 mod scene_materials;
+mod smaa;
+mod taa;
 
+pub use environment::{EnvironmentCube, EnvironmentMaps};
 pub use gpu::{Gpu, platform_instance, vulkan_instance};
 pub use measurement::{Capture, Timestamps};
-pub use pbr::{Indent, Light, LightKind, PbrFrame, PbrObject, PbrRenderer, PostProcess, Tonemap};
+pub use pbr::{
+    AntiAliasing, ContactShadows, Indent, Light, LightKind, MotionId, PaperMotion, PbrFrame,
+    PbrObject, PbrRenderer, PostProcess, Tonemap,
+};
 pub use prepare::{Frame, FrameStats, RenderObject, RenderOptions};
 pub use renderer::{EditorShading, Renderer};
 

@@ -7,6 +7,7 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 astrae-assets.workspace = true
+astrae-clinic.workspace = true
 astrae-ecs.workspace = true
 astrae-render.workspace = true
 astrae-platform.workspace = true

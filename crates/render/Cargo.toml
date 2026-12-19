@@ -10,4 +10,8 @@ astrae-assets.workspace = true
 bytemuck.workspace = true
 glam.workspace = true
 half = "2"
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 wgpu.workspace = true
+
+[dev-dependencies]
+pollster = "0.4"

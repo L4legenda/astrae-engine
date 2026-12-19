@@ -142,3 +142,10 @@ impl Backdrop {
         pass.draw(0..3, 0..1);
     }
 }
+
+/// Keep decorative effects moving when the window otherwise has no work.
+pub fn request_ambient_frame(ctx: &egui::Context) {
+    // egui subtracts its predicted frame interval from delayed requests.
+    let predicted = ctx.input(|input| input.predicted_dt);
+    ctx.request_repaint_after(std::time::Duration::from_secs_f32(1. / 30. + predicted));
+}

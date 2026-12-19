@@ -1,17 +1,23 @@
 //! File-manager deletion state: deferred trash removal, Ctrl+Z restore and the
 //! state needed by the black-hole/blocked effects.
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
 };
 
 use anyhow::{Context, Result, ensure};
-use egui::{Color32, ColorImage, Rect};
+use astrae_assets::registry::{self, Changes};
+use egui::{Color32, ColorImage, Context as EguiContext, Rect};
 
 use crate::files::{
     transfer,
     trash::{self, TrashedFile},
 };
+use crate::project_manifest::{CatalogItem, Manifest};
 
 use super::Editor;
 
@@ -25,7 +31,9 @@ pub(crate) struct DeletedFile {
 }
 
 pub(crate) enum PendingStage {
-    Waiting { frames: u8 },
+    Waiting {
+        frames: u8,
+    },
     CaptureRequested,
     Animating {
         started: Option<f64>,
@@ -61,6 +69,20 @@ pub(crate) struct BrowserDeletion {
     pub restoring: Option<RestoreAnimation>,
     pub history: Vec<DeletedFile>,
     next_id: u64,
+    index_update: Option<TrashIndexUpdate>,
+    restore_queued: bool,
+}
+
+struct TrashIndexUpdate {
+    path: PathBuf,
+    revision: u64,
+    message: String,
+    result: Receiver<TrashIndexResult>,
+}
+
+struct TrashIndexResult {
+    scan: Result<Changes>,
+    manifest: Result<Option<(String, Vec<CatalogItem>)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +119,15 @@ impl BrowserDeletion {
         self.pending.is_some() || self.restoring.is_some()
     }
 
+    pub(crate) fn needs_frame(&self) -> bool {
+        self.blocked.is_some()
+            || self.restoring.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !matches!(pending.stage, PendingStage::CaptureRequested))
+    }
+
     pub(crate) fn capture_request(&self) -> Option<CaptureRequest> {
         let pending = self.pending.as_ref()?;
         if !matches!(pending.stage, PendingStage::CaptureRequested) {
@@ -114,7 +145,9 @@ impl BrowserDeletion {
         {
             return Some(&pending.path);
         }
-        self.restoring.as_ref().map(|restoring| restoring.path.as_path())
+        self.restoring
+            .as_ref()
+            .map(|restoring| restoring.path.as_path())
     }
 
     pub(crate) fn tracked_paths(&self) -> Vec<PathBuf> {
@@ -132,12 +165,14 @@ impl BrowserDeletion {
     }
 
     pub(crate) fn note_card_rects(&mut self, rects: &[(PathBuf, Rect)]) {
+        if let Some(pending) = &mut self.pending
+            && matches!(pending.stage, PendingStage::Waiting { .. })
+        {
+            pending.rect = rects
+                .iter()
+                .find_map(|(path, rect)| (pending.path == *path).then_some(*rect));
+        }
         for (path, rect) in rects {
-            if let Some(pending) = &mut self.pending
-                && pending.path == *path
-            {
-                pending.rect = Some(*rect);
-            }
             if let Some(blocked) = &mut self.blocked
                 && blocked.path == *path
             {
@@ -219,7 +254,12 @@ impl Editor {
                 .as_ref()
                 .is_some_and(|blocked| blocked.path == path);
             let rect = same_path
-                .then(|| self.deletion.blocked.as_ref().and_then(|blocked| blocked.rect))
+                .then(|| {
+                    self.deletion
+                        .blocked
+                        .as_ref()
+                        .and_then(|blocked| blocked.rect)
+                })
                 .flatten();
             self.deletion.blocked = Some(BlockedDelete {
                 path: path.to_owned(),
@@ -249,14 +289,18 @@ impl Editor {
         Ok(())
     }
 
-    pub(crate) fn advance_browser_deletion(&mut self, now: f64) {
+    pub(crate) fn advance_browser_deletion(&mut self, now: f64, wake: &EguiContext) {
         let mut finish_delete = None;
+        let mut missing_card = None;
         if let Some(pending) = self.deletion.pending.as_mut() {
             match &mut pending.stage {
-                PendingStage::Waiting { frames } if pending.rect.is_some() => {
+                PendingStage::Waiting { frames } => {
                     *frames = frames.saturating_sub(1);
-                    if *frames == 0 {
+                    if *frames == 0 && self.deletion.index_update.is_none() {
                         pending.stage = PendingStage::CaptureRequested;
+                        if pending.rect.is_none() {
+                            missing_card = Some(pending.id);
+                        }
                     }
                 }
                 PendingStage::Animating { started, .. } => {
@@ -265,18 +309,20 @@ impl Editor {
                         finish_delete = Some(pending.path.clone());
                     }
                 }
-                _ => {}
+                PendingStage::CaptureRequested => {}
             }
+        }
+        if let Some(id) = missing_card {
+            self.receive_browser_snapshot(id, None);
         }
         if let Some(path) = finish_delete {
             self.deletion.pending = None;
-            self.browser.selected = None;
-            let message = format!(
-                "Удалён файл · {} · Ctrl+Z — восстановить",
-                path.display()
-            );
-            let scan = self.scanner.run(None).map(drop);
-            self.refresh_status(&message, scan, None);
+            if self.browser.selected.as_ref() == Some(&path) {
+                self.browser.selected = None;
+            }
+            let message = format!("Удалён файл · {} · Ctrl+Z — восстановить", path.display());
+            let lock = transfer::Lock::idle(&self.root);
+            self.refresh_trash_change(path, None, message, lock, wake);
         }
         let blocked_done = self
             .deletion
@@ -331,10 +377,7 @@ impl Editor {
                     };
                 }
                 self.deletion.history.push(DeletedFile { file, snapshot });
-                self.status = format!(
-                    "Удалён файл · {} · Ctrl+Z — восстановить",
-                    path.display()
-                );
+                self.status = format!("Удалён файл · {} · Ctrl+Z — восстановить", path.display());
             }
             Err(error) => {
                 self.deletion.pending = None;
@@ -343,7 +386,11 @@ impl Editor {
         }
     }
 
-    pub fn restore_last_deleted_file(&mut self) -> Result<()> {
+    pub fn restore_last_deleted_file(&mut self, wake: &EguiContext) -> Result<()> {
+        if self.deletion.index_update.is_some() {
+            self.deletion.restore_queued = true;
+            return Ok(());
+        }
         let Some(last) = self.deletion.history.last() else {
             return Ok(());
         };
@@ -351,18 +398,19 @@ impl Editor {
         let snapshot = last.snapshot.clone();
         // Restoring may interrupt an in-flight deletion animation. The file,
         // when it was already moved to trash, is the latest history entry.
+        let lock = transfer::Lock::idle(&self.root)?;
+        trash::restore(&self.root, &last.file)
+            .with_context(|| format!("Не удалось восстановить файл · {}", original.display()))?;
         self.deletion.pending = None;
         self.deletion.restoring = None;
-        {
-            let _lock = transfer::Lock::idle(&self.root)?;
-            trash::restore(&self.root, &last.file).with_context(|| {
-                format!("Не удалось восстановить файл · {}", original.display())
-            })?;
-        }
         self.deletion.history.pop();
         let message = format!("Восстановлен файл · {}", original.display());
-        let scan = self.scanner.run(None).map(drop);
-        self.refresh_status(&message, scan, None);
+        let bytes = self
+            .root
+            .join(&original)
+            .metadata()
+            .map_or(0, |meta| meta.len());
+        self.refresh_trash_change(original.clone(), Some(bytes), message, Ok(lock), wake);
         let parent = original.parent().unwrap_or(Path::new("")).to_owned();
         if self.browser.folder != parent {
             self.browser.enter(parent);
@@ -378,10 +426,120 @@ impl Editor {
         });
         Ok(())
     }
+
+    fn refresh_trash_change(
+        &mut self,
+        path: PathBuf,
+        bytes: Option<u64>,
+        message: String,
+        lock: Result<transfer::Lock>,
+        wake: &EguiContext,
+    ) {
+        self.browser.update_file(path.clone(), bytes);
+        self.status.clone_from(&message);
+        let (finished, result) = mpsc::channel();
+        let scanner = self.scanner.clone();
+        let root = self.root.clone();
+        let manifest_path = self.manifest_path.clone();
+        let entries = self.browser.entries.clone();
+        let scope = BTreeSet::from([path.clone()]);
+        let wake = wake.clone();
+        std::thread::spawn(move || {
+            let update = match lock {
+                Ok(_lock) => {
+                    let scan = scanner.lock().unwrap().run(Some(&scope));
+                    let manifest = (|| {
+                        let index = scan.is_ok().then(|| registry::index(&root)).transpose()?;
+                        let manifest = Manifest::sync(
+                            &manifest_path,
+                            &root,
+                            &entries,
+                            None,
+                            index.as_deref(),
+                        )?;
+                        let catalog = manifest.available_catalog(index.as_deref(), &entries);
+                        Ok(Some((manifest.title, catalog)))
+                    })();
+                    TrashIndexResult { scan, manifest }
+                }
+                Err(error) => TrashIndexResult {
+                    scan: Err(error),
+                    manifest: Ok(None),
+                },
+            };
+            let _ = finished.send(update);
+            wake.request_repaint();
+        });
+        self.deletion.index_update = Some(TrashIndexUpdate {
+            path,
+            revision: self.browser.revision,
+            message,
+            result,
+        });
+    }
+
+    pub(crate) fn poll_trash_update(&mut self, wake: &EguiContext) {
+        let Some(update) = &self.deletion.index_update else {
+            return;
+        };
+        let result = match update.result.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => TrashIndexResult {
+                scan: Err(anyhow::anyhow!(
+                    "Фоновое обновление завершилось без результата"
+                )),
+                manifest: Ok(None),
+            },
+        };
+        self.apply_trash_update(result, wake);
+    }
+
+    fn apply_trash_update(&mut self, result: TrashIndexResult, wake: &EguiContext) {
+        let update = self.deletion.index_update.take().unwrap();
+        self.changed_files.insert(self.root.join(&update.path));
+        let scan = result.scan.map(|changes| {
+            self.changed_files
+                .extend(changes.modified.iter().map(|path| self.root.join(path)));
+            for (old, new) in changes.moves {
+                self.changed_files
+                    .extend([self.root.join(old), self.root.join(new)]);
+            }
+        });
+        let manifest = result.manifest.map(|project| {
+            if let Some((title, catalog)) = project
+                && self.browser.revision == update.revision
+            {
+                self.project = title;
+                self.browser.replace_catalog(catalog);
+            }
+        });
+        if self.status == update.message || scan.is_err() || manifest.is_err() {
+            self.report_asset_update(&update.message, scan, manifest);
+        }
+        if std::mem::take(&mut self.deletion.restore_queued) {
+            let restore = self.restore_last_deleted_file(wake);
+            self.report(restore);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_trash_update(&mut self, wake: &EguiContext) {
+        while let Some(update) = &self.deletion.index_update {
+            let result = update
+                .result
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            self.apply_trash_update(result, wake);
+        }
+    }
 }
 
 impl Drop for Editor {
     fn drop(&mut self) {
+        if let Some(update) = self.deletion.index_update.take() {
+            let _ = update.result.recv();
+        }
         if let Err(error) = trash::empty(&self.root) {
             eprintln!("Не удалось очистить корзину при выходе: {error}");
         }

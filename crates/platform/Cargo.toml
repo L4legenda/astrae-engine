@@ -12,4 +12,6 @@ wgpu.workspace = true
 winit = "0.30"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.2.2", default-features = false, features = ["NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-quartz-core", "std"] }
+objc2 = "0.5.3"
+objc2-app-kit = { version = "0.2.2", default-features = false, features = ["NSApplication", "NSBitmapImageRep", "NSGraphics", "NSImage", "NSImageRep", "NSResponder", "NSScreen", "NSView", "NSWindow", "objc2-quartz-core", "std"] }
+objc2-foundation = { version = "0.2.2", default-features = false, features = ["NSGeometry", "std"] }

@@ -80,7 +80,7 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor) {
     );
 
     let notice_right = if let Some(tab) = editor.active_scene() {
-        let (state, color) = if tab.dirty() {
+        let (state, color) = if tab.dirty_for_display() {
             ("Изменено", AMBER)
         } else {
             ("Сохранено", OK)

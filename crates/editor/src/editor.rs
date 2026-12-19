@@ -7,6 +7,7 @@ mod tab;
 use std::{
     collections::{BTreeSet, VecDeque},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -90,20 +91,21 @@ pub struct Editor {
     pub status: String,
     pub exit: bool,
     pub assets_changed: bool,
+    pub changed_files: BTreeSet<PathBuf>,
     pub dragged_model: Option<PathBuf>,
     play: Option<PreviewProcess>,
-    player: PathBuf,
-    scanner: Scanner,
+    player: Option<PathBuf>,
+    scanner: Arc<Mutex<Scanner>>,
     pub(crate) deletion: BrowserDeletion,
 }
 
 impl Editor {
     #[cfg(test)]
     pub fn new(path: &Path, player: PathBuf) -> Result<Self> {
-        Self::for_project(&Project::open(path)?, player)
+        Self::for_project(&Project::open(path)?, Some(player))
     }
 
-    pub fn for_project(project: &Project, player: PathBuf) -> Result<Self> {
+    pub fn for_project(project: &Project, player: Option<PathBuf>) -> Result<Self> {
         let root = project.asset_root.clone();
         let lock = transfer::Lock::acquire(&root)?;
         let recovery = lock.recover()?;
@@ -136,11 +138,11 @@ impl Editor {
         };
         let status = match opened {
             Ok(catalog) => {
-                browser.catalog = catalog;
+                browser.replace_catalog(catalog);
                 String::new()
             }
             Err(error) => {
-                browser.catalog = project.manifest.available_catalog(None, &browser.entries);
+                browser.replace_catalog(project.manifest.available_catalog(None, &browser.entries));
                 format!("Не удалось обновить сведения о ресурсах проекта: {error:#}")
             }
         };
@@ -158,10 +160,11 @@ impl Editor {
             status,
             exit: false,
             assets_changed: false,
+            changed_files: BTreeSet::new(),
             dragged_model: None,
             play: None,
             player,
-            scanner,
+            scanner: Arc::new(Mutex::new(scanner)),
             deletion: BrowserDeletion::default(),
         };
         editor.create();
@@ -420,7 +423,7 @@ impl Editor {
         )?;
         let scope = BTreeSet::from([path.clone()]);
         tab.mark_saved(path, source, revision);
-        let scan = self.scanner.run(Some(&scope));
+        let scan = self.scanner.lock().unwrap().run(Some(&scope));
         self.refresh_status("Сцена сохранена", scan.map(drop), None);
         Ok(())
     }
@@ -428,11 +431,11 @@ impl Editor {
     pub fn refresh(&mut self) -> Result<()> {
         let lock = transfer::Lock::acquire(&self.root)?;
         if let Some(paths) = lock.recover()? {
-            scan_transfer(&mut self.scanner, &paths.old, &paths.new)?;
+            scan_transfer(&mut self.scanner.lock().unwrap(), &paths.old, &paths.new)?;
             self.refresh_browser(Some((&paths.old, &paths.new)), true)?;
             lock.finish()?;
         } else {
-            self.scanner.run(None)?;
+            self.scanner.lock().unwrap().run(None)?;
             self.refresh_browser(None, true)?;
         }
         Ok(())
@@ -442,6 +445,10 @@ impl Editor {
         self.browser.entries = files::scan(&self.root)?;
         self.browser.revision = self.browser.revision.wrapping_add(1);
         self.assets_changed = true;
+        self.sync_manifest(moved, indexed)
+    }
+
+    fn sync_manifest(&mut self, moved: Option<(&Path, &Path)>, indexed: bool) -> Result<()> {
         let index = indexed.then(|| registry::index(&self.root)).transpose()?;
         let manifest = Manifest::sync(
             &self.manifest_path,
@@ -451,14 +458,15 @@ impl Editor {
             index.as_deref(),
         )?;
         self.project.clone_from(&manifest.title);
-        self.browser.catalog = manifest.available_catalog(index.as_deref(), &self.browser.entries);
+        self.browser
+            .replace_catalog(manifest.available_catalog(index.as_deref(), &self.browser.entries));
         Ok(())
     }
 
     pub fn move_file(&mut self, old: &Path, new: &Path) -> Result<()> {
         let lock = transfer::Lock::acquire(&self.root)?;
         lock.execute(old, new)?;
-        let scan = scan_transfer(&mut self.scanner, old, new);
+        let scan = scan_transfer(&mut self.scanner.lock().unwrap(), old, new);
         for tab in &mut self.tabs {
             tab.remap_assets(old, new);
             tab.revision = tab
@@ -484,13 +492,17 @@ impl Editor {
     }
 
     fn refresh_after_change(&mut self, message: &str) {
-        let scan = self.scanner.run(None);
+        let scan = self.scanner.lock().unwrap().run(None);
         self.refresh_status(message, scan.map(drop), None);
     }
 
     fn refresh_status(&mut self, message: &str, scan: Result<()>, moved: Option<(&Path, &Path)>) {
         self.assets_changed = true;
         let browser = self.refresh_browser(moved, scan.is_ok());
+        self.report_asset_update(message, scan, browser);
+    }
+
+    fn report_asset_update(&mut self, message: &str, scan: Result<()>, browser: Result<()>) {
         let mut status = message.to_owned();
         if let Err(error) = scan {
             status.push_str(&format!(". Ошибка обновления реестра ресурсов: {error:#}"));
@@ -544,7 +556,11 @@ impl Editor {
             let process = {
                 let tab = self.active_scene().context("Сцена не открыта")?;
                 let scene = self.play_scene_path(tab);
-                PreviewProcess::start(&self.player, &self.root, &tab.document, scene.as_deref())?
+                let player = match &self.player {
+                    Some(player) => player.clone(),
+                    None => crate::launch::default_player()?,
+                };
+                PreviewProcess::start(&player, &self.root, &tab.document, scene.as_deref())?
             };
             self.play = Some(process);
         }

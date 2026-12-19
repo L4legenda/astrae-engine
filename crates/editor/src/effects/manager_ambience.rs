@@ -62,7 +62,7 @@ pub fn paint_manager_ambience(ui: &Ui, rect: Rect, modal_open: bool) {
         rect,
         Ambience { rect, time, cursor },
     ));
-    ui.ctx().request_repaint();
+    super::request_ambient_frame(ui.ctx());
 }
 
 impl CallbackTrait for Ambience {
