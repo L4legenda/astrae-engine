@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/ecs",
+    "crates/clock",
+    "crates/physics",
     "crates/assets",
     "crates/audio",
     "crates/render",
@@ -12,7 +14,6 @@ members = [
     "crates/dialogue",
     "crates/navigation",
     "crates/level",
-    "crates/physics",
 ]
 default-members = ["crates/app"]
 resolver = "3"
@@ -24,6 +25,9 @@ rust-version = "1.97.1"
 
 [workspace.dependencies]
 astrae = { path = "crates/app" }
+astrae-clock = { path = "crates/clock" }
+astrae-physics = { path = "crates/physics" }
+rapier3d = "0.36.1"
 astrae-ecs = { path = "crates/ecs" }
 astrae-assets = { path = "crates/assets" }
 astrae-render = { path = "crates/render" }

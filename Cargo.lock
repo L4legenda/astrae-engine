@@ -177,7 +177,9 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "astrae-assets",
+ "astrae-clock",
  "astrae-ecs",
+ "astrae-physics",
  "astrae-platform",
  "astrae-render",
  "glam 0.30.10",
@@ -216,6 +218,10 @@ dependencies = [
  "anyhow",
  "rodio",
 ]
+
+[[package]]
+name = "astrae-clock"
+version = "0.2.0"
 
 [[package]]
 name = "astrae-dialogue"
@@ -294,8 +300,15 @@ dependencies = [
 name = "astrae-physics"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
+ "astrae-assets",
+ "astrae-clock",
+ "astrae-ecs",
+ "bytemuck",
  "glam 0.30.10",
+ "pollster",
  "rapier3d",
+ "wgpu",
 ]
 
 [[package]]

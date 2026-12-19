@@ -15,6 +15,7 @@ use crate::injection::{CAPACITY, Injection, PLUNGER_TRAVEL};
 use crate::injection_physics::{
     KitPhysics, NEEDLE_OFFSET, NEEDLE_STRETCH, PORT_Y, Part, TIP_Y, syringe_start, vial_start,
 };
+use crate::interaction_outline::HoverFade;
 use crate::navigation::{ObstacleKind, OfficeNav, ray_box};
 use crate::paper::{self, PaperAction, PaperContent, PaperFonts, PaperRow};
 use crate::pill_physics::{BoxPick, PillPhysics};
@@ -1012,8 +1013,6 @@ pub enum Hover {
     Clipboard,
 }
 
-pub const HOVER_GLOW: [f32; 4] = [0.11, 0.62, 0.48, 0.75];
-
 #[derive(Clone, Copy)]
 struct PillDrag {
     start_mouse: Vec2,
@@ -1084,6 +1083,8 @@ pub struct Office {
     pub level: Level,
     pub door_highlight: crate::interaction_outline::DoorHighlight,
     pub workstation_outlines: [Option<crate::scene::SceneObject>; 2],
+    pub workstation_fade: HoverFade,
+    pub book_fade: HoverFade,
     pub player: Character,
     pub seated: bool,
     walk: OfficeWalk,
@@ -1109,6 +1110,7 @@ pub struct Office {
     kit_drag: Option<KitDrag>,
     plunger_drag: Option<PlungerDrag>,
     pub props: Vec<ModelProp>,
+    prop_fades: Vec<HoverFade>,
     pub book_prop: Option<ModelProp>,
     book_clicked: bool,
     kit_clicked: bool,
@@ -1137,6 +1139,8 @@ impl Office {
             nav: OfficeNav::from_edits(&level.edits),
             level,
             workstation_outlines: [None; 2],
+            workstation_fade: HoverFade::default(),
+            book_fade: HoverFade::default(),
             door_highlight: Default::default(),
             player,
             seated: false,
@@ -1159,6 +1163,7 @@ impl Office {
             plunger_drag: None,
             pill_physics: None,
             props: Vec::new(),
+            prop_fades: Vec::new(),
             book_prop: None,
             book_clicked: false,
             kit_clicked: false,
@@ -1243,6 +1248,8 @@ impl Office {
         )?;
         rack.prepare_outlines(assets);
         self.props.push(rack);
+        self.prop_fades
+            .resize(self.props.len(), HoverFade::default());
         // Keep the solid FBX closed book on the desk while not reading. Thin
         // layered sheets would shimmer at a distance and consume a morph update.
         if let Some(&transform) = self.level.named.get("Book") {
@@ -1586,12 +1593,22 @@ impl Office {
         }
     }
 
-    fn update_hover(&mut self, input: &crate::game::Input, dialogue_busy: bool, assets: &Assets) {
+    fn update_hover(
+        &mut self,
+        dt: f32,
+        input: &crate::game::Input,
+        dialogue_busy: bool,
+        assets: &Assets,
+    ) {
         self.hovered = if self.controls_locked(dialogue_busy) {
             Hover::None
         } else {
             self.hover_target(input, assets)
         };
+        self.workstation_fade
+            .update(matches!(self.hovered, Hover::Chair | Hover::Desk), dt);
+        self.book_fade.update(self.hovered == Hover::Book, dt);
+        self.door_highlight.update(self.hovered == Hover::Door, dt);
         for (index, prop) in self.props.iter_mut().enumerate() {
             let lit = matches!(
                 (self.hovered, index),
@@ -1600,7 +1617,10 @@ impl Office {
                     | (Hover::Clipboard, CLIPBOARD_PROP)
                     | (Hover::RobeRack, 4)
             );
-            prop.glow = if lit { HOVER_GLOW } else { [0.0; 4] };
+            let fade = &mut self.prop_fades[index];
+            fade.update(lit, dt);
+            prop.glow = fade.rim();
+            prop.outline_color = fade.outline();
         }
     }
 
@@ -1747,9 +1767,7 @@ impl Office {
             self.dismiss_patient_if_standing();
         }
         self.update_clipboard();
-        self.update_hover(input, dialogue_busy, assets);
-        self.door_highlight
-            .update(matches!(self.hovered, Hover::Door), dt);
+        self.update_hover(dt, input, dialogue_busy, assets);
         if !self.controls_locked(dialogue_busy) {
             self.handle_pointer(input, assets);
         }

@@ -807,16 +807,14 @@ mod tests {
     }
 
     #[test]
-    fn hud_and_tool_panels_only_capture_their_interactive_area() {
+    fn only_the_examination_sidebar_captures_pointer_input() {
         use egui::{Event, Pos2, Rect};
         let root = crate::test_assets_root();
         let context = egui::Context::default();
         crate::ui::setup_fonts(&context, &root);
         let mut examination = crate::examination::Examination::new();
-        let mut injection = crate::injection::Injection::new();
         let mut hud = crate::hud::HudState::new(root.clone());
-        injection.open();
-        let mut draw = |point: Pos2, filling: bool| {
+        let mut draw = |point: Pos2| {
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0))),
                 events: vec![Event::PointerMoved(point)],
@@ -825,32 +823,15 @@ mod tests {
             let _ = context.run_ui(input, |ui| {
                 hud.update(1.0 / 60.0, 20, 5000, false);
                 hud.show(ui.ctx(), false, 3);
-                if filling {
-                    injection.show(ui.ctx(), None);
-                } else {
-                    examination.show(ui.ctx(), &root, true);
-                }
+                examination.show(ui.ctx(), &root, true);
             });
             context.egui_wants_pointer_input()
         };
         let center = Pos2::new(640.0, 360.0);
-        for filling in [false, true] {
-            draw(center, filling);
-            assert!(
-                !draw(center, filling),
-                "3D controls blocked, filling={filling}"
-            );
-            let panel = if filling {
-                Pos2::new(640.0, 620.0)
-            } else {
-                Pos2::new(1240.0, 360.0)
-            };
-            assert!(
-                draw(panel, filling),
-                "interactive panel should own its clicks"
-            );
-            assert!(!draw(center, filling));
-        }
+        draw(center);
+        assert!(!draw(center));
+        assert!(draw(Pos2::new(1240.0, 360.0)));
+        assert!(!draw(center));
     }
 
     #[test]

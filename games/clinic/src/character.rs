@@ -938,6 +938,9 @@ fn normalized_walk_speed(speed: f32) -> f32 {
 }
 
 #[cfg(test)]
+mod garment_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

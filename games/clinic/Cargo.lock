@@ -227,6 +227,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "astrae-clock"
+version = "0.2.0"
+
+[[package]]
 name = "astrae-dialogue"
 version = "0.2.0"
 dependencies = [
@@ -236,6 +240,10 @@ dependencies = [
  "serde_json",
  "tempfile",
 ]
+
+[[package]]
+name = "astrae-ecs"
+version = "0.2.0"
 
 [[package]]
 name = "astrae-level"
@@ -261,6 +269,10 @@ dependencies = [
 name = "astrae-physics"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
+ "astrae-assets",
+ "astrae-clock",
+ "astrae-ecs",
  "glam 0.30.10",
  "rapier3d",
 ]

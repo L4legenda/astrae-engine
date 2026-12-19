@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 use glam::{Mat3, Mat4, Vec3};
 
-use super::{Assets, ModelMesh, ModelMeshId};
+use super::{Assets, ModelMesh, ModelMeshId, ModelVertex};
 
 /// Local axis-aligned bounds, including the current joint pose when supplied.
 #[derive(Clone, Copy, Debug)]
@@ -86,6 +86,31 @@ impl StoredMesh {
 }
 
 impl Assets {
+    /// Edit a dynamic mesh without reallocating its topology or vertex storage.
+    /// Invalidate both CPU culling bounds and the renderer's cached buffers.
+    pub fn edit_model_vertices(
+        &mut self,
+        id: ModelMeshId,
+        edit: impl FnOnce(&mut [ModelVertex]),
+    ) -> bool {
+        let Some(slot) = self.model_meshes.get_mut(id.0) else {
+            return false;
+        };
+        edit(&mut slot.mesh.vertices);
+        let mut radius_squared = 0.0_f32;
+        slot.rest = MeshBounds::EMPTY;
+        for vertex in &slot.mesh.vertices {
+            let point = Vec3::from(vertex.position);
+            slot.rest.include(point);
+            radius_squared = radius_squared.max(point.length_squared());
+        }
+        slot.mesh.radius = radius_squared.sqrt();
+        slot.joints.take();
+        slot.version = slot.version.wrapping_add(1);
+        self.pbr_revision = self.pbr_revision.wrapping_add(1);
+        true
+    }
+
     /// Query the same conservative bounds for picking, camera and shadow culling.
     /// Missing or invalid palettes disable culling instead of hiding geometry.
     pub fn model_mesh_bounds(

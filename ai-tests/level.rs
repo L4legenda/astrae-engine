@@ -62,6 +62,9 @@ fn editor_components_and_parent_visibility_reach_both_level_formats() {
 #[test]
 fn bevy_photometric_units_match_the_level_renderer() {
     assert!((imported_intensity(17_684.) - 17.684).abs() < 0.001);
-    assert!((imported_exposure(5.65).exp2() - 1.15).abs() < 0.0001);
-    assert!((imported_exposure(6.65).exp2() - 0.575).abs() < 0.0001);
+    // The editor and the level renderer use EV100 6 as their neutral point.
+    assert_eq!(imported_exposure(6.0), 0.0);
+    let exposure = imported_exposure(5.65).exp2();
+    assert!((exposure - 0.35_f32.exp2()).abs() < 0.0001);
+    assert!((imported_exposure(6.65).exp2() - exposure * 0.5).abs() < 0.0001);
 }

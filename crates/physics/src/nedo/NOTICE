@@ -1,0 +1,6 @@
+weights.bin contains the pretrained Neural Deformable Optimizer parameters
+by Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin and Anka He Chen (2026).
+Source: https://github.com/zhojyu/nedo/blob/7fdfb8c074c44d8257089f992e37cb431ed58933/checkpoints/2026-12-05.pt
+License: Apache License 2.0 (see LICENSE).
+Changes: extracted the 24 FP32 tensors, transposed linear weights and removed
+archive metadata. Reproduce with python3 pack.py /path/to/2026-12-05.pt.

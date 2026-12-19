@@ -328,4 +328,8 @@ pub fn style(ctx: &egui::Context) {
     style.spacing.button_padding = egui::vec2(4., 1.);
     style.spacing.item_spacing = egui::vec2(6., 6.);
     ctx.set_global_style(style);
+
+    // Filtering lists and folding the scene tree can put a different item in the same rect.
+    #[cfg(debug_assertions)]
+    ctx.all_styles_mut(|style| style.debug.warn_if_rect_changes_id = false);
 }

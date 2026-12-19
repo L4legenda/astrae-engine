@@ -728,6 +728,7 @@ impl ModelProp {
                     .map(|&(node, mesh, material)| {
                         PbrObject::new(mesh, material, self.node_world_transform(node))
                             .with_glow(self.outline_color)
+                            .with_opacity(self.opacity)
                             .as_outline()
                     }),
             );

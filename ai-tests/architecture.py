@@ -16,6 +16,15 @@ def metadata(manifest):
          "--locked", "--format-version", "1"], cwd=ROOT))
 
 
+def runtime_dependencies(package):
+    # Cargo metadata lists optional dependencies even when their feature is off.
+    tree = subprocess.check_output(
+        ["cargo", "tree", "--locked", "-p", package, "--depth", "workspace",
+         "--edges", "normal,build", "--prefix", "none", "--format", "{p}"],
+        cwd=ROOT, encoding="utf-8")
+    return {line.split()[0] for line in tree.splitlines() if line.strip()} - {package}
+
+
 def verify():
     engine = metadata(ROOT / "Cargo.toml")
     packages = {package["name"]: package for package in engine["packages"]}
@@ -45,8 +54,10 @@ def verify():
         if invalid:
             raise ValueError(f"Library {name} depends on application {invalid}")
     optional = {"astrae-dialogue", "astrae-level", "astrae-physics", "astrae-navigation"}
+    runtime = runtime_dependencies("astrae")
     for name in ["astrae", "astrae-ecs", "astrae-assets", "astrae-render"]:
-        if attached := closure(name) & optional:
+        dependencies = runtime if name == "astrae" else closure(name)
+        if attached := dependencies & optional:
             raise ValueError(f"{name} pulls in optional dependencies {attached}")
     if "astrae-render" in closure("astrae-dialogue"):
         raise ValueError("Dialogue playback must work without a renderer")
@@ -55,7 +66,7 @@ def verify():
         if Path(game["workspace_root"]).resolve() != manifest.parent.resolve():
             raise ValueError(f"{manifest} must be an independent workspace")
         print(f"{manifest.parent.name} is standalone")
-    print(f"{len(packages)} engine packages, default runtime imports {sorted(closure('astrae'))}")
+    print(f"{len(packages)} engine packages, default runtime imports {sorted(runtime)}")
 
 
 

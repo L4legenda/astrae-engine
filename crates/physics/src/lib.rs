@@ -1,7 +1,33 @@
-//! Optional Rapier integration. Games own their colliders and collision layers.
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "engine")]
+pub mod ecs;
+#[cfg(feature = "engine")]
+mod garment;
+mod geometry;
+#[cfg(feature = "engine")]
+mod mesh;
+#[cfg(feature = "nedo")]
+pub mod nedo;
+mod world;
+
+pub use astrae_clock::{FixedClock, STEP, STEP_SECONDS};
+#[cfg(feature = "engine")]
+pub use garment::{BoneCollider, Garment, Pattern, SkinPose};
+pub use geometry::{Surface, Volume};
+#[cfg(feature = "engine")]
+pub use mesh::DynamicMesh;
+pub use rapier::{RigidBodyHandle as RigidId, SoftBodyHandle as SoftId};
+pub use rapier3d::prelude as rapier;
+pub use world::*;
+
+use from_vector as vec3;
 use glam::{Mat4, Quat, Vec3};
+use rapier::{
+    Group, InteractionGroups, InteractionTestMode, PhysicsWorld, Pose, RigidBody, Rotation, Vector,
+};
 pub use rapier3d;
-use rapier3d::prelude::*;
 
 pub fn world(step: f32, length_unit: f32, max_ccd_substeps: usize) -> PhysicsWorld {
     assert!(step.is_finite() && step > 0. && length_unit.is_finite() && length_unit > 0.);
@@ -27,6 +53,8 @@ impl Substeps {
         count
     }
 }
+
+// Rapier and Astrae currently use different versions of glam.
 pub fn vector(value: Vec3) -> Vector {
     Vector::from_array(value.to_array())
 }
@@ -37,10 +65,11 @@ pub fn from_vector(value: Vector) -> Vec3 {
 
 pub fn pose(transform: Mat4) -> Pose {
     let (_, rotation, translation) = transform.to_scale_rotation_translation();
-    Pose::from_parts(
-        vector(translation),
-        Rotation::from_array(rotation.to_array()),
-    )
+    rigid_pose(translation, rotation)
+}
+
+fn rigid_pose(position: Vec3, rotation: Quat) -> Pose {
+    Pose::from_parts(vector(position), Rotation::from_array(rotation.to_array()))
 }
 
 pub fn body_matrix(body: &RigidBody, scale: Vec3) -> Mat4 {
@@ -58,6 +87,7 @@ pub const fn groups(memberships: Group, filter: Group) -> InteractionGroups {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rapier::RigidBodyBuilder;
     #[test]
     fn catches_up_without_spiralling() {
         let mut timer = Substeps::default();

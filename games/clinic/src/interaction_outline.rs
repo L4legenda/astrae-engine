@@ -1,4 +1,4 @@
-//! Dedicated interaction outlines, with the seams welded independently of the visible mesh.
+//! Shared hover transitions and compact silhouette meshes for grouped props.
 
 pub use astrae_assets::outline::weld;
 
@@ -9,7 +9,30 @@ use glam::{Mat4, Vec3};
 
 use crate::scene::{Level, SceneObject};
 
-pub const COLOR: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+/// Keep the interaction immediate while the visible highlight eases in and out.
+#[derive(Default, Clone, Copy)]
+pub struct HoverFade(f32);
+
+impl HoverFade {
+    pub fn update(&mut self, hovered: bool, dt: f32) {
+        let target = f32::from(hovered);
+        let duration = if hovered { 0.12 } else { 0.18 };
+        let limit = dt.max(0.0) / duration;
+        self.0 += (target - self.0).clamp(-limit, limit);
+    }
+
+    pub fn alpha(self) -> f32 {
+        self.0 * self.0 * (3.0 - 2.0 * self.0)
+    }
+
+    pub fn rim(self) -> [f32; 4] {
+        [0.11, 0.62, 0.48, self.alpha() * 0.75]
+    }
+
+    pub fn outline(self) -> [f32; 4] {
+        [0.0, 0.0, 0.0, self.alpha()]
+    }
+}
 
 pub fn for_group(assets: &mut Assets, level: &Level, name: &str) -> Option<SceneObject> {
     let mut objects = level
@@ -37,9 +60,9 @@ pub fn for_group(assets: &mut Assets, level: &Level, name: &str) -> Option<Scene
     })
 }
 
-pub fn render(object: SceneObject) -> PbrObject<'static> {
+pub fn render(object: SceneObject, fade: HoverFade) -> PbrObject<'static> {
     PbrObject::new(object.mesh, object.material, object.transform)
-        .with_glow(COLOR)
+        .with_glow(fade.outline())
         .as_outline()
 }
 
@@ -47,7 +70,7 @@ pub fn render(object: SceneObject) -> PbrObject<'static> {
 #[derive(Default)]
 pub struct DoorHighlight {
     panels: Vec<SceneObject>,
-    amount: f32,
+    fade: HoverFade,
 }
 
 impl DoorHighlight {
@@ -65,20 +88,17 @@ impl DoorHighlight {
                     panel(assets, level, name, clearance, width)
                 })
                 .collect(),
-            amount: 0.0,
+            fade: HoverFade::default(),
         }
     }
 
     pub fn update(&mut self, hovered: bool, dt: f32) {
-        let target = f32::from(hovered);
-        let duration = if target > self.amount { 0.12 } else { 0.18 };
-        let limit = dt.max(0.0) / duration;
-        self.amount += (target - self.amount).clamp(-limit, limit);
+        self.fade.update(hovered, dt);
     }
 
     pub fn append<'a>(&self, objects: &mut Vec<PbrObject<'a>>) {
-        if self.amount > 0.0 {
-            let alpha = self.amount * self.amount * (3.0 - 2.0 * self.amount);
+        let alpha = self.fade.alpha();
+        if alpha > 0.0 {
             objects.extend(self.panels.iter().map(|panel| {
                 PbrObject::new(panel.mesh, panel.material, panel.transform).with_opacity(alpha)
             }));
@@ -179,7 +199,7 @@ mod tests {
     use crate::rooms::Room;
 
     #[test]
-    fn weld_keeps_source_surfaces_and_averages_normals_at_material_seams() {
+    fn weld_preserves_the_visible_mesh_and_builds_one_height_range_across_seams() {
         let mut assets = Assets::default();
         let add_quad = |assets: &mut Assets, normal: Vec3, u: Vec3, v: Vec3| {
             assets.add_model_mesh(ModelMesh {
@@ -211,7 +231,6 @@ mod tests {
         assert_eq!(mesh.indices.len(), 36);
         for v in &mesh.vertices {
             let pos = Vec3::from(v.position);
-            assert!(Vec3::from(v.normal).dot(pos.normalize()) > 0.999);
             assert_eq!(v.color[0], (pos.y + 1.0) * 0.5);
         }
         assert_eq!(

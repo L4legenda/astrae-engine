@@ -8,7 +8,9 @@ rust-version.workspace = true
 [dependencies]
 anyhow.workspace = true
 astrae-assets.workspace = true
+astrae-clock.workspace = true
 astrae-ecs.workspace = true
+astrae-physics = { workspace = true, optional = true }
 astrae-render.workspace = true
 astrae-platform.workspace = true
 glam.workspace = true
@@ -22,3 +24,10 @@ winit = "0.30"
 [target.'cfg(windows)'.build-dependencies]
 image = { version = "0.25", default-features = false, features = ["ico"] }
 winresource = { version = "0.1.34", default-features = false }
+
+[dev-dependencies]
+astrae-physics.workspace = true
+
+[features]
+physics = ["dep:astrae-physics"]
+nedo = ["physics", "astrae-physics/nedo"]

@@ -699,74 +699,30 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
     return vec4<f32>(color, alpha);
 }
 
+// Rasterize all selected parts at their actual positions in one cropped mask.
+// xy is the origin in scene pixels, zw is the size of the crop.
+@group(1) @binding(7) var<uniform> outline_rect: vec4<f32>;
 
-// ---------------------------------------------------------------------------
-// Interaction outline: inverted-hull expansion along screen-space normals,
-// ported from the original `interaction_outline.wesl`. Rendered in three
-// layers (wide halo, mid, crisp inner line) for highlighted objects.
-// ---------------------------------------------------------------------------
-override OUTLINE_WIDTH: f32 = 2.4;
-override OUTLINE_ALPHA: f32 = 0.9;
-override OUTLINE_INTENSITY: f32 = 1.8;
-
-struct OutlineOutput {
-    @builtin(position) clip_position: vec4<f32>,
-    @location(0) glow: vec4<f32>,
-    @location(1) height: f32,
+struct OutlineVertex {
+    @builtin(position) position: vec4<f32>,
+    @location(0) style: vec2<f32>,
 };
 
 @vertex
-fn vs_outline(
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(3) joints: vec4<u32>,
-    @location(4) weights: vec4<f32>,
-    @location(5) color: vec4<f32>,
-    @location(6) model_x: vec4<f32>,
-    @location(7) model_y: vec4<f32>,
-    @location(8) model_z: vec4<f32>,
-    @location(9) model_w: vec4<f32>,
-    @location(10) joint_base: u32,
-    @location(11) flags: u32,
-    @location(12) glow: vec4<f32>,
-) -> OutlineOutput {
-    let model = mat4x4<f32>(model_x, model_y, model_z, model_w);
-    var local_position = vec4<f32>(position, 1.0);
-    var local_normal = normal;
-    if ((flags & 1u) != 0u) {
-        let skin = skin_transform(position, normal, joints, weights, joint_base);
-        local_position = skin * local_position;
-        local_normal = (skin * vec4<f32>(normal, 0.0)).xyz;
-    }
-    let world = model * local_position;
-    let a = model_x.xyz;
-    let b = model_y.xyz;
-    let c = model_z.xyz;
-    let cofactor = mat3x3<f32>(cross(b, c), cross(c, a), cross(a, b));
-    let orientation = select(1.0, -1.0, dot(a, cofactor[0]) < 0.0);
-    let world_normal = normalize(orientation * (cofactor * local_normal));
-    let clip = camera.view_projection * world;
-    let clip_normal = camera.view_projection * vec4<f32>(world_normal, 0.0);
-    let pixel_normal = (clip_normal.xy * clip.w - clip.xy * clip_normal.w) * camera.viewport.xy;
-    let direction = pixel_normal / max(length(pixel_normal), 0.0001);
-    var output: OutlineOutput;
-    output.clip_position = clip;
-    output.clip_position.x += direction.x * OUTLINE_WIDTH * 2.0 / camera.viewport.x * clip.w;
-    output.clip_position.y += direction.y * OUTLINE_WIDTH * 2.0 / camera.viewport.y * clip.w;
-    output.glow = glow;
-    output.height = select(clamp((world.y - model_w.y) / 1.5, 0.0, 1.0), color.r, (flags & 4u) != 0u);
-    return output;
+fn vs_outline(input: PbrVertex) -> OutlineVertex {
+    let vertex = pbr_vertex(input);
+    let clip = vertex.clip_position;
+    let offset = (camera.viewport.xy - 2.0 * outline_rect.xy - outline_rect.zw) * vec2<f32>(1.0, -1.0);
+    let xy = (clip.xy * camera.viewport.xy + clip.w * offset) / outline_rect.zw;
+    let height = select(clamp((vertex.world_position.y - input.model_w.y) / 1.5, 0.0, 1.0),
+                        input.color.r, (input.flags & 4u) != 0u);
+    return OutlineVertex(vec4<f32>(xy, clip.zw), vec2<f32>(height, input.glow.a * vertex.opacity));
 }
 
 @fragment
-fn fs_outline(input: OutlineOutput) -> @location(0) vec4<f32> {
-    let color = interaction_gradient(input.height);
-    return vec4<f32>(
-        color * OUTLINE_INTENSITY,
-        clamp(input.glow.a * OUTLINE_ALPHA, 0.0, 1.0),
-    );
+fn fs_outline_mask(input: OutlineVertex) -> @location(0) vec2<f32> {
+    return input.style;
 }
-
 
 struct PreviousInstance {
     transform: mat4x4<f32>,
