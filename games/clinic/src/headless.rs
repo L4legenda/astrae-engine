@@ -5,7 +5,7 @@ mod walkthrough;
 
 use std::path::Path;
 
-use crate::app::render_game_frame;
+use crate::app::{SceneOutput, render_game_frame};
 use anyhow::Result;
 use astrae_render::{AntiAliasing, Capture, Gpu, PbrRenderer};
 use glam::{Vec2, Vec3};
@@ -25,6 +25,35 @@ pub struct GameShotOptions {
     pub tour: Option<String>,
     pub width: u32,
     pub height: u32,
+}
+
+pub(crate) fn advance_dialogue(game: &Game, input: &mut Input, choice: Option<usize>) {
+    use crate::dialogue::runtime::DialoguePhase;
+    match game.dialogue.phase() {
+        DialoguePhase::Typing | DialoguePhase::Continue => {
+            input.pressed.insert(winit::keyboard::KeyCode::Space);
+        }
+        DialoguePhase::Choices => {
+            // Many lines have a single explicit Continue choice.
+            // Do not get stuck on them when selecting a later response.
+            let index = choice
+                .filter(|&i| i < game.dialogue.choices().len() && i < 9)
+                .unwrap_or(0);
+            let key = match index {
+                0 => winit::keyboard::KeyCode::Digit1,
+                1 => winit::keyboard::KeyCode::Digit2,
+                2 => winit::keyboard::KeyCode::Digit3,
+                3 => winit::keyboard::KeyCode::Digit4,
+                4 => winit::keyboard::KeyCode::Digit5,
+                5 => winit::keyboard::KeyCode::Digit6,
+                6 => winit::keyboard::KeyCode::Digit7,
+                7 => winit::keyboard::KeyCode::Digit8,
+                _ => winit::keyboard::KeyCode::Digit9,
+            };
+            input.pressed.insert(key);
+        }
+        DialoguePhase::Closed => {}
+    }
 }
 
 pub fn run(root: &Path, options: &GameShotOptions, path: Option<&Path>) -> Result<()> {
@@ -282,33 +311,7 @@ pub fn run(root: &Path, options: &GameShotOptions, path: Option<&Path>) -> Resul
             && game.has_active_dialogue()
             && !keep_paper
         {
-            use crate::dialogue::runtime::DialoguePhase;
-            match game.dialogue.phase() {
-                DialoguePhase::Typing | DialoguePhase::Continue => {
-                    input.pressed.insert(winit::keyboard::KeyCode::Space);
-                }
-                DialoguePhase::Choices => {
-                    // Many lines have a single explicit Continue choice.
-                    // Do not get stuck on them when selecting a later response.
-                    let index = options
-                        .choice
-                        .filter(|&i| i < game.dialogue.choices().len() && i < 9)
-                        .unwrap_or(0);
-                    let key = match index {
-                        0 => winit::keyboard::KeyCode::Digit1,
-                        1 => winit::keyboard::KeyCode::Digit2,
-                        2 => winit::keyboard::KeyCode::Digit3,
-                        3 => winit::keyboard::KeyCode::Digit4,
-                        4 => winit::keyboard::KeyCode::Digit5,
-                        5 => winit::keyboard::KeyCode::Digit6,
-                        6 => winit::keyboard::KeyCode::Digit7,
-                        7 => winit::keyboard::KeyCode::Digit8,
-                        _ => winit::keyboard::KeyCode::Digit9,
-                    };
-                    input.pressed.insert(key);
-                }
-                DialoguePhase::Closed => {}
-            }
+            advance_dialogue(&game, &mut input, options.choice);
         }
         game.update(dt, &input);
         input.clear_frame();
@@ -318,7 +321,9 @@ pub fn run(root: &Path, options: &GameShotOptions, path: Option<&Path>) -> Resul
     let gpu = pollster::block_on(Gpu::new(&instance, None, false))?;
     let format = Capture::FORMAT;
     let capture = Capture::try_new(&gpu, width, height)?;
-    let mut renderer = PbrRenderer::new(&gpu, format, width, height);
+    let mut scene = SceneOutput::default();
+    scene.resize(&gpu, format, [width, height], 1.0, false);
+    let mut renderer = PbrRenderer::new(&gpu, format, scene.size[0], scene.size[1]);
     crate::setup_environment(&mut renderer, &gpu, root);
     let view = &capture.view;
 
@@ -362,14 +367,7 @@ pub fn run(root: &Path, options: &GameShotOptions, path: Option<&Path>) -> Resul
             }
             if temporal {
                 let mut encoder = gpu.encoder();
-                render_game_frame(
-                    &game,
-                    &gpu,
-                    &mut renderer,
-                    &mut encoder,
-                    view,
-                    [width, height],
-                )?;
+                render_game_frame(&game, &gpu, &mut renderer, &mut encoder, view, &scene)?;
                 gpu.queue.submit([encoder.finish()]);
             }
         }
@@ -406,13 +404,12 @@ pub fn run(root: &Path, options: &GameShotOptions, path: Option<&Path>) -> Resul
             ui.free_texture(id);
         }
     }
-    let size = [width, height];
     // The window has already drawn the HUD during the simulated walk.
     // Let egui complete its area fade before taking a single still.
     let mut ui_time = f64::from(options.run_seconds).max(0.25);
     let mut draw = |game: &mut Game| -> Result<()> {
         let mut encoder = gpu.encoder();
-        render_game_frame(game, &gpu, &mut renderer, &mut encoder, view, size)?;
+        render_game_frame(game, &gpu, &mut renderer, &mut encoder, view, &scene)?;
         let raw_input = make_input(ui_time);
         ui_time += f64::from(dt);
         let mut ui_actions = UiActions::default();

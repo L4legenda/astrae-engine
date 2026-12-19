@@ -503,6 +503,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mip_levels_are_per_texture_idempotent_and_survive_append_and_pixel_edits() {
+        let mut assets = Assets::default();
+        let mut incoming = Assets::default();
+        let texture = model::Texture {
+            label: "colour".into(),
+            width: 3,
+            height: 17,
+            srgb: true,
+            rgba: vec![0; 3 * 17 * 4],
+        };
+        let page = assets.add_texture(texture.clone());
+        let map = incoming.add_texture(texture);
+        let revision = incoming.pbr_revision();
+        incoming.enable_texture_mipmaps(map);
+        assert_eq!(incoming.texture_mip_levels(map), 5);
+        assert_ne!(incoming.pbr_revision(), revision);
+        let revision = incoming.pbr_revision();
+        incoming.enable_texture_mipmaps(map);
+        assert_eq!(incoming.pbr_revision(), revision);
+        incoming.set_texture_mip_levels(map, 2);
+        let offsets = assets.append(incoming);
+        let map = model::TextureId(map.0 + offsets.texture);
+        assets.edit_texture_rows(map, 1..2).unwrap().fill(5);
+        assert_eq!(assets.texture_mip_levels(page), 1);
+        assert_eq!(assets.texture_mip_levels(map), 2);
+        assets.set_texture_mip_levels(map, 0);
+        assert_eq!(assets.texture_mip_levels(map), 1);
+    }
+
+    #[test]
     fn texture_patch_revisions_recover_when_frames_are_skipped() {
         let mut assets = Assets::default();
         let id = assets.add_texture(model::Texture {

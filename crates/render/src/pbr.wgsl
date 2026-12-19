@@ -13,6 +13,9 @@ struct Camera {
     inverse_view_projection: mat4x4<f32>,
     // x = ray length, y = blocker thickness, z = step limit (0 disables)
     contact_shadows: vec4<f32>,
+    screen_uv: vec4<f32>,
+    // Half-open instance range of the detail subject, empty for normal views.
+    focus: vec4<u32>,
 };
 
 struct Light {
@@ -78,6 +81,7 @@ struct VertexOutput {
     @location(4) mirror: f32,
     @location(5) opacity: f32,
     @location(6) color: vec4<f32>,
+    @location(7) @interpolate(flat) focused: u32,
 };
 
 struct ShadowOutput {
@@ -155,8 +159,10 @@ struct PbrVertex {
 };
 
 @vertex
-fn vs_main(input: PbrVertex) -> VertexOutput {
-    return pbr_vertex(input);
+fn vs_main(input: PbrVertex, @builtin(instance_index) instance: u32) -> VertexOutput {
+    var vertex = pbr_vertex(input);
+    vertex.focused = u32(instance >= camera.focus.x && instance < camera.focus.y);
+    return vertex;
 }
 
 fn pbr_vertex(input: PbrVertex) -> VertexOutput {
@@ -426,8 +432,9 @@ fn contact_shadow(
     }
     let extent = abs((end.xy / end.w - start.xy / start.w) * camera.viewport.xy * 0.5);
     let steps = u32(clamp(ceil(max(extent.x, extent.y)), 1.0, camera.contact_shadows.z));
-    let noise = fract(52.9829189 * fract(dot(floor(pixel), vec2<f32>(0.06711056, 0.00583715))));
-    let depth_size = vec2<f32>(textureDimensions(contact_depth));
+    // Keep noise fixed in screen space when the crop moves by a pixel.
+    let offset = camera.screen_uv.zw * camera.viewport.xy / camera.screen_uv.xy;
+    let noise = fract(52.9829189 * fract(dot(floor(pixel + offset), vec2<f32>(0.06711056, 0.00583715))));
     let receiver = vec2<i32>(pixel);
     for (var i = 0u; i < steps; i += 1u) {
         let t = (f32(i) + max(noise, 0.1)) / f32(steps);
@@ -438,7 +445,7 @@ fn contact_shadow(
             || ndc.z < 0.0 || ndc.z >= 1.0) {
             break;
         }
-        let tap = vec2<i32>(uv * depth_size);
+        let tap = vec2<i32>(uv * camera.viewport.xy);
         if (all(tap == receiver)) {
             continue;
         }
@@ -519,7 +526,7 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
         return hover_border(input.uv, input.color.r, material.surface_options.w, input.opacity);
     }
     if (input.mirror > 0.5) {
-        let uv = input.clip_position.xy / camera.viewport.xy;
+        let uv = input.clip_position.xy / camera.viewport.xy * camera.screen_uv.xy + camera.screen_uv.zw;
         let reflected = textureSample(reflection_texture, reflection_sampler, uv).rgb;
         // Reflection target stores linear HDR; the post pass tonemaps it once.
         return vec4<f32>(reflected * vec3<f32>(0.87, 0.92, 0.94) + vec3<f32>(0.025, 0.029, 0.031), 1.0);
@@ -551,7 +558,10 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
         let fabric = base.rgb * (0.88 + checker * 0.12 + weave);
         base = vec4<f32>(mix(fabric, vec3<f32>(0.95, 0.57, 0.28), min(border, 1.0)), 1.0);
     }
-    let alpha = select(base.a, 1.0, material.emissive.w > 0.5) * input.opacity;
+    // In the opaque detail target, zero alpha marks the visible subject.
+    // An occluder writes one, and translucent foreground fades the mask.
+    let opaque_alpha = select(1.0, 0.0, input.focused != 0u);
+    let alpha = select(base.a, opaque_alpha, material.emissive.w > 0.5) * input.opacity;
     if (camera.ambient.w > 0.5) {
         return vec4<f32>(base.rgb, alpha);
     }

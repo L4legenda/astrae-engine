@@ -22,6 +22,8 @@ struct PostUniform {
     size: [f32; 4],
     view_projection: [[f32; 4]; 4],
     inv_view_projection: [[f32; 4]; 4],
+    detail_rect: [f32; 4],
+    detail_output: [f32; 4],
 }
 
 struct Targets {
@@ -39,10 +41,13 @@ pub(crate) struct PostProcessor {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
+    detail_buffer: wgpu::Buffer,
+    frame_uniform: PostUniform,
     extract_pipeline: wgpu::RenderPipeline,
     ssao_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
     composite_over_pipeline: wgpu::RenderPipeline,
+    composite_detail_pipeline: wgpu::RenderPipeline,
     composite_smaa_pipeline: wgpu::RenderPipeline,
     smaa: Option<Smaa>,
     taa: Option<TemporalAa>,
@@ -157,6 +162,18 @@ impl PostProcessor {
             smaa::COLOR_FORMAT,
             None,
         );
+        let composite_detail_pipeline = pipeline(
+            "PBR native detail",
+            "fs_detail",
+            format,
+            Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+        );
+        let detail_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Native detail post uniform"),
+            size: size_of::<PostUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("PBR post uniform"),
             size: size_of::<PostUniform>() as u64,
@@ -227,6 +244,9 @@ impl PostProcessor {
             layout,
             sampler,
             uniform_buffer,
+            detail_buffer,
+            frame_uniform: PostUniform::zeroed(),
+            composite_detail_pipeline,
             extract_pipeline,
             ssao_pipeline,
             composite_pipeline,
@@ -338,6 +358,7 @@ impl PostProcessor {
     fn bind_group(
         &self,
         device: &wgpu::Device,
+        uniform: &wgpu::Buffer,
         scene: &wgpu::TextureView,
         bloom: &wgpu::TextureView,
         depth: &wgpu::TextureView,
@@ -349,7 +370,7 @@ impl PostProcessor {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.uniform_buffer.as_entire_binding(),
+                    resource: uniform.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -439,7 +460,10 @@ impl PostProcessor {
             ],
             view_projection: frame.view_projection.to_cols_array_2d(),
             inv_view_projection: frame.view_projection.inverse().to_cols_array_2d(),
+            detail_rect: [0.0; 4],
+            detail_output: [0.0; 4],
         };
+        self.frame_uniform = uniform;
         gpu.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
@@ -454,6 +478,7 @@ impl PostProcessor {
         };
         let source_group = self.bind_group(
             &gpu.device,
+            &self.uniform_buffer,
             &source,
             &self.fallback_black,
             depth,
@@ -506,8 +531,14 @@ impl PostProcessor {
         } else {
             &self.fallback_ao
         };
-        let composite_group =
-            self.bind_group(&gpu.device, &source, &targets.bloom_view, depth, ao_view);
+        let composite_group = self.bind_group(
+            &gpu.device,
+            &self.uniform_buffer,
+            &source,
+            &targets.bloom_view,
+            depth,
+            ao_view,
+        );
         let smaa = if post.anti_aliasing == AntiAliasing::Smaa {
             let smaa = self.smaa.get_or_insert_with(|| Smaa::new(gpu, self.format));
             smaa.ensure(gpu, size);
@@ -548,6 +579,60 @@ impl PostProcessor {
         if let Some(smaa) = smaa {
             smaa.resolve(encoder, target, transparent);
         }
+    }
+
+    /// Reuse the full frame's exposure, bloom and ambient occlusion. A separate
+    /// uniform keeps both passes valid in the same command buffer.
+    pub(crate) fn composite_detail(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        output: &wgpu::TextureView,
+        region: super::pbr::detail::Region,
+    ) {
+        let targets = self
+            .targets
+            .as_ref()
+            .expect("base frame must be rendered first");
+        let [x, y, w, h] = region.rect;
+        let mut uniform = self.frame_uniform;
+        uniform.detail_rect = region.rect.map(|n| n as f32);
+        uniform.detail_output = [
+            output.texture().width() as f32,
+            output.texture().height() as f32,
+            region.opacity,
+            region.scale as f32,
+        ];
+        uniform.camera[3] = region.filter;
+        gpu.queue
+            .write_buffer(&self.detail_buffer, 0, bytemuck::bytes_of(&uniform));
+        let group = self.bind_group(
+            &gpu.device,
+            &self.detail_buffer,
+            scene,
+            &targets.bloom_view,
+            depth,
+            &targets.ao_view,
+        );
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Blend native detail into scaled scene"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: output,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_scissor_rect(x, y, w, h);
+        pass.set_pipeline(&self.composite_detail_pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
     }
 }
 

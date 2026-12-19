@@ -19,14 +19,17 @@ use crate::game::{Game, Input, Screen, UiActions};
 use crate::preview::Preview;
 
 mod output;
-use output::{Loading, SceneOutput, WindowBenchmark};
+#[cfg(test)]
+mod render_tests;
+pub(crate) use output::SceneOutput;
+use output::{Loading, WindowBenchmark};
 
 pub fn run(
     root: PathBuf,
     scene: Option<PathBuf>,
     start_game: bool,
     dialogue: Option<String>,
-    benchmark: Option<usize>,
+    benchmark: Option<(usize, bool)>,
 ) -> Result<()> {
     if let Some(path) = scene.as_deref() {
         let document = crate::editor_snapshot::read_source(path, &root)?;
@@ -38,7 +41,7 @@ pub fn run(
             return run_preview(Preview::level(&root, path)?);
         }
     }
-    let benchmark = benchmark.map(WindowBenchmark::new);
+    let benchmark = benchmark.map(|(frames, auto)| WindowBenchmark::new(frames, auto));
     let game = if benchmark.is_some() {
         Game::silent(root)
     } else {
@@ -101,7 +104,14 @@ impl Display {
         );
         let size = window.inner_size();
         let surface = WindowSurface::new(window.clone(), true)?;
-        let output = SceneOutput::new(&surface, window.scale_factor(), preview.is_some());
+        let mut output = SceneOutput::default();
+        output.resize(
+            &surface.gpu,
+            surface.config.format,
+            [surface.config.width, surface.config.height],
+            window.scale_factor(),
+            preview.is_some(),
+        );
         let mut renderer = PbrRenderer::new(
             &surface.gpu,
             surface.config.format,
@@ -143,8 +153,14 @@ impl Display {
 
     fn resize(&mut self, width: u32, height: u32, preview: bool) {
         self.surface.resize(width, height);
-        self.output
-            .resize(&self.surface, self.window.scale_factor(), preview);
+        let config = &self.surface.config;
+        self.output.resize(
+            &self.surface.gpu,
+            config.format,
+            [config.width, config.height],
+            self.window.scale_factor(),
+            preview,
+        );
         let [width, height] = self.output.size;
         self.renderer.resize(&self.surface.gpu, width, height);
         self.window.request_redraw();
@@ -460,6 +476,14 @@ impl WindowApp {
             }
             return Ok(true);
         }
+        if self
+            .benchmark
+            .as_ref()
+            .is_some_and(|bench| bench.auto_dialogue)
+            && self.game.has_active_dialogue()
+        {
+            crate::headless::advance_dialogue(&self.game, &mut self.input, None);
+        }
         let warm = advance_game(&mut self.game, &mut self.loading, &self.input, dt);
         if self.benchmark.is_some()
             && let Some(error) = self.game.last_error()
@@ -525,21 +549,18 @@ impl WindowApp {
 
         // Upload models, textures and the first depth maps behind the overlay.
         // Retain that warm frame in the renderer, then let the loading UI draw alone.
+        let mut detail = None;
         if self.loading.is_none() || warm {
-            render_game_frame(
+            detail = render_game_frame(
                 &self.game,
                 &display.surface.gpu,
                 &mut display.renderer,
                 &mut encoder,
-                display.output.view.as_ref().unwrap_or(&view),
-                display.output.size,
+                &view,
+                &display.output,
             )?;
             if let Some(loading) = &mut self.loading {
                 loading.warmed = true;
-            } else {
-                display
-                    .output
-                    .composite(&display.surface, &mut encoder, &view);
             }
         }
 
@@ -592,7 +613,8 @@ impl WindowApp {
         if self.game.screen == Screen::Office
             && self.loading.is_none()
             && let Some(benchmark) = &mut self.benchmark
-            && benchmark.presented(size, display.output.size)
+            && benchmark.ready(&self.game)?
+            && benchmark.presented(size, display.output.size, detail.is_some())
         {
             events.exit();
         }
@@ -645,10 +667,12 @@ pub(crate) fn render_game_frame(
     renderer: &mut PbrRenderer,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
-    [width, height]: [u32; 2],
-) -> Result<()> {
+    output: &SceneOutput,
+) -> Result<Option<[u32; 4]>> {
+    let [width, height] = output.size;
     let mut objects = Vec::new();
-    if let Some(info) = game.prepare_frame(width as f32 / height as f32, &mut objects) {
+    let aspect = view.texture().width() as f32 / view.texture().height() as f32;
+    if let Some(info) = game.prepare_frame(aspect, &mut objects) {
         renderer.use_environment_maps(gpu, info.environment_maps.as_ref());
         let viewport = [width as f32, height as f32];
         let pbr = PbrFrame {
@@ -669,10 +693,21 @@ pub(crate) fn render_game_frame(
             gpu,
             &game.assets,
             encoder,
-            view,
+            output.view.as_ref().unwrap_or(view),
             pbr,
             info.reflection,
         )?;
+        if output.view.is_some() {
+            output.composite(gpu, encoder, view);
+            return Ok(renderer.render_detail_into(
+                gpu,
+                &game.assets,
+                encoder,
+                view,
+                &pbr,
+                info.player_objects,
+            ));
+        }
     } else {
         renderer.reset_temporal_history();
         let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -692,7 +727,7 @@ pub(crate) fn render_game_frame(
         });
     }
 
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn render_scene(

@@ -111,6 +111,14 @@ impl Assets {
         true
     }
 
+    /// Rest-space boxes of vertices influenced by each joint, cached until
+    /// the mesh changes. A weighted vertex lies in the convex hull of the
+    /// corresponding posed boxes, allowing a tight projection into a view.
+    pub fn model_mesh_joint_bounds(&self, id: ModelMeshId) -> Option<&[(usize, MeshBounds)]> {
+        let mesh = self.model_meshes.get(id.0)?;
+        mesh.joints.get_or_init(|| mesh.joint_bounds()).as_deref()
+    }
+
     /// Query the same conservative bounds for picking, camera and shadow culling.
     /// Missing or invalid palettes disable culling instead of hiding geometry.
     pub fn model_mesh_bounds(
@@ -122,7 +130,7 @@ impl Assets {
         let Some(joints) = joints.filter(|joints| !joints.is_empty()) else {
             return mesh.rest.min.is_finite().then_some(mesh.rest);
         };
-        let boxes = mesh.joints.get_or_init(|| mesh.joint_bounds()).as_ref()?;
+        let boxes = self.model_mesh_joint_bounds(id)?;
         let mut result = MeshBounds::EMPTY;
         for &(index, bounds) in boxes {
             let joint = bounds.transformed(*joints.get(index)?);

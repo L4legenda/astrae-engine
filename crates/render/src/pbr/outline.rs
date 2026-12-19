@@ -49,20 +49,6 @@ impl OutlinePass {
                 count: None,
             }],
         });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Outline bounds and resolution"),
-            size: size_of::<[f32; 8]>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let crop = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Outline crop"),
-            layout: &layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 7,
-                resource: params.as_entire_binding(),
-            }],
-        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Outline silhouette layout"),
             bind_group_layouts: &[Some(frame_layout), Some(&layout)],
@@ -123,6 +109,32 @@ impl OutlinePass {
             }),
             multiview_mask: None,
             cache: None,
+        });
+        Self::with_pipelines(device, mask, composite)
+    }
+
+    pub(super) fn separate_view(&self, device: &wgpu::Device) -> Self {
+        Self::with_pipelines(device, self.mask.clone(), self.composite.clone())
+    }
+
+    fn with_pipelines(
+        device: &wgpu::Device,
+        mask: wgpu::RenderPipeline,
+        composite: wgpu::RenderPipeline,
+    ) -> Self {
+        let params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Outline bounds and resolution"),
+            size: size_of::<[f32; 8]>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let crop = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Outline crop"),
+            layout: &mask.get_bind_group_layout(1),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 7,
+                resource: params.as_entire_binding(),
+            }],
         });
         Self {
             mask,
@@ -218,6 +230,7 @@ impl OutlinePass {
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         size: [u32; 2],
+        screen_height: u32,
     ) {
         let mut selected = frame
             .objects
@@ -257,7 +270,7 @@ impl OutlinePass {
         // Two subpixels per axis at 720p. Keep the filter footprint independent
         // of camera zoom and cap the cost on very high resolution screens.
         let limit = gpu.device.limits().max_texture_dimension_2d;
-        let scale = (1440.0 / size[1] as f32)
+        let scale = (1440.0 / screen_height as f32)
             .clamp(1.0, 2.0)
             .min(limit as f32 / size[0].max(size[1]) as f32);
         let Some([x, y, w, h]) = projected_rect(
@@ -405,6 +418,84 @@ mod tests {
         assert_eq!(rect(0.0), Some([45, 21, 38, 22]));
         assert_eq!(rect(1.0), Some([109, 21, 19, 22]));
         assert_eq!(rect(2.0), None);
+    }
+
+    #[test]
+    #[ignore = "requires a headless GPU adapter"]
+    fn detail_follows_visible_instances_and_keeps_foreground_and_background_intact() {
+        let instance = crate::platform_instance();
+        let gpu = pollster::block_on(Gpu::new(&instance, None, false)).unwrap();
+        let mut assets = Assets::default();
+        let part = quad(&mut assets);
+        let place = |x, z| PbrObject {
+            transform: Mat4::from_translation(Vec3::new(x, 0.0, z))
+                * Mat4::from_scale(Vec3::new(0.5, 0.5, 1.0)),
+            ..part
+        };
+        let mut renderer = PbrRenderer::new(&gpu, Capture::FORMAT, 256, 256);
+        let base = Capture::new(&gpu, 256, 256);
+        let native = Capture::new(&gpu, 512, 512);
+        let mut draw = |x, cover| {
+            let objects = [place(cover, -0.2), place(x, 0.0)];
+            let frame = PbrFrame {
+                view_projection: Mat4::IDENTITY,
+                camera_position: Vec3::NEG_Z,
+                ambient: [1.0; 3],
+                clear: wgpu::Color::TRANSPARENT,
+                lights: &[],
+                objects: &objects,
+                viewport: [256.0; 2],
+                clip_plane: [0.0, 0.0, 0.0, 1.0],
+                time: 0.0,
+                post: Default::default(),
+                environment: [0.0; 2],
+            };
+            let mut encoder = gpu.encoder();
+            renderer
+                .render_into(&gpu, &assets, &mut encoder, &base.view, &frame)
+                .unwrap();
+            // A white destination makes any erroneous overdraw visible, even
+            // when the occluder and the subject share a mesh and material.
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &native.view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            assert!(
+                renderer
+                    .render_detail_into(&gpu, &assets, &mut encoder, &base.view, &frame, 1..2)
+                    .is_none()
+            );
+            let rect = renderer.render_detail_into(
+                &gpu,
+                &assets,
+                &mut encoder,
+                &native.view,
+                &frame,
+                1..2,
+            );
+            native.copy(&mut encoder);
+            gpu.queue.submit([encoder.finish()]);
+            let data = native.rgba(&gpu).unwrap();
+            (rect, move |x: usize| data[4 * (256 * 512 + x)])
+        };
+        let (rect, pixel) = draw(0.0, 0.125);
+        assert_eq!(rect, Some([208, 208, 96, 96]));
+        assert_eq!(pixel(218), 255);
+        assert!(pixel(236) < 30);
+        assert_eq!(pixel(274), 255);
+        let (_, pixel) = draw(-0.25, -0.25);
+        assert_eq!(pixel(192), 255);
+        let (_, pixel) = draw(1.0, -0.5);
+        assert!(pixel(511) < 30);
+        assert!(draw(2.0, -0.5).0.is_none());
     }
 
     #[test]

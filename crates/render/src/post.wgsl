@@ -16,6 +16,9 @@ struct PostUniform {
     size: vec4<f32>,
     view_projection: mat4x4<f32>,
     inv_view_projection: mat4x4<f32>,
+    detail_rect: vec4<f32>,
+    // xy = physical output size, z = opacity, w = samples per axis
+    detail_output: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> post: PostUniform;
@@ -333,7 +336,74 @@ fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     if (post.camera.w > 0.5) {
         color = fxaa_color(uv, texel);
     }
+    return grade(color, alpha, uv, position.xy);
+}
 
+fn detail_fringe(uv: vec2<f32>, step: vec2<f32>) -> f32 {
+    var alpha = 1.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            if (x != 0 || y != 0) {
+                let delta = vec2<f32>(f32(x), f32(y)) * step;
+                alpha = min(alpha, textureSampleLevel(scene_tex, linear_sampler, uv + delta, 0.0).a);
+            }
+        }
+    }
+    return clamp((1.0 - alpha) * 2.0, 0.0, 1.0);
+}
+
+// The small crop uses unjittered geometry. Spatial filtering here must not
+// advance the base camera's temporal history a second time.
+@fragment
+fn fs_detail(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = position.xy - post.detail_rect.xy;
+    // A centred bilinear lookup resolves a 2x2 supersampled pixel exactly.
+    let texel = post.detail_output.w / vec2<f32>(textureDimensions(scene_tex));
+    let uv = p * texel;
+    let sample = textureSampleLevel(scene_tex, linear_sampler, uv, 0.0);
+    // Resolve the fringe left by the low-res reconstruction (including
+    // temporal jitter). Tap radii are expressed in base-frame pixels.
+    var coverage = 1.0 - sample.a;
+    if (coverage < 1.0) {
+        let stride = texel * post.detail_output.xy * post.size.zw;
+        coverage = max(coverage, detail_fringe(uv, stride * 0.75));
+        if (coverage < 1.0) {
+            let outer = detail_fringe(uv, stride * 1.5);
+            let feather = detail_fringe(uv, stride * 2.25);
+            coverage = max(coverage, max(0.8 * outer, 0.35 * feather));
+        }
+    }
+    if (coverage == 0.0) {
+        return vec4<f32>(0.0);
+    }
+    var color = sample.rgb;
+    if (post.camera.w > 0.0) {
+        color = mix(color, fxaa_color(uv, texel), post.camera.w);
+        // Subpixel stitches and narrow creases can be isolated spikes which
+        // have no direction for FXAA. Limit only outliers, leaving edges sharp.
+        let dx = vec2<f32>(texel.x, 0.0);
+        let dy = vec2<f32>(0.0, texel.y);
+        let n = textureSampleLevel(scene_tex, linear_sampler, uv - dy, 0.0).rgb;
+        let s = textureSampleLevel(scene_tex, linear_sampler, uv + dy, 0.0).rgb;
+        let e = textureSampleLevel(scene_tex, linear_sampler, uv + dx, 0.0).rgb;
+        let w = textureSampleLevel(scene_tex, linear_sampler, uv - dx, 0.0).rgb;
+        let lo = min(min(n, s), min(e, w));
+        let hi = max(max(n, s), max(e, w));
+        color = mix(color, clamp(color, lo, hi), 0.65);
+    }
+    let screen_uv = position.xy / post.detail_output.xy;
+    // At the edge of the window there is no adjacent low-resolution image.
+    let near_edge = select(p, vec2<f32>(16.0), post.detail_rect.xy == vec2<f32>(0.0));
+    let far_edge = select(post.detail_rect.zw - p, vec2<f32>(16.0),
+                          post.detail_rect.xy + post.detail_rect.zw == post.detail_output.xy);
+    let margin = min(near_edge, far_edge);
+    let weight = smoothstep(0.0, 16.0, min(margin.x, margin.y)) * post.detail_output.z;
+    return grade(color, 1.0, screen_uv, position.xy) * (weight * coverage);
+}
+
+fn grade(hdr: vec3<f32>, alpha: f32, uv: vec2<f32>, pixel: vec2<f32>) -> vec4<f32> {
+    var color = hdr;
+    let texel = post.size.zw;
     let ao_strength = post.effects.x;
     if (ao_strength > 0.001) {
         var ao = 0.0;
@@ -378,7 +448,7 @@ fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     color = mix(vec3<f32>(luminance), color, saturation);
     color = clamp(color * post.tint.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     if (post.tint.w > 0.5) {
-        color = deband(color, position.xy);
+        color = deband(color, pixel);
     }
     return vec4<f32>(color * alpha, alpha);
 }

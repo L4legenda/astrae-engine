@@ -967,6 +967,10 @@ impl OfficeCamera {
         self.shot == "clipboard" && self.elapsed >= self.duration
     }
 
+    pub(crate) fn gameplay_ready(&self) -> bool {
+        self.shot == "gameplay" && self.elapsed >= self.duration
+    }
+
     pub(crate) fn table_ready(&self) -> bool {
         self.shot == "table" && self.elapsed >= self.duration
     }

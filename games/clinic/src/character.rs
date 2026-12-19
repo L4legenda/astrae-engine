@@ -11,6 +11,8 @@ use glam::{Mat4, Quat, Vec3};
 
 use crate::reaction::TouchReaction;
 
+pub(crate) mod outfit;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Motion {
     Idle,
@@ -224,6 +226,7 @@ impl Character {
         let model_id = assets
             .load_model(model_path)
             .with_context(|| format!("loading character {}", model_path.display()))?;
+        let outfit = outfit::prepare(assets, model_id);
         let model = assets.model(model_id);
         let find = |name: &str| {
             model
@@ -255,6 +258,7 @@ impl Character {
                         slot
                     }
                 });
+                let primitive = outfit.primitive(primitive);
                 parts.push(Part {
                     motion_id: astrae_render::MotionId::new(),
                     mesh: primitive.mesh,
@@ -573,8 +577,7 @@ impl Character {
         if self.robe.is_some() {
             return Ok(());
         }
-        let model_id = assets
-            .load_model(path)
+        let model_id = outfit::load_robe(assets, path)
             .with_context(|| format!("loading robe {}", path.display()))?;
         let robe_model = assets.model(model_id);
         let links = robe_pose_links(assets.model(self.model), robe_model)

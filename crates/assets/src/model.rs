@@ -65,6 +65,7 @@ pub struct TextureId(pub usize);
 pub(super) struct TextureRevision {
     version: u64,
     rows: std::ops::Range<u32>,
+    mip_levels: u32,
 }
 
 #[repr(C)]
@@ -625,6 +626,28 @@ impl Assets {
 
     pub fn texture_version(&self, id: TextureId) -> u64 {
         self.texture_versions[id.0].version
+    }
+
+    /// Request a full mip chain for this colour map. Editable surfaces such
+    /// as printed pages stay at a single level unless explicitly opted in.
+    pub fn enable_texture_mipmaps(&mut self, id: TextureId) {
+        self.set_texture_mip_levels(id, u32::MAX);
+    }
+
+    /// Cap the chain for atlases where coarser levels would mix UV islands.
+    /// One level restores ordinary unfiltered storage.
+    pub fn set_texture_mip_levels(&mut self, id: TextureId, levels: u32) {
+        let texture = self.texture(id);
+        let maximum = 1 + texture.width.max(texture.height).max(1).ilog2();
+        let levels = levels.clamp(1, maximum);
+        if self.texture_mip_levels(id) != levels {
+            self.texture_versions[id.0].mip_levels = levels;
+            self.pbr_revision = self.pbr_revision.wrapping_add(1);
+        }
+    }
+
+    pub fn texture_mip_levels(&self, id: TextureId) -> u32 {
+        self.texture_versions[id.0].mip_levels.max(1)
     }
 
     /// A renderer can skip revisions while another room or window is active.

@@ -477,7 +477,9 @@ fn run(project: Option<&Path>) -> Result<()> {
             options.scene,
             options.start_game,
             options.dialogue,
-            options.window_benchmark,
+            options
+                .window_benchmark
+                .map(|frames| (frames, options.auto_dialogue)),
         );
     }
     let scene_path = match &options.scene {
@@ -639,6 +641,7 @@ pub(crate) fn character_parts(
 ) -> Result<(Vec<CharacterPart>, Vec<Vec<glam::Mat4>>)> {
     let model_id =
         assets.load_model(&asset_paths::file(root, "scenes/character/assembled.glb")?)?;
+    let outfit = character::outfit::prepare(assets, model_id);
     let model = assets.model(model_id);
     let mut poses = model.rest_pose();
     let animation_index = model
@@ -651,10 +654,10 @@ pub(crate) fn character_parts(
     let (position, yaw) = if seated {
         (glam::Vec3::new(-2.555_075, -0.03, -1.622_121), 2.815_568_2)
     } else {
-        (glam::Vec3::new(1.902_831_4, 0.0, -2.470_508), -0.440_001_2)
+        (office::SPAWN, office::SPAWN_YAW)
     };
     let root = glam::Mat4::from_scale_rotation_translation(
-        glam::Vec3::splat(1.5),
+        glam::Vec3::splat(office::PLAYER_SCALE),
         glam::Quat::from_rotation_y(yaw),
         position,
     );
@@ -669,6 +672,7 @@ pub(crate) fn character_parts(
             let index = joints.len();
             joints.push(matrices);
             for primitive in &node.primitives {
+                let primitive = outfit.primitive(primitive);
                 parts.push(CharacterPart {
                     mesh: primitive.mesh,
                     material: primitive.material,

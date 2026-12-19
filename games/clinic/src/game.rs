@@ -88,6 +88,8 @@ pub enum Screen {
 }
 
 pub struct FrameInfo {
+    /// Contiguous range emitted by the player, including any attached robe.
+    pub player_objects: std::ops::Range<usize>,
     pub view_projection: Mat4,
     pub camera_position: Vec3,
     pub ambient: [f32; 3],
@@ -1321,6 +1323,7 @@ impl Game {
                     ));
                 }
             }
+            let player_start = objects.len();
             office.player.append_objects(objects);
             let patient_start = objects.len();
             if let Some(actor) = office.patients.actor() {
@@ -1376,6 +1379,7 @@ impl Game {
             }
             self.examination.append_tools(objects);
             return Some(FrameInfo {
+                player_objects: player_start..patient_start,
                 view_projection: office.camera.view_projection(aspect),
                 camera_position: office.camera.current.position,
                 ambient: office.level.ambient,
@@ -1398,7 +1402,9 @@ impl Game {
                 objects.push(crate::interaction_outline::render(*object, fade));
             }
         }
+        let player_start = objects.len();
         office.player.append_objects(objects);
+        let player_objects = player_start..objects.len();
         for prop in &location.props {
             prop.append_objects(objects);
         }
@@ -1409,6 +1415,7 @@ impl Game {
         let view_projection = location.camera.view_projection(aspect);
         let reflection = location.level.reflection(eye, view_projection);
         Some(FrameInfo {
+            player_objects,
             view_projection,
             camera_position: eye,
             ambient: location.level.ambient,
@@ -1579,7 +1586,9 @@ fn load_office(
         SPAWN_YAW,
         PLAYER_SCALE,
     )?;
-    if let Err(error) = assets.load_model(&crate::asset_paths::file(root, ROBE_ASSET)?) {
+    if let Err(error) =
+        crate::character::outfit::load_robe(assets, &crate::asset_paths::file(root, ROBE_ASSET)?)
+    {
         eprintln!("Cannot preload the robe: {error:#}");
     }
     report(LoadStage::Props);

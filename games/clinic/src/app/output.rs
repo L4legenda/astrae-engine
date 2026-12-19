@@ -1,8 +1,8 @@
 //! Render the 3D layer separately on high-density displays. Menus, text and
-//! pointer events always use the full window resolution. Captures bypass this.
+//! pointer events always use the full window resolution. Captures default to 1:1.
 use std::time::Instant;
 
-use astrae_platform::WindowSurface;
+use astrae_render::Gpu;
 use wgpu::util::{TextureBlitter, TextureBlitterBuilder};
 
 fn scene_size([width, height]: [u32; 2], dpi: f64, requested: Option<f64>) -> [u32; 2] {
@@ -17,26 +17,22 @@ fn scene_size([width, height]: [u32; 2], dpi: f64, requested: Option<f64>) -> [u
     [width, height].map(|n| ((f64::from(n) * scale).round() as u32).max(1))
 }
 
-pub(super) struct SceneOutput {
+#[derive(Default)]
+pub(crate) struct SceneOutput {
     pub size: [u32; 2],
     pub view: Option<wgpu::TextureView>,
     blitter: Option<TextureBlitter>,
 }
 
 impl SceneOutput {
-    pub fn new(surface: &WindowSurface, dpi: f64, preview: bool) -> Self {
-        let mut output = Self {
-            size: [0; 2],
-            view: None,
-            blitter: None,
-        };
-        output.resize(surface, dpi, preview);
-        output
-    }
-
-    pub fn resize(&mut self, surface: &WindowSurface, dpi: f64, preview: bool) {
-        let config = &surface.config;
-        let native = [config.width, config.height];
+    pub fn resize(
+        &mut self,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        native: [u32; 2],
+        dpi: f64,
+        preview: bool,
+    ) {
         let requested = std::env::var("ASTRAE_RENDER_SCALE")
             .ok()
             .and_then(|v| v.parse().ok());
@@ -45,6 +41,16 @@ impl SceneOutput {
         } else {
             scene_size(native, dpi, requested)
         };
+        self.prepare(gpu, format, native, size);
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        native: [u32; 2],
+        size: [u32; 2],
+    ) {
         if size == self.size && (size != native) == self.view.is_some() {
             return;
         }
@@ -53,9 +59,9 @@ impl SceneOutput {
             self.view = None;
             return;
         }
-        let device = &surface.gpu.device;
+        let device = &gpu.device;
         self.blitter.get_or_insert_with(|| {
-            TextureBlitterBuilder::new(device, config.format)
+            TextureBlitterBuilder::new(device, format)
                 .sample_type(wgpu::FilterMode::Linear)
                 .build()
         });
@@ -69,7 +75,7 @@ impl SceneOutput {
             dimension: wgpu::TextureDimension::D2,
             mip_level_count: 1,
             sample_count: 1,
-            format: config.format,
+            format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
@@ -78,12 +84,12 @@ impl SceneOutput {
 
     pub fn composite(
         &self,
-        surface: &WindowSurface,
+        gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
     ) {
         if let (Some(view), Some(blitter)) = (&self.view, &self.blitter) {
-            blitter.copy(&surface.gpu.device, encoder, view, target);
+            blitter.copy(&gpu.device, encoder, view, target);
         }
     }
 }
@@ -128,10 +134,12 @@ pub(super) struct WindowBenchmark {
     warmup: usize,
     count: usize,
     times: Vec<f64>,
+    detail_frames: usize,
+    pub auto_dialogue: bool,
 }
 
 impl WindowBenchmark {
-    pub fn new(count: usize) -> Self {
+    pub fn new(count: usize, auto_dialogue: bool) -> Self {
         let start = Instant::now();
         Self {
             start,
@@ -140,6 +148,8 @@ impl WindowBenchmark {
             warmup: 12,
             count,
             times: Vec::with_capacity(count),
+            detail_frames: 0,
+            auto_dialogue,
         }
     }
 
@@ -156,7 +166,23 @@ impl WindowBenchmark {
         self.missed_since = None;
     }
 
-    pub fn presented(&mut self, native: [u32; 2], scene: [u32; 2]) -> bool {
+    /// With automatic dialogue, measure the settled gameplay camera, including
+    /// the distant actor. Keep the default intro benchmark unchanged.
+    pub fn ready(&self, game: &crate::game::Game) -> anyhow::Result<bool> {
+        let ready = !self.auto_dialogue
+            || (!game.has_active_dialogue()
+                && (game.room != crate::rooms::Room::Office
+                    || game.office.as_ref().is_some_and(|office| {
+                        !office.flow.locks_controls() && office.camera.gameplay_ready()
+                    })));
+        anyhow::ensure!(
+            ready || self.start.elapsed().as_secs() < 45,
+            "Window benchmark could not reach the gameplay camera"
+        );
+        Ok(ready)
+    }
+
+    pub fn presented(&mut self, native: [u32; 2], scene: [u32; 2], detail: bool) -> bool {
         let now = Instant::now();
         let duration = now.duration_since(self.last).as_secs_f64() * 1000.0;
         self.last = now;
@@ -171,6 +197,7 @@ impl WindowBenchmark {
             return false;
         }
         self.times.push(duration);
+        self.detail_frames += usize::from(detail);
         if self.times.len() < self.count {
             return false;
         }
@@ -178,14 +205,15 @@ impl WindowBenchmark {
         let percentile = |q: f64| self.times[((self.count - 1) as f64 * q).round() as usize];
         let fps = self.count as f64 * 1000.0 / self.times.iter().sum::<f64>();
         println!(
-            "window {}x{} scene={}x{} vsync=on frames={} p50_ms={:.3} p95_ms={:.3} fps={fps:.1}",
+            "window {}x{} scene={}x{} vsync=on frames={} p50_ms={:.3} p95_ms={:.3} fps={fps:.1} detail_frames={}",
             native[0],
             native[1],
             scene[0],
             scene[1],
             self.count,
             percentile(0.5),
-            percentile(0.95)
+            percentile(0.95),
+            self.detail_frames,
         );
         true
     }
