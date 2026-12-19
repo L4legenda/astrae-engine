@@ -29,7 +29,7 @@ const PLAY_CAMERA: &str = "astrae.play_camera.v1";
 const LIGHT: &str = "astrae.directional_light.v1";
 const DISPLAY: &str = "astrae.display.v1";
 const SCENE_LIGHT: &str = "astrae.light.v1";
-pub(super) const ENVIRONMENT: &str = "astrae.environment.v1";
+pub const ENVIRONMENT: &str = "astrae.environment.v1";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Source {
@@ -148,11 +148,22 @@ pub fn legacy_json_from_slice(bytes: &[u8]) -> Result<Option<serde_json::Value>>
     )
 }
 
-pub fn cook(path: &Path, root: &Path) -> Result<Vec<u8>> {
+/// Resolve native projects with the same UID and linked-scene semantics used for cooking.
+pub fn resolved_level(path: &Path, root: &Path) -> Result<ResolvedScene> {
+    if is_packed(path) {
+        let bytes = format::read_limited(path, 512 << 20)?;
+        return Ok(format::PackedScene::open(&format::decompress(&bytes)?, None)?.unpack()?);
+    }
     let mut source = read_source(path)?;
     let index = registry::index(root)?;
     bind_scene_refs(&mut source, &index);
-    Ok(format::compress(&format::cook(&resolve(&source, root)?)?)?)
+    resolve(&source, root)
+}
+
+pub fn cook(path: &Path, root: &Path) -> Result<Vec<u8>> {
+    Ok(format::compress(&format::cook(&resolved_level(
+        path, root,
+    )?)?)?)
 }
 
 pub fn cook_to(path: &Path, output: &Path) -> Result<()> {
@@ -171,7 +182,7 @@ pub fn open(path: &Path, root: &Path) -> Result<Document> {
         let bytes = format::decompress(&bytes)?;
         let mut scene = format::PackedScene::open(&bytes, None)?.unpack()?;
         sort_entities(&mut scene);
-        return project(scene, root);
+        return project_level(&scene, root);
     }
     let mut source = read_source(path)?;
     let index = registry::index(root)?;
@@ -204,7 +215,7 @@ fn project_source(source: Scene, root: &Path, old: Option<&Source>) -> Result<Do
             id
         })
         .collect();
-    let mut document = project(resolved, root)?;
+    let mut document = project_level(&resolved, root)?;
     document.play_camera = document.play_camera.map(|id| handles[id as usize - 1]);
     for node in &mut document.nodes {
         node.id = handles[node.id as usize - 1];
@@ -293,14 +304,17 @@ fn sort_entities(scene: &mut ResolvedScene) {
         .sort_by(|left, right| (left.order, &left.id).cmp(&(right.order, &right.id)));
 }
 
-fn project(scene: ResolvedScene, root: &Path) -> Result<Document> {
+/// Project native and imported components into the same view used by the editor.
+/// Nodes correspond to resolved entities in the original order. Game loaders can
+/// retain custom components without interpreting transform or display overrides.
+pub fn project_level(scene: &ResolvedScene, root: &Path) -> Result<Document> {
     let ids: HashMap<_, _> = scene
         .entities
         .iter()
         .enumerate()
         .map(|(index, entity)| (entity.id.as_str(), index as u64 + 1))
         .collect();
-    let mut document = Document::new(scene.name);
+    let mut document = Document::new(scene.name.clone());
     for (index, entity) in scene.entities.iter().enumerate() {
         let resource = entity
             .model
@@ -479,7 +493,7 @@ pub(super) fn import_light(value: &serde_json::Value) -> Option<SceneLight> {
     if let Some(intensity) = value["intensity"].as_f64() {
         // Match native_lights_with_poses and the game. The PBR path
         // consumes scaled scene intensities, not raw lumens or candelas.
-        light.intensity = (intensity as f32 * 0.001).clamp(0., 100_000.);
+        light.intensity = crate::lighting::imported_intensity(intensity as f32);
     }
     if let Some(range) = value["range"].as_f64() {
         light.range = (range as f32).clamp(0.01, 10_000.);
@@ -503,7 +517,7 @@ pub(super) fn import_light(value: &serde_json::Value) -> Option<SceneLight> {
 }
 
 /// The exposure reference for scenes imported in Astrae's PBR light units.
-pub const BEVY_NEUTRAL_EV100: f32 = 6.0;
+pub const BEVY_NEUTRAL_EV100: f32 = crate::lighting::BEVY_NEUTRAL_EV100;
 
 pub(super) fn import_environment(value: &serde_json::Value) -> Option<Environment> {
     let settings = value.as_object()?;
@@ -527,7 +541,7 @@ pub(super) fn import_environment(value: &serde_json::Value) -> Option<Environmen
         environment.ambient = (brightness as f32 * 0.004).clamp(0., 8.);
     }
     if let Some(exposure) = value["exposure_ev100"].as_f64() {
-        environment.exposure = (BEVY_NEUTRAL_EV100 - exposure as f32).clamp(-12., 12.);
+        environment.exposure = crate::lighting::imported_exposure(exposure as f32);
     }
     environment.map = value["hdri_asset"]["asset"]
         .as_str()
@@ -655,7 +669,9 @@ impl Document {
             let kind = light["kind"].as_str().unwrap_or("point").to_owned();
             let color: [f32; 3] =
                 serde_json::from_value(light["color"].clone()).unwrap_or([1.0; 3]);
-            let intensity = light["intensity"].as_f64().unwrap_or(0.0) as f32 * 0.001;
+            let intensity = crate::lighting::imported_intensity(
+                light["intensity"].as_f64().unwrap_or(0.0) as f32,
+            );
             let range = light["range"].as_f64().unwrap_or(0.0) as f32;
             let shadows = light["shadows"].as_bool().unwrap_or(false);
             lights.push(NativeLight {

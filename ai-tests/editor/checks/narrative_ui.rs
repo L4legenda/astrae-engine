@@ -1,0 +1,920 @@
+//! Drive actual graph controls through egui, including intermediate frames.
+use super::*;
+use astrae_dialogue::{
+    Character, Portrait,
+    conditions::{Catalog, Operator, Rule, Value, Variable},
+};
+use egui::{
+    Context, Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2,
+};
+
+struct Canvas {
+    editor: Editor,
+    ctx: Context,
+    size: egui::Vec2,
+    time: f64,
+    toolbar: bool,
+    _project: tempfile::TempDir,
+}
+impl Canvas {
+    fn new() -> Self {
+        let (temp, _) = project();
+        let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
+        editor.create_story(false).unwrap();
+        editor
+            .stories
+            .current_mut()
+            .unwrap()
+            .add(NodeKind::Line, None);
+        let ctx = Context::default();
+        crate::theme::style(&ctx);
+        Self {
+            editor,
+            ctx,
+            size: vec2(1280., 814.),
+            time: 0.,
+            toolbar: false,
+            _project: temp,
+        }
+    }
+    fn frame(&mut self, events: Vec<Event>) -> FullOutput {
+        self.time += 0.075;
+        self.ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                predicted_dt: 0.075,
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                if self.toolbar {
+                    egui::Panel::top("tools")
+                        .frame(egui::Frame::NONE)
+                        .show_separator_line(false)
+                        .exact_size(50.)
+                        .show_inside(ui, |ui| {
+                            crate::ui::story_toolbar(ui, ui.max_rect().top(), &mut self.editor)
+                        });
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show_inside(ui, |ui| crate::ui::story_canvas(ui, &mut self.editor));
+                } else {
+                    crate::ui::story_canvas(ui, &mut self.editor);
+                }
+            },
+        )
+    }
+    fn settle(&mut self) -> FullOutput {
+        for _ in 0..8 {
+            self.frame(vec![]);
+        }
+        self.frame(vec![])
+    }
+    fn pointer(&mut self, pos: Pos2, pressed: bool) {
+        self.frame(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    fn click_at(&mut self, pos: Pos2) {
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.pointer(pos, true);
+        self.pointer(pos, false);
+    }
+    fn click(&mut self, text: &str) {
+        let pos = label(&self.settle(), text);
+        self.click_at(pos);
+    }
+    fn key(&mut self, key: Key, mut modifiers: Modifiers) {
+        // Match winit on Windows. TextEdit uses the platform command flag.
+        modifiers.command = modifiers.ctrl;
+        for pressed in [true, false] {
+            self.frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+    }
+    fn type_text(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.into())]);
+    }
+    fn line_mut(&mut self) -> &mut astrae_dialogue::DialogueNode {
+        let Content::Dialogue(doc) = &mut self.editor.stories.current_mut().unwrap().content else {
+            unreachable!()
+        };
+        doc.node_mut(1).unwrap()
+    }
+    fn line(&self) -> &astrae_dialogue::DialogueNode {
+        let Content::Dialogue(d) = &self.editor.stories.current().unwrap().content else {
+            unreachable!()
+        };
+        d.node(1).unwrap()
+    }
+}
+fn label(out: &FullOutput, title: &str) -> Pos2 {
+    let mut seen = vec![];
+    // The preview can have a button with the same text as a disabled
+    // card underneath it. Pick the frontmost visible match.
+    for shape in out.shapes.iter().rev() {
+        if let Shape::Text(t) = &shape.shape {
+            seen.push(t.galley.text());
+            let point = t.pos + t.galley.rect.center().to_vec2();
+            if t.galley.text() == title && shape.clip_rect.contains(point) {
+                return point;
+            }
+        }
+    }
+    panic!("Missing or clipped {title:?}: {seen:?}");
+}
+
+#[test]
+fn graph_search_matches_russian_answers_and_only_moves_the_view() {
+    let mut ui = Canvas::new();
+    ui.toolbar = true;
+    ui.line_mut().add_answer();
+    ui.line_mut().choices[0].text = "Ёжик в туманности".into();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    tab.selected = 0;
+    let before = tab.content.clone();
+    tab.zoom = 0.48;
+    tab.fitted_size = None;
+    ui.settle();
+    ui.key(Key::F, Modifiers::CTRL);
+    label(&ui.settle(), "Поиск по графу");
+    ui.type_text("туман ЕЖИК");
+    label(&ui.settle(), "Ответ 1  ·  Ёжик в туманности");
+    ui.key(Key::Enter, Modifiers::NONE);
+    let graph = ui.settle();
+    let tab = ui.editor.stories.current().unwrap();
+    assert_eq!(tab.content, before);
+    assert!(tab.popup.is_none() && tab.zoom >= 1.);
+    assert_eq!(tab.selected, 1);
+    label(&graph, "РЕПЛИКА #1");
+    ui.click("Поиск");
+    ui.type_text("#0");
+    ui.key(Key::Enter, Modifiers::NONE);
+    ui.settle();
+    let tab = ui.editor.stories.current().unwrap();
+    assert_eq!(tab.selected, 0);
+    assert_eq!(tab.content, before);
+}
+
+#[test]
+fn issues_and_target_picker_share_navigation_and_only_linking_changes_content() {
+    let mut ui = Canvas::new();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let Content::Dialogue(doc) = &mut tab.content else {
+        unreachable!()
+    };
+    let dest = doc.add(NodeKind::End, 1);
+    assert_eq!(dest, 2);
+    doc.node_mut(1).unwrap().set_output(0, None);
+    let problems = doc.node_warnings();
+    assert_eq!(
+        problems.iter().map(|v| v.node).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    let before = tab.content.clone();
+    ui.click(&format!("{}  ·  ещё 1", problems[0]));
+    label(&ui.settle(), "Замечания к графу");
+    ui.key(Key::ArrowDown, Modifiers::NONE);
+    ui.key(Key::Enter, Modifiers::NONE);
+    ui.settle();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    assert_eq!(tab.content, before);
+    assert_eq!(tab.selected, 2);
+    tab.link = Some((1, 0));
+    ui.size = vec2(493., 310.);
+    let hint = ui.settle();
+    for title in ["+ Реплика", "+ Конец", "Список нод", "Другой диалог"]
+    {
+        label(&hint, title);
+    }
+    ui.click("Список нод");
+    label(&ui.settle(), "Выберите ноду для перехода");
+    ui.type_text("#2");
+    ui.key(Key::Enter, Modifiers::NONE);
+    ui.settle();
+    assert_eq!(ui.line().output_target(0), Some(2));
+    let tab = ui.editor.stories.current_mut().unwrap();
+    assert!(tab.link.is_none() && tab.popup.is_none());
+    tab.history(false);
+    assert_eq!(tab.content, before);
+}
+
+#[test]
+fn compact_toolbar_and_overview_work_without_horizontal_scrolling() {
+    let mut ui = Canvas::new();
+    ui.toolbar = true;
+    for width in [493., 624., 664., 724., 873., 874., 900., 1124., 1320.] {
+        ui.size = vec2(width, 420.);
+        let output = ui.settle();
+        let save = label(&output, "Сохранить");
+        assert!(
+            save.x < width - 34. && save.y < 45.,
+            "save outside {width} at {save:?}"
+        );
+        if width >= 624. {
+            label(&output, "Проверить");
+        }
+        if width >= 664. {
+            label(&output, "Переменные");
+        }
+        if width >= 724. {
+            label(&output, "Поиск");
+        }
+        label(
+            &output,
+            if width >= 874. {
+                "+ Другой диалог"
+            } else {
+                "Добавить"
+            },
+        );
+    }
+    ui.size = vec2(493., 254.);
+    ui.click("Добавить");
+    let menu = ui.settle();
+    let end = label(&menu, "Конец");
+    ui.click_at(end);
+    // New nodes open at editing scale. Fit the entire graph for the overview.
+    label(&ui.settle(), "ЗАВЕРШЕНИЕ #2");
+    ui.editor.stories.current_mut().unwrap().fitted_size = Some(egui::Vec2::ZERO);
+    let graph = ui.settle();
+    let card = label(&graph, "Конец #2");
+    ui.click_at(card);
+    ui.click_at(card);
+    label(&ui.settle(), "ЗАВЕРШЕНИЕ #2");
+    let tab = ui.editor.stories.current().unwrap();
+    assert_eq!(tab.selected, 2);
+    assert!(tab.zoom >= 1.);
+}
+
+#[test]
+fn inline_continuation_is_one_undo_and_following_an_existing_link_is_view_only() {
+    let mut ui = Canvas::new();
+    let before = ui.editor.stories.current().unwrap().content.clone();
+    ui.click("Продолжение");
+    ui.settle();
+    assert_eq!(ui.line().output_target(0), Some(2));
+    let after = ui.editor.stories.current().unwrap().content.clone();
+    ui.click("К ноде #2");
+    ui.settle();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    assert_eq!(tab.selected, 2);
+    assert_eq!(tab.content, after);
+    tab.history(false);
+    assert_eq!(tab.content, before);
+}
+
+#[test]
+fn answer_reorder_menu_moves_the_entire_choice_and_has_one_undo() {
+    let mut ui = Canvas::new();
+    let n = ui.line_mut();
+    n.add_answer();
+    n.add_answer();
+    n.choices[0].text = "Первая ветка".into();
+    n.choices[0].condition.rules.push(Rule {
+        variable: 1,
+        operator: Operator::Eq,
+        value: Value::Flag(true),
+    });
+    n.set_output(0, Some(1));
+    let before = n.clone();
+    let graph = ui.settle();
+    let zoom = ui.editor.stories.current().unwrap().zoom;
+    ui.click_at(label(&graph, "01") - vec2(20. * zoom, 0.));
+    ui.click("Переместить ниже");
+    ui.settle();
+    assert_eq!(ui.line().choices[1], before.choices[0]);
+    ui.editor.stories.current_mut().unwrap().history(false);
+    assert_eq!(ui.line(), &before);
+}
+
+#[test]
+fn preview_shortcuts_keep_original_choice_numbers_and_reveal_the_source() {
+    let mut ui = Canvas::new();
+    ui.editor.stories.catalog = Catalog {
+        next_id: 3,
+        variables: [
+            (
+                1,
+                Variable {
+                    name: "Доступ".into(),
+                    default: Value::Flag(false),
+                },
+            ),
+            (
+                2,
+                Variable {
+                    name: "Число".into(),
+                    default: Value::Number(17),
+                },
+            ),
+        ]
+        .into(),
+    };
+    ui.editor.stories.catalog.save(&ui.editor.root).unwrap();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let Content::Dialogue(doc) = &mut tab.content else {
+        unreachable!()
+    };
+    let line = doc.node_mut(1).unwrap();
+    line.text = "Дверь закрыта".into();
+    line.add_answer();
+    line.add_answer();
+    line.choices[0].text = "Открыть дверь".into();
+    line.choices[0].condition.rules.push(Rule {
+        variable: 1,
+        operator: Operator::Eq,
+        value: Value::Flag(true),
+    });
+    line.choices[1].text = "Вернуться".into();
+    for i in 0..2 {
+        let dest = doc.add(NodeKind::End, 1);
+        doc.node_mut(dest).unwrap().text = format!("Финал {i}");
+        doc.node_mut(1).unwrap().set_output(i, Some(dest));
+    }
+    let before = tab.content.clone();
+    ui.editor.preview_story().unwrap();
+    let preview = ui.settle();
+    label(&preview, "2");
+    ui.key(Key::Num1, Modifiers::NONE);
+    label(&ui.settle(), "К ноде #1");
+    ui.click("+ Тестовые значения");
+    ui.click("17");
+    ui.key(Key::Num2, Modifiers::NONE);
+    ui.type_text("2");
+    assert!(
+        ui.editor
+            .stories
+            .current()
+            .unwrap()
+            .preview
+            .as_ref()
+            .unwrap()
+            .player
+            .current_line()
+            .unwrap()
+            .text
+            == "Дверь закрыта"
+    );
+    ui.click("Сбросить тестовые значения");
+    ui.key(Key::Num2, Modifiers::NONE);
+    let end = ui.settle();
+    label(&end, "Финал 1");
+    label(&end, "Разговор завершён");
+    ui.click("К ноде #3");
+    ui.settle();
+    let tab = ui.editor.stories.current().unwrap();
+    assert!(tab.preview.is_none());
+    assert_eq!(tab.selected, 3);
+    assert_eq!(tab.content, before);
+}
+
+#[test]
+fn compact_text_draft_survives_cancel_and_has_local_search_and_history() {
+    let mut ui = Canvas::new();
+    ui.line_mut().text = "Сигнал. Сигнал.".into();
+    let original = ui.line().clone();
+    ui.click("Редактор");
+    ui.size = vec2(493., 254.);
+    label(&ui.settle(), "Применить · Ctrl+Enter");
+    ui.key(Key::F, Modifiers::CTRL);
+    ui.settle();
+    ui.type_text("СИгнал");
+    let found = ui.settle();
+    label(&found, "Всего 2");
+    ui.key(Key::Enter, Modifiers::NONE);
+    label(&ui.settle(), "1 / 2");
+    ui.click("Заменить на");
+    ui.type_text("Маяк");
+    ui.click("Заменить все");
+    assert_eq!(
+        ui.editor
+            .stories
+            .current()
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .draft
+            .text,
+        "Маяк. Маяк."
+    );
+    ui.key(Key::Escape, Modifiers::NONE);
+    ui.click("Отмена");
+    label(&ui.settle(), "Применить изменения текста?");
+    ui.click("К тексту");
+    ui.settle();
+    assert_eq!(ui.line(), &original);
+    ui.key(Key::Z, Modifiers::CTRL);
+    assert_eq!(
+        ui.editor
+            .stories
+            .current()
+            .unwrap()
+            .text_edit
+            .as_ref()
+            .unwrap()
+            .draft
+            .text,
+        original.text
+    );
+    ui.key(Key::Y, Modifiers::CTRL);
+    ui.key(Key::Enter, Modifiers::CTRL);
+    assert_eq!(ui.line().text, "Маяк. Маяк.");
+    assert!(ui.editor.stories.current().unwrap().text_edit.is_none());
+    ui.editor.stories.current_mut().unwrap().history(false);
+    assert_eq!(ui.line(), &original);
+}
+
+#[test]
+fn keyboard_portrait_selection_scrolls_the_strip_and_changes_only_the_line() {
+    let mut ui = Canvas::new();
+    let story = ui.editor.stories.active.unwrap();
+    ui.editor.create_story(true).unwrap();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let path = tab.path.clone();
+    let person = tab.id;
+    let character = Character {
+        version: 1,
+        name: "Астра".into(),
+        description: "Навигатор".into(),
+        portraits: (0..9)
+            .map(|i| Portrait {
+                label: format!("Образ {i}"),
+                uid: Some(format!("uid-{i}")),
+                path: format!("{i}.png"),
+            })
+            .collect(),
+    };
+    tab.content = Content::Character(character.clone());
+    ui.editor.stories.active = Some(story);
+    ui.line_mut().speaker = Some(path.to_string_lossy().into_owned());
+    ui.click("Астра");
+    ui.size = vec2(493., 254.);
+    let popup = ui.settle();
+    label(&popup, "Портрет");
+    label(&popup, "Текущий");
+    ui.key(Key::ArrowLeft, Modifiers::NONE);
+    label(&ui.settle(), "Образ 8");
+    ui.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(ui.line().portrait, 8);
+    ui.editor.stories.current_mut().unwrap().history(false);
+    assert_eq!(ui.line().portrait, 0);
+    assert_eq!(
+        ui.editor.stories.get(person).unwrap().content,
+        Content::Character(character)
+    );
+}
+
+#[test]
+fn compact_rules_keep_apply_visible_and_reject_invalid_numbers() {
+    use crate::editor::narrative::Popup;
+    let mut ui = Canvas::new();
+    ui.editor.stories.catalog = Catalog {
+        next_id: 3,
+        variables: [
+            (
+                1,
+                Variable {
+                    name: "Число".into(),
+                    default: Value::Number(0),
+                },
+            ),
+            (
+                2,
+                Variable {
+                    name: "Ключ".into(),
+                    default: Value::Flag(false),
+                },
+            ),
+        ]
+        .into(),
+    };
+    ui.line_mut().condition.rules = vec![
+        Rule {
+            variable: 1,
+            operator: Operator::Ge,
+            value: Value::Number(17),
+        },
+        Rule {
+            variable: 2,
+            operator: Operator::Eq,
+            value: Value::Flag(false),
+        },
+    ];
+    let before = ui.line().clone();
+    ui.size = vec2(493., 254.);
+    ui.editor.stories.current_mut().unwrap().popup = Some(Popup::Condition(1, None));
+    ui.click("Хотя бы одно");
+    ui.click("Да");
+    ui.click("17");
+    ui.key(Key::A, Modifiers::CTRL);
+    ui.type_text("-");
+    label(&ui.settle(), "Введите целое число.");
+    ui.click("Применить");
+    assert_eq!(ui.line(), &before);
+    assert!(ui.editor.stories.current().unwrap().popup.is_some());
+    ui.click("-");
+    ui.key(Key::A, Modifiers::CTRL);
+    ui.type_text("-13");
+    ui.click("Применить");
+    assert_eq!(ui.line().condition.rules[0].value, Value::Number(-13));
+    assert_eq!(ui.line().condition.rules[1].value, Value::Flag(true));
+    assert!(ui.line().condition.any);
+    ui.editor.stories.current_mut().unwrap().history(false);
+    assert_eq!(ui.line(), &before);
+}
+
+#[test]
+fn navigation_reveals_an_offscreen_answer_in_a_tall_card() {
+    let mut ui = Canvas::new();
+    ui.size = vec2(740., 410.);
+    let line = ui.line_mut();
+    for i in 0..16 {
+        line.add_answer();
+        line.set_output(i, Some(1));
+    }
+    line.choices[15].text = "Запасной выход".into();
+    line.choices[15].condition.rules.push(Rule {
+        variable: 402,
+        operator: Operator::Eq,
+        value: Value::Flag(true),
+    });
+    let before = line.clone();
+    ui.settle();
+    ui.key(Key::F, Modifiers::CTRL);
+    ui.settle();
+    ui.type_text("запасной");
+    ui.key(Key::Enter, Modifiers::NONE);
+    label(&ui.settle(), "Запасной выход");
+    let tab = ui.editor.stories.current_mut().unwrap();
+    tab.fitted_size = Some(egui::Vec2::ZERO);
+    let graph = ui.settle();
+    let problem = label(
+        &graph,
+        "Реплика #1 · заново выберите переменную для ответа 16",
+    );
+    ui.click_at(problem);
+    label(&ui.settle(), "Замечания к графу");
+    ui.key(Key::Enter, Modifiers::NONE);
+    label(&ui.settle(), "Запасной выход");
+    assert_eq!(ui.line(), &before);
+}
+
+#[test]
+fn fit_shows_both_ends_of_a_large_graph_and_double_click_restores_editing() {
+    let mut ui = Canvas::new();
+    ui.toolbar = true;
+    let tab = ui.editor.stories.current_mut().unwrap();
+    for _ in 0..11 {
+        tab.add(NodeKind::Line, None);
+    }
+    let before = tab.content.clone();
+    ui.click("Весь граф");
+    let graph = ui.settle();
+    let start = label(&graph, "#0");
+    let last = label(&graph, "#12");
+    assert!(start.x > 10. && last.x < ui.size.x - 10.);
+    ui.click_at(last);
+    ui.click_at(last);
+    let editing = ui.settle();
+    label(&editing, "РЕПЛИКА #12");
+    let tab = ui.editor.stories.current().unwrap();
+    assert_eq!(tab.selected, 12);
+    assert_eq!(tab.content, before);
+    assert!(tab.zoom >= 1.);
+}
+
+#[test]
+fn preview_opens_the_linked_draft_at_the_actual_line_without_creating_a_tab() {
+    let mut ui = Canvas::new();
+    ui.line_mut().text = "Несохранённая реплика".into();
+    let linked = ui.editor.stories.current_mut().unwrap();
+    linked.selected = 0;
+    let linked_id = linked.id;
+    let path = linked.path.clone();
+    let draft = linked.content.clone();
+
+    ui.editor.create_story(false).unwrap();
+    let origin = ui.editor.stories.current_mut().unwrap();
+    origin.link = Some((0, 0));
+    origin.add(NodeKind::Jump, None);
+    let Content::Dialogue(doc) = &mut origin.content else {
+        unreachable!()
+    };
+    doc.nodes[1].dialogue = Some(path.to_string_lossy().replace('\\', "/"));
+    let before = origin.content.clone();
+
+    ui.editor.preview_story().unwrap();
+    label(&ui.settle(), "Несохранённая реплика");
+    ui.click("К ноде #1");
+    ui.settle();
+    let current = ui.editor.stories.current().unwrap();
+    assert_eq!(current.id, linked_id);
+    assert_eq!(current.selected, 1);
+    assert_eq!(current.content, draft);
+    assert!(current.dirty());
+    assert_eq!(ui.editor.stories.tabs.len(), 2);
+    assert_eq!(ui.editor.stories.tabs[1].content, before);
+    assert!(ui.editor.stories.tabs.iter().all(|t| t.preview.is_none()));
+}
+
+#[test]
+fn header_condition_keeps_the_comparison_visible_and_opens_the_right_node() {
+    let mut ui = Canvas::new();
+    let name = "Количество расшифрованных сигналов с орбитальной станции";
+    ui.editor.stories.catalog.variables.insert(
+        1,
+        Variable {
+            name: name.into(),
+            default: Value::Number(0),
+        },
+    );
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let Content::Dialogue(d) = &mut tab.content else {
+        unreachable!()
+    };
+    let line = d.node_mut(1).unwrap();
+    line.condition.rules.push(Rule {
+        variable: 1,
+        operator: Operator::Ge,
+        value: Value::Number(17),
+    });
+    let before = line.clone();
+    for zoom in [0.65, 1., 1.5] {
+        let tab = ui.editor.stories.current_mut().unwrap();
+        tab.zoom = zoom;
+        tab.pan = vec2(40., 15.) - egui::Vec2::from(before.position) * zoom;
+        tab.fitted_size = None;
+        let graph = ui.settle();
+        let comparison = label(&graph, "≥ 17");
+        let title = label(&graph, "РЕПЛИКА #1");
+        assert!(title.x < label(&graph, name).x && label(&graph, name).x < comparison.x);
+        for (text, elided) in [(name, true), ("≥ 17", false), ("РЕПЛИКА #1", false)] {
+            assert!(graph.shapes.iter().any(|s| matches!(
+                &s.shape, Shape::Text(t) if t.galley.text() == text && t.galley.elided == elided
+            )));
+        }
+        ui.click_at(comparison);
+        label(&ui.settle(), "Условие");
+        assert_eq!(ui.editor.stories.current().unwrap().selected, 1);
+        ui.click("×");
+        label(&ui.settle(), "Без проверок условие всегда выполняется.");
+        ui.key(Key::Escape, Modifiers::NONE);
+        assert!(ui.editor.stories.current().unwrap().popup.is_none());
+        assert_eq!(ui.line(), &before);
+    }
+}
+
+#[test]
+fn a_form_opened_from_a_short_library_has_room_to_grow() {
+    let mut ui = Canvas::new();
+    ui.editor.stories.catalog = Catalog {
+        next_id: 2,
+        variables: [(
+            1,
+            Variable {
+                name: "Ключ найден".into(),
+                default: Value::Flag(false),
+            },
+        )]
+        .into(),
+    };
+    ui.editor.stories.show_variables = true;
+    let start = ui.settle();
+    label(&start, "Ключ найден");
+    let create = label(&start, "Создать");
+    ui.click_at(create);
+    let form = ui.settle();
+    let top = label(&form, "Новая переменная");
+    let bottom = label(&form, "Создать");
+    assert!(bottom.y - top.y > 245.);
+    let input = label(&form, "Флаг (да / нет)");
+    ui.click_at(input);
+    ui.click("Целое число");
+    label(&ui.settle(), "Целое число");
+    ui.click("Отмена");
+    label(&ui.settle(), "Ключ найден");
+    ui.key(Key::Escape, Modifiers::NONE);
+    assert!(!ui.editor.stories.show_variables);
+    assert_eq!(ui.editor.stories.catalog.variables.len(), 1);
+}
+
+#[test]
+fn line_portrait_is_local_and_preserves_character_metadata() {
+    let mut ui = Canvas::new();
+    let story = ui.editor.stories.active.unwrap();
+    ui.editor.create_story(true).unwrap();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let path = tab.path.clone();
+    let character = Character {
+        version: 1,
+        name: "Астра".into(),
+        description: String::new(),
+        portraits: ["calm", "alert"]
+            .map(|key| Portrait {
+                uid: Some(format!("uid-{key}")),
+                label: key.into(),
+                path: format!("{key}.png"),
+            })
+            .into(),
+    };
+    tab.content = Content::Character(character.clone());
+    let person = tab.id;
+    ui.editor.stories.active = Some(story);
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let Content::Dialogue(doc) = &mut tab.content else {
+        unreachable!()
+    };
+    doc.node_mut(1).unwrap().speaker = Some(path.to_string_lossy().to_string());
+    ui.click("Астра");
+    let menu = ui.settle();
+    let pos = label(&menu, "Портрет");
+    ui.click_at(pos + vec2(70., 40.));
+    assert_eq!(ui.line().portrait, 1);
+    assert!(ui.editor.stories.current().unwrap().popup.is_none());
+    assert_eq!(
+        ui.editor.stories.get(person).unwrap().content,
+        Content::Character(character)
+    );
+    ui.editor.stories.current_mut().unwrap().history(false);
+    assert_eq!(ui.line().portrait, 0);
+}
+
+#[test]
+fn text_styles_and_color_are_cancellable_and_commit_as_one_edit() {
+    let mut ui = Canvas::new();
+    let before = ui.line().clone();
+    ui.click("Редактор");
+    ui.click("Выделить всё");
+    ui.click("B");
+    ui.click("Цвет #F1EEE6");
+    let dlg = ui.settle();
+    label(&dlg, "Цвет выделенного текста");
+    ui.key(Key::Escape, Modifiers::NONE);
+    let session = ui
+        .editor
+        .stories
+        .current()
+        .unwrap()
+        .text_edit
+        .as_ref()
+        .unwrap();
+    assert!(session.color.is_none());
+    assert_eq!(session.draft.selected_format().color, None);
+    assert_eq!(&before, ui.line());
+    ui.click("Цвет #F1EEE6");
+    ui.click("F1EEE6");
+    ui.key(Key::A, Modifiers::CTRL);
+    ui.frame(vec![Event::Text("#7FB7FF".into())]);
+    ui.click("ОК");
+    let session = ui
+        .editor
+        .stories
+        .current()
+        .unwrap()
+        .text_edit
+        .as_ref()
+        .unwrap();
+    assert_eq!(session.draft.selected_format().color, Some([127, 183, 255]));
+    assert!(session.draft.selected_format().bold);
+    ui.click("Применить · Ctrl+Enter");
+    assert!(ui.editor.stories.current().unwrap().text_edit.is_none());
+    assert_eq!(ui.line().text, before.text);
+    assert!(!ui.line().text_spans.is_empty());
+    ui.editor.stories.current_mut().unwrap().history(false);
+    assert_eq!(&before, ui.line());
+}
+
+#[test]
+fn answer_drag_previews_moving_rows_and_commits_only_on_valid_release() {
+    let mut ui = Canvas::new();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let Content::Dialogue(d) = &mut tab.content else {
+        unreachable!()
+    };
+    for (i, name) in ["Один", "Два", "Три"].into_iter().enumerate() {
+        let line = d.node_mut(1).unwrap();
+        line.add_answer();
+        line.choices[i].text = name.into();
+        line.set_output(i, Some(1));
+    }
+    let before = ui.line().clone();
+    for (zoom, commit) in [(0.65, false), (1.2, true)] {
+        let tab = ui.editor.stories.current_mut().unwrap();
+        tab.zoom = zoom;
+        tab.pan = vec2(40., 15.) - egui::Vec2::from(before.position) * zoom;
+        tab.fitted_size = None;
+        let graph = ui.settle();
+        let grip = label(&graph, "01") - vec2(20. * zoom, 0.);
+        let end = label(&graph, "03") - vec2(20. * zoom, 0.);
+        ui.frame(vec![Event::PointerMoved(grip)]);
+        ui.pointer(grip, true);
+        ui.frame(vec![Event::PointerMoved(end)]);
+        let moving = ui.settle();
+        assert!(label(&moving, "Один").y > label(&moving, "Три").y);
+        assert!((label(&moving, "01").y - end.y).abs() < 2.);
+        assert_eq!(ui.line(), &before);
+        if !commit {
+            ui.key(Key::Escape, Modifiers::NONE);
+        }
+        ui.pointer(end, false);
+        if commit {
+            assert_eq!(ui.line().choices[2], before.choices[0]);
+            ui.editor.stories.current_mut().unwrap().history(false);
+        }
+        assert_eq!(ui.line(), &before);
+    }
+}
+
+#[test]
+fn deleting_a_card_and_appending_answers_keep_the_canvas_still() {
+    let mut ui = Canvas::new();
+    let before = label(&ui.settle(), "НАЧАЛО");
+    ui.click("+ Вариант ответа");
+    assert_eq!(label(&ui.settle(), "НАЧАЛО"), before);
+    ui.editor.stories.current_mut().unwrap().delete_node();
+    assert_eq!(label(&ui.settle(), "НАЧАЛО"), before);
+    ui.editor.stories.current_mut().unwrap().history(false);
+    assert_eq!(label(&ui.settle(), "НАЧАЛО"), before);
+    ui.editor
+        .stories
+        .current_mut()
+        .unwrap()
+        .add(NodeKind::End, None);
+    label(&ui.settle(), "ЗАВЕРШЕНИЕ #2");
+}
+
+#[test]
+fn preview_distinguishes_unfinished_lines_and_endings() {
+    let mut ui = Canvas::new();
+    ui.editor.preview_story().unwrap();
+    label(&ui.settle(), "Подключите выход к следующей ноде");
+    ui.editor.preview_story().unwrap();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    tab.link = Some((1, 0));
+    tab.add(NodeKind::End, None);
+    let Content::Dialogue(d) = &mut tab.content else {
+        unreachable!()
+    };
+    d.node_mut(2).unwrap().text = "Финал".into();
+    ui.editor.preview_story().unwrap();
+    ui.click("Продолжить");
+    let end = ui.settle();
+    label(&end, "Разговор завершён");
+    label(&end, "Финал");
+    ui.click("Начать заново");
+    label(&ui.settle(), "Продолжить");
+}
+
+#[test]
+fn preview_test_values_remain_local_and_reset_together() {
+    let mut ui = Canvas::new();
+    ui.editor.stories.catalog = Catalog {
+        next_id: 3,
+        variables: [
+            (
+                1,
+                Variable {
+                    name: "Готов".into(),
+                    default: Value::Flag(true),
+                },
+            ),
+            (
+                2,
+                Variable {
+                    name: "Число".into(),
+                    default: Value::Number(17),
+                },
+            ),
+        ]
+        .into(),
+    };
+    ui.editor.preview_story().unwrap();
+    ui.click("+ Тестовые значения");
+    ui.click("Да");
+    ui.click("17");
+    ui.key(Key::A, Modifiers::CTRL);
+    ui.frame(vec![Event::Text("-3".into())]);
+    let sheet = ui.settle();
+    label(&sheet, "Изменено · по умолчанию Да");
+    label(&sheet, "Изменено · по умолчанию 17");
+    assert_eq!(ui.editor.stories.tests.get(&1), Some(&Value::Flag(false)));
+    assert_eq!(ui.editor.stories.tests.get(&2), Some(&Value::Number(-3)));
+    ui.click("Сбросить тестовые значения");
+    assert!(ui.editor.stories.tests.is_empty());
+    label(&ui.settle(), "17");
+    assert_eq!(
+        ui.editor.stories.catalog.variables[&2].default,
+        Value::Number(17)
+    );
+}

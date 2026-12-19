@@ -35,10 +35,12 @@ pub fn install_buttons(
     });
 }
 
+type ButtonUniform = [[f32; 4]; 5];
+
 struct ButtonFx {
     id: egui::Id,
     frame: u64,
-    values: [[f32; 4]; 4],
+    values: ButtonUniform,
 }
 
 #[derive(Clone, Default)]
@@ -58,6 +60,10 @@ enum ButtonStyle {
         strength: f32,
         border: f32,
         afterglow: bool,
+    },
+    Dialogue {
+        primary: bool,
+        corners: egui::CornerRadius,
     },
     Manager(ManagerActionFx),
 }
@@ -92,6 +98,17 @@ pub fn paint_outline_button_fx(ui: &egui::Ui, response: &egui::Response, radius:
     paint_editor_button(ui, response, radius, 0.75, 1., false);
 }
 
+/// Let the originating ripple finish while a picker or a modal above the
+/// graph owns input. Disabled controls still cannot start a new interaction.
+pub fn paint_dialogue_button_fx(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    corners: egui::CornerRadius,
+    primary: bool,
+) {
+    paint_button_effect(ui, response, 0., ButtonStyle::Dialogue { primary, corners });
+}
+
 fn paint_editor_button(
     ui: &egui::Ui,
     response: &egui::Response,
@@ -119,7 +136,8 @@ fn paint_button_effect(
     style: ButtonStyle,
 ) -> egui::Vec2 {
     let rect = response.rect;
-    if !response.enabled() || !rect.is_positive() || !ui.is_rect_visible(rect) {
+    let dialogue = matches!(style, ButtonStyle::Dialogue { .. });
+    if (!response.enabled() && !dialogue) || !rect.is_positive() || !ui.is_rect_visible(rect) {
         return egui::Vec2::ZERO;
     }
     let ctx = ui.ctx();
@@ -139,16 +157,27 @@ fn paint_button_effect(
             afterglow,
             ..
         } => (strength, 1.2, afterglow, false),
+        ButtonStyle::Dialogue { primary, .. } => {
+            (if primary { 0.6 } else { 1. }, 1.2, false, false)
+        }
         ButtonStyle::Manager(fx) => (1., 0.85, false, fx.keyboard_activation),
     };
     let hovered = response.hovered();
-    let pressed = response.is_pointer_button_down_on() && (!manager || primary_down);
+    let pressed =
+        response.enabled() && response.is_pointer_button_down_on() && (!manager || primary_down);
     let activated = keyboard_shortcut || response.clicked();
     let activated_from_key = manager
         && (keyboard_shortcut || (activated && !response.clicked_by(egui::PointerButton::Primary)));
     let uv = |point: egui::Pos2| {
         ((point - rect.min) / rect.size()).clamp(egui::Vec2::ZERO, egui::Vec2::splat(1.))
     };
+    let focus_strength =
+        if dialogue && response.enabled() && crate::theme::keyboard_focused(ui, response) {
+            0.5
+        } else {
+            0.
+        };
+    let hover_target = if hovered { 1. } else { focus_strength };
     let cursor = response.hover_pos().map(uv);
     let activation_at = response.interact_pointer_pos().map(uv);
     let center = egui::Vec2::splat(0.5);
@@ -209,7 +238,7 @@ fn paint_button_effect(
         } else {
             0.
         };
-        motion.hover = smooth(motion.hover, f32::from(hovered), 14.);
+        motion.hover = smooth(motion.hover, hover_target, 14.);
         motion.press = smooth(motion.press, pressure, 26.);
         motion.was_pressed = pressed;
         motion.last_frame = Some(time);
@@ -231,7 +260,7 @@ fn paint_button_effect(
             origin,
             click_age,
             click_origin,
-            motion.hover != f32::from(hovered)
+            motion.hover != hover_target
                 || motion.press != pressure
                 || age < ripple_end
                 || click_age < 0.55,
@@ -258,12 +287,21 @@ fn paint_button_effect(
         ButtonStyle::Editor { border, .. } => {
             [click_age, click_origin.x, click_origin.y, border * scale]
         }
+        ButtonStyle::Dialogue { .. } => [click_age, click_origin.x, click_origin.y, 0.],
         ButtonStyle::Manager(fx) => [
             f32::from(fx.primary),
             selection,
             f32::from(keyboard_focus),
             0.,
         ],
+    };
+    // Match the individual corners of split controls, including the
+    // flat seam between a card's title and its delete button.
+    let radii = match style {
+        ButtonStyle::Dialogue { corners: c, .. } => {
+            [c.nw, c.ne, c.sw, c.se].map(|r| f32::from(r) * scale)
+        }
+        _ => [radius * scale; 4],
     };
     let values = [
         [hover, press, age, strength],
@@ -275,6 +313,7 @@ fn paint_button_effect(
             radius * scale,
         ],
         details,
+        radii,
     ];
     ui.painter().add(Callback::new_paint_callback(
         rect,
@@ -310,10 +349,12 @@ impl CallbackTrait for ButtonFx {
                 .uniforms
                 .retain(|_, (last, _)| self.frame.saturating_sub(*last) <= 90);
         }
-        let (last, data) = effect
-            .uniforms
-            .entry(self.id)
-            .or_insert_with(|| (self.frame, Uniform::new(device, &effect.pipeline, 64)));
+        let (last, data) = effect.uniforms.entry(self.id).or_insert_with(|| {
+            (
+                self.frame,
+                Uniform::new(device, &effect.pipeline, size_of::<ButtonUniform>() as u64),
+            )
+        });
         *last = self.frame;
         let mut values = self.values;
         if effect.manager_srgb {

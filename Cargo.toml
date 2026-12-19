@@ -9,7 +9,10 @@ members = [
     "crates/editor",
     "crates/scene-format",
     "crates/mcp",
-    "crates/clinic",
+    "crates/dialogue",
+    "crates/navigation",
+    "crates/level",
+    "crates/physics",
 ]
 default-members = ["crates/app"]
 resolver = "3"
@@ -25,7 +28,7 @@ astrae-ecs = { path = "crates/ecs" }
 astrae-assets = { path = "crates/assets" }
 astrae-render = { path = "crates/render" }
 astrae-platform = { path = "crates/platform" }
-astrae-clinic = { path = "crates/clinic" }
+astrae-dialogue = { path = "crates/dialogue" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"

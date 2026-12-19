@@ -1,0 +1,9 @@
+[package]
+name = "astrae-physics"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glam.workspace = true
+rapier3d = "0.36.1"

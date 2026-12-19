@@ -177,7 +177,6 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "astrae-assets",
- "astrae-clinic",
  "astrae-ecs",
  "astrae-platform",
  "astrae-render",
@@ -188,6 +187,7 @@ dependencies = [
  "serde_json",
  "wgpu",
  "winit",
+ "winresource",
 ]
 
 [[package]]
@@ -218,29 +218,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "astrae-clinic"
+name = "astrae-dialogue"
 version = "0.2.0"
 dependencies = [
- "ab_glyph",
  "anyhow",
  "astrae-assets",
- "astrae-audio",
- "astrae-platform",
- "astrae-render",
- "bevy-scene-format",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "glam 0.30.10",
- "half",
- "image",
- "pollster",
- "rapier3d",
  "serde",
  "serde_json",
  "tempfile",
- "wgpu",
- "winit",
 ]
 
 [[package]]
@@ -253,6 +238,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "astrae-assets",
+ "astrae-dialogue",
  "astrae-platform",
  "astrae-render",
  "bevy-scene-format",
@@ -269,6 +255,21 @@ dependencies = [
  "tempfile",
  "wgpu",
  "winit",
+ "winresource",
+]
+
+[[package]]
+name = "astrae-level"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "astrae-assets",
+ "astrae-render",
+ "bevy-scene-format",
+ "glam 0.30.10",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -280,6 +281,21 @@ dependencies = [
  "astrae-assets",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "astrae-navigation"
+version = "0.2.0"
+dependencies = [
+ "glam 0.30.10",
+]
+
+[[package]]
+name = "astrae-physics"
+version = "0.2.0"
+dependencies = [
+ "glam 0.30.10",
+ "rapier3d",
 ]
 
 [[package]]
@@ -308,6 +324,7 @@ dependencies = [
  "image",
  "pollster",
  "ruzstd",
+ "serde",
  "wgpu",
 ]
 
@@ -4126,6 +4143,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "version_check",
 ]
 
 [[package]]

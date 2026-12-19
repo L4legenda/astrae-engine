@@ -1,7 +1,31 @@
-use winit::window::{Window, WindowAttributes};
+use winit::window::{Icon, Window, WindowAttributes};
+
+pub const LOGO_SIDE: u16 = 48;
+pub const LOGO: &[u8; LOGO_SIDE as usize * LOGO_SIDE as usize * 4] = include_bytes!("../logo.rgba");
+
+#[cfg(any(windows, target_os = "macos"))]
+const CORNER_RADIUS: f64 = 14.0;
+
+/// Window defaults shared by the Astrae editor, project manager and player.
+pub fn astrae_attributes() -> WindowAttributes {
+    let side = u32::from(LOGO_SIDE);
+    let icon = Icon::from_rgba(LOGO.to_vec(), side, side).ok();
+    let attributes = Window::default_attributes();
+    #[cfg(windows)]
+    let attributes = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        attributes.with_taskbar_icon(icon.clone())
+    };
+    attributes.with_window_icon(icon)
+}
 
 /// Platform-specific window attributes for the borderless editor chrome.
 pub fn attributes(attributes: WindowAttributes) -> WindowAttributes {
+    #[cfg(windows)]
+    let attributes = {
+        use winit::platform::windows::WindowAttributesExtWindows;
+        attributes.with_undecorated_shadow(true)
+    };
     #[cfg(target_os = "macos")]
     {
         macos::attributes(attributes)
@@ -38,37 +62,56 @@ pub fn fit(window: &Window, maximize: bool) -> bool {
 mod windows {
     use std::ffi::c_void;
     use winit::{
-        platform::windows::WindowExtWindows,
         raw_window_handle::{HasWindowHandle, RawWindowHandle},
         window::Window,
     };
 
-    #[link(name = "dwmapi")]
+    #[link(name = "gdi32")]
     unsafe extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: *mut c_void,
-            attribute: u32,
-            value: *const c_void,
-            size: u32,
-        ) -> i32;
+        fn CreateRoundRectRgn(
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+            ellipse_width: i32,
+            ellipse_height: i32,
+        ) -> *mut c_void;
+        fn DeleteObject(object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetWindowRgn(hwnd: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
     }
 
     pub fn round_corners(window: &Window) {
-        window.set_undecorated_shadow(true);
-        if let Ok(handle) = window.window_handle()
-            && let RawWindowHandle::Win32(handle) = handle.as_raw()
-        {
-            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
-            const DWMWCP_ROUND: u32 = 2;
-            // SAFETY: Winit owns this HWND. DWM reads one u32 and can decline the
-            // preference on Windows versions that do not support rounded corners.
-            unsafe {
-                DwmSetWindowAttribute(
-                    handle.hwnd.get() as *mut c_void,
-                    DWMWA_WINDOW_CORNER_PREFERENCE,
-                    (&DWMWCP_ROUND as *const u32).cast(),
-                    size_of::<u32>() as u32,
-                );
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = handle.hwnd.get() as *mut c_void;
+        let size = window.outer_size();
+        let diameter = (2.0 * super::CORNER_RADIUS * window.scale_factor()).round() as i32;
+        // SAFETY: Winit owns the live HWND. Windows takes ownership of the
+        // region on success. A null region restores the full window bounds.
+        unsafe {
+            if window.is_maximized() || window.fullscreen().is_some() {
+                SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+                return;
+            }
+            // GDI excludes the bottom and right edges of the rounded rectangle.
+            let region = CreateRoundRectRgn(
+                0,
+                0,
+                size.width as i32 + 1,
+                size.height as i32 + 1,
+                diameter,
+                diameter,
+            );
+            if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
+                DeleteObject(region);
             }
         }
     }
@@ -152,7 +195,7 @@ mod macos {
         };
         window.set_transparent(true);
         layer.setOpaque(false);
-        layer.setCornerRadius(14.);
+        layer.setCornerRadius(super::CORNER_RADIUS);
         layer.setMasksToBounds(true);
         if let Some(native_window) = view.window() {
             native_window.setHasShadow(true);

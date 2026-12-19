@@ -6,10 +6,13 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
+pub mod asset_paths;
 pub mod authoring;
 pub mod files;
 pub mod lighting;
 pub mod model;
+pub mod outline;
+pub mod project;
 pub mod registry;
 mod static_mesh;
 

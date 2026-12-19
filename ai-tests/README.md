@@ -2,6 +2,27 @@
 
 В этой папке лежат тестовые сцены и сценарии. Игровой рантайм и рендер находятся в `crates/`. Для артефактов и результатов указывайте отдельный выходной каталог.
 
+## Границы движка и тесты редактора
+
+`python ai-tests/architecture.py` проверяет рабочие области Cargo и зависимости приложений, библиотек и игр. Дополнительный флаг `--player G:/Astrae-Editor-Checks/standalone/target/release/astrae.exe` проверяет запуск отдельной игры для обычной сцены и для несохранённого снимка во временном проекте с тестовым плеером. Тесты `level.rs` сверяют видимость, освещение и камеры в исходном и упакованном уровне. Тесты `editor/checks/narrative.rs` проверяют граф, вкладки, историю, предпросмотр и сохранение. В `editor/dialogue_text.rs` собраны проверки форматирования и поиска на Unicode.
+
+Обычный запуск `cargo test --locked --workspace` обходится без установленной игры. Для дополнительных проверок с GPU и внешними образцами укажите каталоги исходного редактора и ресурсов игры. Сценарий диалогов работает с копиями документов во временной папке.
+
+```powershell
+$env:CARGO_TARGET_DIR = 'G:\Astrae-Editor-Checks\target'
+$env:ASTRAE_BEVY_EDITOR = 'G:\bevy-editor'
+$env:ASTRAE_CLINIC_ASSETS = 'G:\Clinic-of-desires-bevy\assets'
+$env:TEMP = 'G:\Astrae-Editor-Checks\dialogue-gpu'
+New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
+$env:TMP = $env:TEMP
+$env:ASTRAE_DIALOGUE_PREVIEW_DIR = $env:TEMP
+cargo test --locked --workspace -- --include-ignored --test-threads=2
+```
+
+Для проверки только диалогов запустите `cargo test --locked -p astrae-editor narrative -- --include-ignored --test-threads=1` с теми же переменными окружения. В `editor/checks/narrative_ui.rs` проверяются взаимодействия мышью и клавиатурой. При заданном `ASTRAE_DIALOGUE_PREVIEW_DIR` проверка на GPU сохраняет кадры `dialogue-*.png`. Кадр `dialogue-compare.png` показывает граф «Сигнал из туманности» из теста Bevy Editor без системной шапки и нижней панели. Кадры `trace`, `wire`, `lift`, `dissolve` и `restore` помогают сверять подсветку связей и анимацию.
+
+Кадры `authoring`, `navigator`, `issues`, `rules` и `reading` показывают редактирование ветвящегося диалога, поиск, замечания, условия и предпросмотр. Для проверки при малой высоте есть `compact`, `rules-compact`, `portraits-compact`, `text-compact`, `search-compact` и `color-compact`. Кадры `dpi-125`, `dpi-150` и `compact-dpi-150` проверяют масштаб дисплея отдельно от масштаба графа. Цветные прямоугольники в тестовой галерее заменяют квадратный, вертикальный и горизонтальный портреты.
+
 ## Комната
 
 ```powershell

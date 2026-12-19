@@ -62,8 +62,19 @@ impl Drop for PreviewProcess {
 
 pub(super) fn snapshot(root: &Path, document: &Document) -> Result<(tempfile::TempDir, PathBuf)> {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("preview.astrae.scene");
     document.load(root, &mut Assets::default())?;
-    files::atomic_write(&path, &document.bytes()?)?;
+    // An external player may need original entity IDs, named cameras and custom
+    // game components. Preserve those when previewing a dirty native document.
+    let (name, bytes) = if let Some(source) = &document.native {
+        source.validate_instances(root)?;
+        (
+            "preview.scene",
+            astrae_assets::authoring::native::save(document, false)?.0,
+        )
+    } else {
+        ("preview.astrae.scene", document.bytes()?)
+    };
+    let path = directory.path().join(name);
+    files::atomic_write(&path, &bytes)?;
     Ok((directory, path))
 }

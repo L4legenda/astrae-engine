@@ -209,6 +209,15 @@ impl ApplicationHandler<Wake> for App {
         ) {
             return;
         }
+        // Win32 window regions use physical pixels and do not follow the window size.
+        #[cfg(windows)]
+        if matches!(
+            event,
+            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+        ) && !display.window.is_minimized().unwrap_or(false)
+        {
+            astrae_platform::window::round_corners(&display.window);
+        }
         display.scene_input.event(&event);
         let response = display.input.on_window_event(&display.window, &event);
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {

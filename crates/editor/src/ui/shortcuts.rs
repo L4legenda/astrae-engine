@@ -15,9 +15,22 @@ pub(super) fn shortcuts(
     keys: &SceneInput,
 ) {
     use egui::{Key, Modifiers};
+    if editor.stories.current().is_some_and(|tab| {
+        tab.text_edit.is_some() || tab.popup.is_some() || editor.stories.show_variables
+    }) {
+        return;
+    }
     let clicked = |key| ctx.input_mut(|input| input.consume_key(Modifiers::NONE, key));
     let ctrl = |key| ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, key));
     let mods = ctx.input(|input| input.modifiers);
+    if let Some(tab) = editor.stories.current_mut()
+        && tab.preview.is_some()
+    {
+        if clicked(Key::F5) || clicked(Key::Escape) {
+            tab.preview = None;
+        }
+        return;
+    }
     if ctrl(Key::Space) {
         view.cancel_gesture(editor);
         editor.browser.visible = !editor.browser.visible;
@@ -36,6 +49,47 @@ pub(super) fn shortcuts(
         && clicked(Key::Escape)
     {
         editor.browser.visible = false;
+    }
+    if let Some(id) = editor.stories.active {
+        if ctrl(Key::S) {
+            let result = editor.save_story(id);
+            editor.report(result);
+            return;
+        }
+        if ctrl(Key::W) {
+            editor.close_story(id);
+            return;
+        }
+        if clicked(Key::F5) {
+            let result = editor.preview_story();
+            editor.report(result);
+            return;
+        }
+        if !editor.browser.visible {
+            if !ctx.text_edit_focused() && !egui::Popup::is_any_open(ctx) {
+                let tab = editor.stories.current_mut().unwrap();
+                if clicked(Key::Escape) {
+                    tab.preview = None;
+                    tab.link = None;
+                    editor.stories.show_variables = false;
+                } else if ctrl(Key::Y)
+                    || ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z))
+                {
+                    tab.history(true);
+                } else if ctrl(Key::Z) {
+                    tab.history(false);
+                } else if clicked(Key::Delete) {
+                    tab.delete_node();
+                } else if clicked(Key::F) {
+                    tab.fitted_size = Some(egui::Vec2::ZERO);
+                } else if ctrl(Key::O) {
+                    editor.browser.visible = true;
+                } else if ctrl(Key::N) {
+                    editor.create();
+                }
+            }
+            return;
+        }
     }
     let has_scene = editor.active_scene().is_some();
     if (has_scene || editor.playing()) && clicked(Key::F5) {

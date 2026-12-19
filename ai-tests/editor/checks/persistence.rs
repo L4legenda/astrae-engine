@@ -245,12 +245,28 @@ fn dirty_tab_uses_a_stable_close_slot_and_shows_the_cross_on_hover() {
         let dot = output.shapes.iter().any(|entry| {
             matches!(&entry.shape, Shape::Circle(circle) if circle.radius == 2.5 && circle.fill == crate::theme::FOCUS)
         });
+        if pointer.is_some_and(|point| tab_rect.expand2(vec2(6., 4.)).contains(point)) {
+            assert!(
+                output.shapes.iter().any(|entry| {
+                    matches!(&entry.shape, Shape::Rect(rect)
+                    if rect.fill == crate::theme::HOVER && rect.rect.contains_rect(tab_rect))
+                }),
+                "hover must cover the label and close button together"
+            );
+        }
         (tab_rect, dot)
     };
     let (dirty_rect, dirty_dot) = capture(editor.tab(), None);
     assert!(dirty_dot);
-    let (_, hovered_dot) = capture(editor.tab(), Some(dirty_rect.center()));
-    assert!(!hovered_dot);
+    for point in [
+        dirty_rect.center(),
+        dirty_rect.right_center() - vec2(12., 0.),
+        dirty_rect.left_center() - vec2(4., 0.),
+        dirty_rect.center_top() - vec2(0., 2.),
+    ] {
+        let (_, hovered_dot) = capture(editor.tab(), Some(point));
+        assert!(!hovered_dot);
+    }
     let (_, outside_dot) = capture(editor.tab(), Some(Pos2::new(520., 95.)));
     assert!(outside_dot);
     editor.save(0, "Example.scene".into()).unwrap();

@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-pub const USAGE: &str = "Usage: astrae-editor [--manager | [--project] PROJECT] [--open ASSET_RELATIVE_SCENE] [--player EXE] [--ui-scale FACTOR] [--profile-frames FILE]";
+pub const USAGE: &str = "Usage: astrae-editor [--manager | [--project] PROJECT] [--open ASSET_RELATIVE_PATH] [--player EXE] [--ui-scale FACTOR] [--profile-frames FILE]";
 
 pub fn default_player() -> Result<PathBuf> {
     Ok(find_player(

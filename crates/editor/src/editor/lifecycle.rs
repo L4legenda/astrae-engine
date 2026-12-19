@@ -15,6 +15,16 @@ impl Editor {
     }
 
     pub fn request_exit(&mut self) {
+        if let Some(tab) = self.stories.current_mut()
+            && let Some(session) = tab.text_edit.as_mut()
+        {
+            if session.dirty() {
+                session.exiting = true;
+                session.confirm = true;
+                return;
+            }
+            tab.text_edit = None;
+        }
         if matches!(
             self.dialog,
             Some(Dialog::ConfirmClose { .. } | Dialog::Save { after: Some(_), .. })
@@ -24,11 +34,24 @@ impl Editor {
         let active = self
             .active_tab()
             .filter(|tab| tab.dirty())
-            .map(|tab| tab.id);
+            .map(|tab| tab.id)
+            .or_else(|| {
+                self.stories
+                    .current()
+                    .filter(|tab| tab.dirty())
+                    .map(|tab| tab.id)
+            });
         self.exit_queue = active
             .into_iter()
             .chain(
                 self.tabs
+                    .iter()
+                    .filter(|tab| Some(tab.id) != active && tab.dirty())
+                    .map(|tab| tab.id),
+            )
+            .chain(
+                self.stories
+                    .tabs
                     .iter()
                     .filter(|tab| Some(tab.id) != active && tab.dirty())
                     .map(|tab| tab.id),
@@ -46,6 +69,8 @@ impl Editor {
             CloseRequest::Tab(tab) => {
                 if let Some(index) = self.tab_index(tab) {
                     self.close(index);
+                } else {
+                    self.stories.close(tab);
                 }
             }
             CloseRequest::Exit(_) => self.advance_exit(),
@@ -54,6 +79,15 @@ impl Editor {
 
     fn advance_exit(&mut self) {
         while let Some(tab) = self.exit_queue.pop_front() {
+            if self.stories.get(tab).is_some_and(|tab| tab.dirty()) {
+                self.stories.active = Some(tab);
+                self.dialog = Some(Dialog::ConfirmClose {
+                    request: CloseRequest::Exit(tab),
+                    focus: true,
+                    error: None,
+                });
+                return;
+            }
             if let Some(index) = self.tab_index(tab)
                 && self.tabs[index].dirty()
             {
@@ -77,6 +111,9 @@ impl Editor {
         });
         if self.tabs.is_empty() {
             self.active = 0;
+            if self.stories.active.is_none() {
+                self.stories.active = self.stories.tabs.last().map(|tab| tab.id);
+            }
             self.dragged_model = None;
             self.status.clear();
         } else {

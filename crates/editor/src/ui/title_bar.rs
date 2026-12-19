@@ -7,7 +7,7 @@ use winit::window::Window;
 use crate::{
     components::{
         icon, menu,
-        surface::{Effect, Surface},
+        surface::{Effect, HoverFill, Surface},
         text::{self, TextWrap},
         title_bar::{self, BrandStyle, ControlStyle, WindowAction},
     },
@@ -64,7 +64,7 @@ pub(super) fn title_bar(
                         let mut close = None;
                         let mut action = None;
                         let mut activate = None;
-                        if editor.tabs.is_empty() {
+                        if editor.tabs.is_empty() && editor.stories.tabs.is_empty() {
                             let (rect, response) =
                                 ui.allocate_exact_size(egui::vec2(150., 30.), egui::Sense::click());
                             text::paint(
@@ -80,7 +80,11 @@ pub(super) fn title_bar(
                             }
                         }
                         for (i, tab) in editor.tabs.iter().enumerate() {
-                            let (open, dismiss) = scene_tab(ui, tab, editor.active == i);
+                            let (open, dismiss) = scene_tab(
+                                ui,
+                                tab,
+                                editor.stories.active.is_none() && editor.active == i,
+                            );
                             if let Some(command) = scene_menu(&open, !tab.is_model) {
                                 action = Some((i, command));
                             }
@@ -94,7 +98,38 @@ pub(super) fn title_bar(
                                 close = Some(i);
                             }
                         }
-                        if let Some(index) = close {
+                        let mut story_action = None;
+                        for tab in &editor.stories.tabs {
+                            let glyph = match &tab.content {
+                                astrae_dialogue::Content::Dialogue(_) => Icon::Dialogue,
+                                _ => Icon::Character,
+                            };
+                            let (open, dismiss) = document_tab(
+                                ui,
+                                tab.id,
+                                &tab.path.file_name().unwrap_or_default().to_string_lossy(),
+                                glyph,
+                                tab.dirty(),
+                                editor.stories.active == Some(tab.id),
+                            );
+                            if dismiss.clicked()
+                                || dismiss.middle_clicked()
+                                || open.middle_clicked()
+                            {
+                                story_action = Some((tab.id, true));
+                            } else if open.clicked() {
+                                story_action = Some((tab.id, false));
+                            }
+                            open.on_hover_text(tab.path.display().to_string());
+                        }
+                        if let Some((id, close)) = story_action {
+                            view.clear_interaction(editor);
+                            if close {
+                                editor.close_story(id);
+                            } else {
+                                editor.stories.active = Some(id);
+                            }
+                        } else if let Some(index) = close {
                             if index == editor.active || editor.tabs[index].dirty() {
                                 view.finish_editing(editor);
                             }
@@ -140,9 +175,26 @@ pub(super) fn title_bar(
 }
 
 pub(crate) fn scene_tab(ui: &mut Ui, tab: &Tab, active: bool) -> (egui::Response, egui::Response) {
-    let dirty = tab.dirty_for_display();
-    ui.push_id(tab.id, |ui| {
-        Frame::new()
+    document_tab(
+        ui,
+        tab.id,
+        &tab.document.name,
+        if tab.is_model { Icon::Box } else { Icon::Layer },
+        tab.dirty_for_display(),
+        active,
+    )
+}
+
+fn document_tab(
+    ui: &mut Ui,
+    id: u64,
+    name: &str,
+    glyph: Icon,
+    dirty: bool,
+    active: bool,
+) -> (egui::Response, egui::Response) {
+    ui.push_id(id, |ui| {
+        let frame = Frame::new()
             .corner_radius(10.)
             .inner_margin(egui::Margin::symmetric(6, 4))
             .stroke(egui::Stroke::new(
@@ -157,38 +209,55 @@ pub(crate) fn scene_tab(ui: &mut Ui, tab: &Tab, active: bool) -> (egui::Response
                 Color32::from_rgb(42, 35, 32)
             } else {
                 PANEL
-            })
+            });
+        frame
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
-                    let name = &tab.document.name;
                     let font = egui::FontId::proportional(13.);
-                    let width = ui
-                        .fonts_mut(|fonts| fonts.layout_no_wrap(name.clone(), font, TEXT).size().x);
+                    let width = ui.fonts_mut(|fonts| {
+                        fonts.layout_no_wrap(name.to_owned(), font, TEXT).size().x
+                    });
                     let (rect, open) = ui.allocate_exact_size(
                         egui::vec2((width + 31.).clamp(120., 240.), 26.),
                         egui::Sense::click(),
                     );
-                    Surface::new(6.)
+                    let (close_rect, close) =
+                        ui.allocate_exact_size(egui::vec2(24., 26.), egui::Sense::click());
+                    let background = ui.interact(
+                        frame.fill_rect(rect.union(close_rect)),
+                        ui.id().with("tab_background"),
+                        egui::Sense::hover(),
+                    );
+                    let tab = open.union(close.clone()).union(background);
+                    Surface::new(9.)
                         .effect(Effect::Editor { strength: 1. })
-                        .paint(ui, &open);
+                        .paint(ui, &tab);
                     let tile = Rect::from_center_size(
                         egui::pos2(rect.left() + 13., rect.center().y),
                         Vec2::splat(20.),
                     );
-                    ui.painter().rect(
-                        tile,
-                        5.,
-                        theme::ACTIVE,
-                        egui::Stroke::new(1.0_f32, EDGE),
-                        egui::StrokeKind::Inside,
-                    );
-                    icon::paint_rect(
-                        ui,
-                        if tab.is_model { Icon::Box } else { Icon::Layer },
-                        FOCUS,
-                        tile.shrink(3.),
-                    );
+                    if matches!(glyph, Icon::Dialogue | Icon::Character) {
+                        icon::paint_rect(
+                            ui,
+                            Icon::Layer,
+                            if matches!(glyph, Icon::Dialogue) {
+                                theme::BLUE
+                            } else {
+                                theme::OK
+                            },
+                            tile.shrink(1.),
+                        );
+                    } else {
+                        ui.painter().rect(
+                            tile,
+                            5.,
+                            theme::ACTIVE,
+                            egui::Stroke::new(1.0_f32, EDGE),
+                            egui::StrokeKind::Inside,
+                        );
+                        icon::paint_rect(ui, glyph, FOCUS, tile.shrink(3.));
+                    }
                     text::paint(
                         ui,
                         Rect::from_min_max(rect.min + egui::vec2(29., 0.), rect.max),
@@ -201,7 +270,7 @@ pub(crate) fn scene_tab(ui: &mut Ui, tab: &Tab, active: bool) -> (egui::Response
                         let label = if dirty {
                             format!("{name} · есть несохранённые изменения")
                         } else {
-                            name.clone()
+                            name.to_owned()
                         };
                         egui::WidgetInfo::selected(
                             egui::WidgetType::Button,
@@ -211,11 +280,9 @@ pub(crate) fn scene_tab(ui: &mut Ui, tab: &Tab, active: bool) -> (egui::Response
                         )
                     });
 
-                    let (close_rect, close) =
-                        ui.allocate_exact_size(egui::vec2(24., 26.), egui::Sense::click());
-                    if !dirty || open.hovered() || close.hovered() || close.has_focus() {
+                    if !dirty || tab.hovered() || close.has_focus() {
                         Surface::new(6.)
-                            .effect(Effect::Editor { strength: 1. })
+                            .hover_fill(HoverFill::None)
                             .paint(ui, &close);
                         let tint = if close.hovered() || close.has_focus() {
                             TEXT

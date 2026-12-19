@@ -134,6 +134,11 @@ pub fn references(root: &Path, target: &Path) -> Result<Vec<PathBuf>> {
             SceneFormat::Flat if texture && project_files::is_model(&entry.path) => {
                 astrae_assets::model::references_external_texture(&absolute, &absolute_target)?
             }
+            SceneFormat::Flat if project_files::is_narrative(&entry.path) => {
+                let mut content = astrae_dialogue::Content::read(root, &entry.path)
+                    .map_err(anyhow::Error::msg)?;
+                content.remap(target, target)
+            }
             SceneFormat::Flat => false,
         };
         if references {

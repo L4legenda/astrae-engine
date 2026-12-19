@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::files::{self, Entry};
 
-pub const FILE_NAME: &str = "project.astraengine";
+pub use astrae_assets::project::MANIFEST as FILE_NAME;
 const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -21,7 +21,7 @@ pub struct Manifest {
     pub title: String,
     pub asset_root: PathBuf,
     /// Optional game logic that the engine player runs for this project
-    /// (for example `clinic` for Clinic of Desires). F5 and `astrae --scene`
+    /// by a validated executable id. F5 and `astrae --scene`
     /// launch that game instead of the generic static scene viewer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game: Option<String>,
@@ -89,11 +89,7 @@ impl Manifest {
         );
         if let Some(game) = &self.game {
             ensure!(
-                !game.is_empty()
-                    && game.len() <= 64
-                    && game
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'),
+                astrae_assets::project::valid_game_id(game),
                 "Некорректный идентификатор игры {game}"
             );
         }

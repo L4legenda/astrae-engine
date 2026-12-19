@@ -1,6 +1,7 @@
 mod browser;
 pub(crate) mod deletion;
 mod lifecycle;
+pub mod narrative;
 mod player;
 mod tab;
 
@@ -83,6 +84,7 @@ pub struct Editor {
     pub project: String,
     manifest_path: PathBuf,
     pub tabs: Vec<Tab>,
+    pub stories: narrative::Workspace,
     pub active: usize,
     model_return: Option<usize>,
     next_tab: u64,
@@ -152,6 +154,7 @@ impl Editor {
             project: project.name.clone(),
             manifest_path: project.manifest_path.clone(),
             tabs: Vec::new(),
+            stories: Default::default(),
             active: 0,
             model_return: None,
             next_tab: 0,
@@ -177,6 +180,9 @@ impl Editor {
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {
+        if self.stories.active.is_some() {
+            return None;
+        }
         self.tabs.get(self.active)
     }
 
@@ -188,6 +194,7 @@ impl Editor {
         if self.tabs[index].is_model && self.active_scene().is_some() {
             self.model_return = Some(self.active);
         }
+        self.stories.active = None;
         self.active = index;
     }
 
@@ -223,6 +230,7 @@ impl Editor {
         self.prompt_save(self.tabs[self.active].id, path, None);
     }
     fn push(&mut self, document: Document, path: Option<PathBuf>, revision: Option<Revision>) {
+        self.stories.active = None;
         self.active = self.tabs.len();
         self.tabs
             .push(Tab::new(self.next_tab, document, path, revision));
@@ -230,6 +238,9 @@ impl Editor {
     }
 
     pub fn open(&mut self, path: PathBuf) -> Result<()> {
+        if project_files::is_narrative(&path) {
+            return self.open_story(path);
+        }
         if project_files::is_model(&path) {
             return self.open_model(path);
         }
@@ -373,6 +384,11 @@ impl Editor {
     }
 
     pub fn save_before_close(&mut self, request: CloseRequest) -> Result<()> {
+        if self.stories.get(request.tab()).is_some() {
+            self.save_story(request.tab())?;
+            self.continue_close(request);
+            return Ok(());
+        }
         let index = self
             .tab_index(request.tab())
             .context("Вкладка уже закрыта")?;
@@ -523,7 +539,15 @@ impl Editor {
 
     pub fn move_file(&mut self, old: &Path, new: &Path) -> Result<()> {
         let lock = transfer::Lock::acquire(&self.root)?;
+        for tab in &self.stories.tabs {
+            ensure!(
+                Revision::read(&self.root.join(&tab.path))? == tab.revision,
+                "Документ {} изменён другим приложением. Откройте его заново.",
+                tab.path.display()
+            );
+        }
         lock.execute(old, new)?;
+        self.stories.remap(&self.root, old, new);
         let scan = scan_transfer(&mut self.scanner.lock().unwrap(), old, new);
         for tab in &mut self.tabs {
             tab.remap_assets(old, new);
@@ -563,6 +587,11 @@ impl Editor {
         ensure!(absolute.is_file(), "Выберите файл для удаления");
         let index = registry::index(&self.root)?;
         let mut references = Vec::new();
+        for tab in &self.stories.tabs {
+            if tab.path == path || tab.content.clone().remap(path, path) {
+                references.push(format!("открытая вкладка «{}»", tab.content.title()));
+            }
+        }
         for tab in &self.tabs {
             if tab.path.as_deref() == Some(path) {
                 references.push(format!("открытая вкладка «{}»", tab.document.name));
@@ -655,7 +684,13 @@ impl Editor {
                 let scene = self.play_scene_path(tab);
                 let player = match &self.player {
                     Some(player) => player.clone(),
-                    None => crate::launch::default_player()?,
+                    None => {
+                        let player = crate::launch::default_player()?;
+                        match Manifest::read(&self.manifest_path)?.game {
+                            Some(id) => astrae_assets::project::game_player(&player, &id)?,
+                            None => player,
+                        }
+                    }
                 };
                 PreviewProcess::start(&player, &self.root, &tab.document, scene.as_deref())?
             };

@@ -61,7 +61,7 @@ impl Default for View {
             rect: Rect::NOTHING,
             tool: Tool::Select,
             grid: true,
-            shading: EditorShading::Lit,
+            shading: EditorShading::Solid,
             local_space: false,
             snap: false,
             free: CameraView::default(),
@@ -86,6 +86,7 @@ impl View {
     pub fn model_view() -> Self {
         let mut view = Self {
             grid: false,
+            shading: EditorShading::Material,
             ..Self::default()
         };
         view.free.pivot = Vec3::ZERO;

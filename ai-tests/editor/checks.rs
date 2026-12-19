@@ -4,6 +4,8 @@ use std::{fs, path::PathBuf};
 mod deletion;
 #[path = "checks/import.rs"]
 mod import;
+#[path = "checks/narrative.rs"]
+mod narrative;
 #[path = "checks/persistence.rs"]
 mod persistence;
 #[path = "checks/preview.rs"]

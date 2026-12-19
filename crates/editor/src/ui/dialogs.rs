@@ -151,40 +151,47 @@ fn close_dialog(
     focus: &mut bool,
     error: &mut Option<String>,
 ) -> bool {
-    let Some(index) = editor.tab_index(request.tab()) else {
+    let Some(name) = editor
+        .tab_index(request.tab())
+        .map(|i| editor.tabs[i].document.name.as_str())
+        .or_else(|| {
+            editor
+                .stories
+                .get(request.tab())
+                .map(|tab| tab.content.title())
+        })
+    else {
         editor.cancel_close();
         return false;
     };
-    let name = &editor.tabs[index].document.name;
     let destination = match request {
         CloseRequest::Tab(_) => "закрытием вкладки",
         CloseRequest::Exit(_) => "закрытием редактора",
     };
-    let modal =
-        scene_modal(ctx, "confirm_scene_close", |ui| {
-            ui.label(RichText::new("Сохранить изменения?").size(21.));
-            ui.label(RichText::new(format!(
-            "В сцене «{name}» есть несохранённые изменения. Сохранить их перед {destination}?"
+    let modal = scene_modal(ctx, "confirm_scene_close", |ui| {
+        ui.label(RichText::new("Сохранить изменения?").size(21.));
+        ui.label(RichText::new(format!(
+            "В документе «{name}» есть несохранённые изменения. Сохранить их перед {destination}?"
         )).size(14.));
-            if let Some(error) = error.as_deref() {
-                ui.label(RichText::new(error).size(12.).color(AMBER));
-            }
-            ui.with_layout(
-                Layout::right_to_left(Align::Center).with_main_wrap(true),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.;
-                    let save = ui.add(Button::dialog("Сохранить", true));
-                    let discard = ui.add(Button::dialog("Не сохранять", false));
-                    let cancel = ui.add(Button::dialog("Отмена", false));
-                    if *focus && !ui.is_sizing_pass() {
-                        cancel.request_focus();
-                        *focus = false;
-                    }
-                    (save.clicked(), discard.clicked(), cancel.clicked())
-                },
-            )
-            .inner
-        });
+        if let Some(error) = error.as_deref() {
+            ui.label(RichText::new(error).size(12.).color(AMBER));
+        }
+        ui.with_layout(
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = 8.;
+                let save = ui.add(Button::dialog("Сохранить", true));
+                let discard = ui.add(Button::dialog("Не сохранять", false));
+                let cancel = ui.add(Button::dialog("Отмена", false));
+                if *focus && !ui.is_sizing_pass() {
+                    cancel.request_focus();
+                    *focus = false;
+                }
+                (save.clicked(), discard.clicked(), cancel.clicked())
+            },
+        )
+        .inner
+    });
     let (save, discard, cancel) = modal.inner;
     if cancel || modal::key(ctx, &modal, egui::Modifiers::NONE, egui::Key::Escape) {
         editor.cancel_close();

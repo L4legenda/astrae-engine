@@ -1,0 +1,1077 @@
+#[path = "narrative_ui.rs"]
+mod interaction;
+
+use super::project;
+use crate::editor::{CloseRequest, Dialog, Editor};
+use astrae_dialogue::{Content, NodeKind};
+use std::{fs, path::Path};
+
+#[test]
+fn story_tabs_are_independent_and_project_moves_update_links_and_undo() {
+    let (temp, root) = project();
+    let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
+    editor.create_story(true).unwrap();
+    let person = editor.stories.current().unwrap().path.clone();
+    editor.create_story(false).unwrap();
+    let doc = editor.stories.current_mut().unwrap();
+    let id = doc.id;
+    let path = doc.path.clone();
+    doc.add(NodeKind::Line, None);
+    let Content::Dialogue(d) = &mut doc.content else {
+        panic!()
+    };
+    d.nodes[1].speaker = Some(person.to_string_lossy().into_owned());
+    editor.save_story(id).unwrap();
+    editor
+        .stories
+        .current_mut()
+        .unwrap()
+        .add(NodeKind::End, None);
+    editor.open(person.clone()).unwrap();
+    editor.open(path.clone()).unwrap();
+    assert_eq!(editor.stories.tabs.len(), 2);
+    assert!(editor.active_tab().is_none());
+    assert!(editor.is_file_open(&path));
+    let renamed = Path::new("pilot.dcharacter");
+    editor.move_file(&person, renamed).unwrap();
+    let doc = editor.stories.current_mut().unwrap();
+    doc.history(false);
+    assert!(!doc.dirty());
+    assert_eq!(doc.content, Content::read(&root, &path).unwrap());
+    let Content::Dialogue(d) = &doc.content else {
+        panic!()
+    };
+    assert_eq!(d.nodes[1].speaker.as_deref(), Some("pilot.dcharacter"));
+    doc.history(true);
+    editor.close_story(id);
+    assert!(
+        matches!(editor.dialog.take(),Some(Dialog::ConfirmClose{request:CloseRequest::Tab(t),..}) if t==id)
+    );
+    editor.save_before_close(CloseRequest::Tab(id)).unwrap();
+    assert!(!editor.is_file_open(&path));
+    let Content::Dialogue(d) = Content::read(&root, &path).unwrap() else {
+        panic!()
+    };
+    assert_eq!(d.nodes.len(), 3);
+    editor.activate(0);
+    assert!(editor.active_scene().is_some());
+}
+
+#[test]
+fn unsaved_character_and_linked_dialogue_are_visible_in_preview_and_protected_on_exit() {
+    let (temp, root) = project();
+    let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
+    editor.create_story(true).unwrap();
+    let person = editor.stories.current_mut().unwrap();
+    let person_path = person.path.clone();
+    let Content::Character(c) = &mut person.content else {
+        panic!()
+    };
+    c.name = "Лея".into();
+    editor.create_story(false).unwrap();
+    let linked = editor.stories.current_mut().unwrap();
+    linked.add(NodeKind::Line, None);
+    let linked_path = linked.path.clone();
+    let Content::Dialogue(d) = &mut linked.content else {
+        panic!()
+    };
+    d.nodes[1].speaker = Some(person_path.to_string_lossy().into_owned());
+    d.nodes[1].text = "Курс задан.".into();
+    editor.create_story(false).unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    let id = tab.id;
+    let path = tab.path.clone();
+    tab.link = Some((0, 0));
+    tab.add(NodeKind::Jump, None);
+    let Content::Dialogue(d) = &mut tab.content else {
+        panic!()
+    };
+    d.nodes[1].dialogue = Some(linked_path.to_string_lossy().into_owned());
+    editor.preview_story().unwrap();
+    let session = editor.stories.current().unwrap().preview.as_ref().unwrap();
+    assert_eq!(session.player.plain_text(), "Курс задан.");
+    assert_eq!(
+        session.current_source(),
+        Some((editor.stories.tabs[1].content.title(), false))
+    );
+    assert_eq!(session.player.current_line().unwrap().speaker, "Лея");
+    editor.request_exit();
+    assert!(!editor.exit);
+    assert!(
+        matches!(editor.dialog.take(),Some(Dialog::ConfirmClose{request:CloseRequest::Exit(t),..}) if t==id)
+    );
+    editor.cancel_close();
+    fs::write(root.join(&path), b"external change").unwrap();
+    assert!(editor.save_story(id).is_err());
+    assert_eq!(fs::read(root.join(path)).unwrap(), b"external change");
+    assert!(editor.stories.current().unwrap().dirty());
+}
+
+#[test]
+fn character_title_changes_rename_without_overwriting_or_losing_history() {
+    let (temp, root) = project();
+    let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
+    editor.create_story(true).unwrap();
+    let id = editor.stories.active.unwrap();
+    let old = editor.stories.current().unwrap().path.clone();
+    let existing = root.join("Капитан.dcharacter");
+    fs::copy(root.join(&old), &existing).unwrap();
+    let before = fs::read(&existing).unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    tab.checkpoint();
+    let Content::Character(c) = &mut tab.content else {
+        panic!()
+    };
+    c.name = "Капитан".into();
+    editor.save_story(id).unwrap();
+    assert!(!root.join(&old).exists());
+    assert_eq!(fs::read(existing).unwrap(), before);
+    let tab = editor.stories.current_mut().unwrap();
+    assert_eq!(tab.path, Path::new("Капитан (2).dcharacter"));
+    tab.history(false);
+    assert!(tab.dirty());
+    tab.history(true);
+    assert!(!tab.dirty());
+}
+
+#[test]
+fn graph_opens_fitted_and_wires_are_editable_with_the_pointer() {
+    use egui::{Context, Event, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
+    let (temp, _) = project();
+    let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
+    editor.create_story(false).unwrap();
+    let id = editor.stories.active.unwrap();
+    editor
+        .stories
+        .current_mut()
+        .unwrap()
+        .add(NodeKind::Line, None);
+    editor.save_story(id).unwrap();
+    let ctx = Context::default();
+    crate::theme::style(&ctx);
+    let frame = |editor: &mut Editor, width: f32, events: Vec<Event>| {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default()
+                    .show_inside(ui, |ui| crate::ui::story_canvas(ui, editor));
+            },
+        )
+    };
+    // Measure actual socket centers. Curves are painted by wgpu callbacks and
+    // no longer appear as epaint cubic shapes.
+    let endpoints = |out: &egui::FullOutput| {
+        let mut sockets: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r)
+                    if r.stroke.color == crate::theme::FOCUS
+                        && r.rect.width() < 20.
+                        && (r.rect.width() - r.rect.height()).abs() < 0.1 =>
+                {
+                    Some(r.rect.center())
+                }
+                _ => None,
+            })
+            .collect();
+        sockets.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert!(
+            sockets.len() >= 2,
+            "expected both ends of the connected wire: {sockets:?}"
+        );
+        (sockets[0], sockets[1])
+    };
+    frame(&mut editor, 1450., vec![]);
+    let out = frame(&mut editor, 1450., vec![]);
+    let (a, b) = endpoints(&out);
+    assert!(a.x < b.x && b.x < 1150.);
+    assert!(
+        out.shapes.iter().any(
+            |s| matches!(&s.shape,Shape::Text(t) if t.galley.text().contains("Новая реплика"))
+        )
+    );
+    let (a, b) = endpoints(&frame(&mut editor, 980., vec![]));
+    assert!(a.x < b.x && b.x < 620.);
+    assert!(!editor.stories.current().unwrap().dirty());
+    let click = |editor: &mut Editor, pos, button| {
+        frame(editor, 980., vec![Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            frame(
+                editor,
+                980.,
+                vec![Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+    };
+    let target = |editor: &Editor| {
+        let Content::Dialogue(d) = &editor.stories.current().unwrap().content else {
+            panic!()
+        };
+        d.nodes[0].output_target(0)
+    };
+    let highlighted = frame(&mut editor, 980., vec![Event::PointerMoved(a)]);
+    assert!(highlighted.shapes.iter().any(|s| matches!(&s.shape,Shape::Rect(r) if r.stroke.color==crate::theme::OK && r.rect.contains(b))));
+    assert!(!editor.stories.current().unwrap().dirty());
+    // Dropping a dragged wire in empty space must preserve the old edge.
+    let empty = egui::pos2(32., 32.);
+    frame(
+        &mut editor,
+        980.,
+        vec![Event::PointerButton {
+            pos: a,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }],
+    );
+    frame(&mut editor, 980., vec![Event::PointerMoved(empty)]);
+    let actions_visible = |out: &egui::FullOutput| {
+        out.shapes.iter().any(|s| {
+        matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("выберите вход ноды"))
+    })
+    };
+    assert!(editor.stories.current().unwrap().link.is_some());
+    assert!(!actions_visible(&frame(&mut editor, 980., vec![])));
+    frame(
+        &mut editor,
+        980.,
+        vec![Event::PointerButton {
+            pos: empty,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }],
+    );
+    assert!(editor.stories.current().unwrap().link.is_none());
+    assert_eq!(target(&editor), Some(1));
+    click(&mut editor, a, PointerButton::Secondary);
+    assert_eq!(target(&editor), None);
+    click(&mut editor, a, PointerButton::Primary);
+    assert_eq!(editor.stories.current().unwrap().link, Some((0, 0)));
+    assert!(actions_visible(&frame(&mut editor, 980., vec![])));
+    click(&mut editor, b, PointerButton::Primary);
+    assert_eq!(target(&editor), Some(1));
+    assert!(!editor.stories.current().unwrap().dirty());
+    editor.stories.current_mut().unwrap().history(false);
+    assert_eq!(target(&editor), None);
+    editor.stories.current_mut().unwrap().history(true);
+    editor.preview_story().unwrap();
+    // Egui sizes a centered modal on the first frame.
+    frame(&mut editor, 980., vec![]);
+    let out = frame(&mut editor, 980., vec![]);
+    let preview = editor.stories.current().unwrap().preview.as_ref().unwrap();
+    assert!(preview.issue.is_none(), "{:?}", preview.issue);
+    let (title, _) = preview.current_source().unwrap();
+    for expected in [title, "Начать заново"] {
+        assert!(
+            out.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(t) if t.galley.text()==expected)),
+            "preview missing {expected}"
+        );
+    }
+}
+
+#[test]
+fn selecting_a_start_without_outputs_does_not_change_the_file() {
+    let (temp, root) = project();
+    let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
+    let mut d = astrae_dialogue::Dialogue::new("Проверка".into());
+    d.nodes[0].choices.clear();
+    let path = Path::new("empty.dialog");
+    Content::Dialogue(d).save(&root, path).unwrap();
+    editor.open(path.into()).unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::style(&ctx);
+    let _ = ctx.run_ui(Default::default(), |ui| {
+        crate::ui::story_canvas(ui, &mut editor)
+    });
+    let tab = editor.stories.current_mut().unwrap();
+    assert!(!tab.dirty());
+    tab.add(NodeKind::Line, None);
+    let Content::Dialogue(d) = &tab.content else {
+        panic!()
+    };
+    assert_eq!(d.nodes[0].output_target(0), Some(1));
+}
+
+#[test]
+fn large_text_editor_protects_a_draft_on_exit_and_applies_one_undo_step() {
+    use crate::editor::narrative::text::Session;
+    let (temp, _) = project();
+    let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
+    editor.create_story(false).unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    tab.add(NodeKind::Line, None);
+    let before = tab.content.clone();
+    let Content::Dialogue(d) = &tab.content else {
+        panic!()
+    };
+    let mut session = Session::new(d.node(tab.selected).unwrap());
+    session.draft.text = "Другая реплика".into();
+    session.draft.selection = 0..session.draft.text.len();
+    session.draft.paint(|f| f.bold = true);
+    tab.text_edit = Some(session);
+    editor.request_exit();
+    assert!(!editor.exit && editor.dialog.is_none());
+    let tab = editor.stories.current_mut().unwrap();
+    let draft = tab.text_edit.as_mut().unwrap();
+    assert!(draft.confirm && draft.exiting);
+    draft.exiting = false;
+    draft.confirm = false;
+    assert_eq!(tab.content, before);
+    let ctx = egui::Context::default();
+    crate::theme::style(&ctx);
+    let frame = |editor: &mut Editor, events| {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280., 825.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| crate::ui::story_canvas(ui, editor),
+        )
+    };
+    frame(&mut editor, vec![]);
+    frame(&mut editor, vec![]);
+    frame(
+        &mut editor,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+    );
+    let tab = editor.stories.current_mut().unwrap();
+    assert!(tab.text_edit.is_none());
+    let Content::Dialogue(d) = &tab.content else {
+        panic!()
+    };
+    let n = d.node(tab.selected).unwrap();
+    assert_eq!(n.text, "Другая реплика");
+    assert!(n.text_spans[0].format.bold);
+    tab.history(false);
+    assert_eq!(tab.content, before);
+}
+
+#[test]
+fn malformed_story_never_replaces_the_active_tab() {
+    let (temp, root) = project();
+    let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
+    editor.create_story(false).unwrap();
+    let id = editor.stories.active;
+    fs::write(root.join("broken.dialog"), br#"{"version":1,"nodes":[]}"#).unwrap();
+    assert!(editor.open("broken.dialog".into()).is_err());
+    assert_eq!(editor.stories.active, id);
+    assert_eq!(editor.stories.tabs.len(), 1);
+}
+
+#[test]
+#[ignore = "set ASTRAE_CLINIC_ASSETS to the original project assets"]
+fn shipped_dialogues_can_be_edited_previewed_and_reopened_without_losing_metadata() {
+    let source = std::path::PathBuf::from(std::env::var_os("ASTRAE_CLINIC_ASSETS").unwrap());
+    let (temp, root) = project();
+    let mut docs = Vec::new();
+    let mut folders = vec![std::path::PathBuf::from("dialogue")];
+    while let Some(folder) = folders.pop() {
+        fs::create_dir_all(root.join(&folder)).unwrap();
+        for entry in fs::read_dir(source.join(&folder)).unwrap() {
+            let e = entry.unwrap();
+            let path = folder.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                folders.push(path);
+            } else if astrae_assets::files::is_narrative(&path)
+                || astrae_assets::files::is_image(&path)
+            {
+                fs::copy(e.path(), root.join(&path)).unwrap();
+                if astrae_assets::files::is_narrative(&path) {
+                    docs.push(path);
+                }
+            }
+        }
+    }
+    for file in [".dialogue-variables.json", ".bevy-editor-asset-moves.json"] {
+        if source.join(file).exists() {
+            fs::copy(source.join(file), root.join(file)).unwrap();
+        }
+    }
+    let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
+    let manifest = temp.path().join("project.astraengine");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    config["game"] = "clinic".into();
+    fs::write(&manifest, serde_json::to_vec(&config).unwrap()).unwrap();
+    let ctx = egui::Context::default();
+    crate::theme::style(&ctx);
+    let mut counts = (0, 0);
+    for path in docs {
+        editor.open(path.clone()).unwrap();
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440., 850.),
+                )),
+                ..Default::default()
+            },
+            |ui| crate::ui::story_canvas(ui, &mut editor),
+        );
+        let tab = editor.stories.current_mut().unwrap();
+        assert!(
+            !tab.dirty(),
+            "{} changed just by displaying it",
+            path.display()
+        );
+        let id = tab.id;
+        tab.checkpoint();
+        let is_dialogue = match &mut tab.content {
+            Content::Dialogue(d) => {
+                counts.0 += 1;
+                let node = d
+                    .nodes
+                    .iter_mut()
+                    .find(|n| n.kind == NodeKind::Line)
+                    .unwrap();
+                node.text.push_str(" [i]Тест[/i]");
+                true
+            }
+            Content::Character(c) => {
+                counts.1 += 1;
+                c.description.push_str("Тест");
+                false
+            }
+        };
+        if is_dialogue {
+            editor
+                .preview_story()
+                .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            let playback = editor.stories.current().unwrap().preview.as_ref().unwrap();
+            assert!(playback.player.is_active(), "{:?}", playback.issue);
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                crate::ui::story_canvas(ui, &mut editor)
+            });
+            editor.preview_story().unwrap();
+        }
+        editor.save_story(id).unwrap();
+        editor.close_story(id);
+        let file = Content::read(&root, &path).unwrap();
+        if is_dialogue {
+            let before: serde_json::Value =
+                serde_json::from_slice(&fs::read(source.join(&path)).unwrap()).unwrap();
+            let Content::Dialogue(d) = file else { panic!() };
+            assert_eq!(d.extensions["clinic"], before["clinic"]);
+            assert!(d.nodes.iter().any(|n| n.text.ends_with("[/i]")));
+            let mut library = astrae_dialogue::DialogueLibrary::new(&root).with_extension("clinic");
+            let data = library
+                .load(&path.to_string_lossy().replace('\\', "/"))
+                .unwrap();
+            assert!(data.lines.iter().any(|line| line.text.ends_with("[/i]")));
+        } else {
+            let Content::Character(c) = file else {
+                panic!()
+            };
+            assert!(c.description.ends_with("Тест"));
+        }
+    }
+    eprintln!(
+        "Reopened {} dialogues and {} characters",
+        counts.0, counts.1
+    );
+    assert!(counts.0 >= 10 && counts.1 >= 4);
+}
+
+#[test]
+#[ignore = "requires a graphics device"]
+fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
+    use crate::editor::narrative::text::Session;
+    use astrae_render::{Capture, Gpu, platform_instance};
+    let (dir, _) = project();
+    let mut editor = Editor::new(dir.path(), "player".into()).unwrap();
+    editor.create_story(false).unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    tab.add(NodeKind::Line, None);
+    let Content::Dialogue(doc) = &mut tab.content else {
+        panic!()
+    };
+    let n = doc.node_mut(1).unwrap();
+    n.text =
+        "Приём, [b]Астра[/b]! Как слышно?\nНа орбите обнаружен [color=red]сигнал[/color].".into();
+    n.add_answer();
+    n.add_answer();
+    n.choices[0].text = "Продолжить сканирование".into();
+    n.choices[1].text = "Вернуться на базу".into();
+    doc.add(NodeKind::End, 1);
+    doc.node_mut(1).unwrap().set_output(1, Some(1));
+    let ctx = egui::Context::default();
+    crate::theme::style(&ctx);
+    let gpu = pollster::block_on(Gpu::new(&platform_instance(), None, false)).unwrap();
+    let mut renderer = egui_wgpu::Renderer::new(
+        &gpu.device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        Default::default(),
+    );
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    crate::effects::narrative::install(&mut renderer, &gpu.device, format);
+    crate::effects::install_buttons(&mut renderer, &gpu.device, format, false);
+    crate::effects::install_stars(&mut renderer, &gpu.device, format);
+    let run = |editor: &mut Editor,
+               renderer: &mut egui_wgpu::Renderer,
+               name: &str,
+               size: [u32; 2]| {
+        let dpi = match name {
+            "dpi-125" => 1.25,
+            "dpi-150" | "compact-dpi-150" => 1.5,
+            _ => 1.,
+        };
+        let mut jobs = Vec::new();
+        let mut scale = 1.;
+        let mut selection = None;
+        for step in 0..5 {
+            let now = ctx.input(|i| i.time);
+            let mut events = vec![];
+            use egui::{Event, Modifiers, PointerButton, pos2};
+            let button = |pos, pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            let header = pos2(168., 190.);
+            let port = pos2(815., 486.);
+            let grip = pos2(486., 486.);
+            match (name, step) {
+                ("compare", 0) => events.push(Event::PointerMoved(header)),
+                ("compact" | "compact-dpi-150", 0) => events.push(Event::PointerGone),
+                ("click", 0) => events.push(button(header, true)),
+                ("click", 2) => events.push(button(header, false)),
+                ("trace", 0) => events.push(Event::PointerMoved(port)),
+                ("wire", 0) => events.push(Event::PointerMoved(pos2(815., 541.))),
+                ("wire", 1) => events.push(button(pos2(815., 541.), true)),
+                ("wire", 2) => events.push(Event::PointerMoved(pos2(895., 190.))),
+                ("drop", 0) => events.push(button(pos2(895., 190.), false)),
+                ("lift", 0) => events.push(Event::PointerMoved(grip)),
+                ("lift", 1) => events.push(button(grip, true)),
+                ("lift", 2) => events.push(Event::PointerMoved(pos2(486., 540.))),
+                ("cancel", 0) => events.push(button(pos2(12., 30.), false)),
+                _ => {}
+            }
+            let dt = match name {
+                "birth" | "click" | "wire" | "dissolve" | "restore" => 0.025,
+                _ => 0.2,
+            };
+            let mut input = egui::RawInput {
+                events,
+                time: Some(now + dt),
+                predicted_dt: if step == 0 { 0.016 } else { 0.1 },
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(size[0] as f32, size[1] as f32) / dpi,
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(dpi);
+            let output = ctx.run_ui(input, |ui| {
+                egui::Panel::top("tools")
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(false)
+                    .exact_size(50.)
+                    .show_inside(ui, |ui| {
+                        crate::ui::story_toolbar(ui, ui.max_rect().top(), editor);
+                    });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show_inside(ui, |ui| crate::ui::story_canvas(ui, editor));
+            });
+            for (id, delta) in &output.textures_delta.set {
+                renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+            }
+            scale = output.pixels_per_point;
+            if name == "format" {
+                // Test the selected word itself even when the toolbar or
+                // workspace margins change the first line's position.
+                selection = output.shapes.iter().find_map(|shape| {
+                    let egui::Shape::Text(t) = &shape.shape else {
+                        return None;
+                    };
+                    if !t.galley.text().starts_with("Привет, капитан!") {
+                        return None;
+                    }
+                    let row = t.galley.rows.first()?;
+                    let region = row.rect().translate(t.pos.to_vec2());
+                    let rect = region
+                        .with_min_x(region.left() + row.x_offset("Привет, ".chars().count()))
+                        .with_max_x(
+                            region.left() + row.x_offset("Привет, капитан".chars().count()),
+                        );
+                    Some(rect.intersect(shape.clip_rect))
+                });
+            }
+            jobs = ctx.tessellate(output.shapes, scale);
+        }
+        assert!((scale - dpi).abs() < 0.01, "wrong display scale for {name}");
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: size,
+            pixels_per_point: scale,
+        };
+        let target = Capture::new(&gpu, size[0], size[1]);
+        let mut encoder = gpu.encoder();
+        let buffers =
+            renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &screen);
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target.view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            renderer.render(&mut pass, &jobs, &screen);
+        }
+        target.copy(&mut encoder);
+        gpu.queue
+            .submit(buffers.into_iter().chain([encoder.finish()]));
+        let pixels = target.rgba(&gpu).unwrap();
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .filter(|p| p[0] > 170 && p[1] > 110)
+                .count()
+                > 400
+        );
+        // Distinguish a working shader from an otherwise non-empty UI.
+        let count =
+            |x: std::ops::Range<usize>, y: std::ops::Range<usize>, is: fn(&[u8]) -> bool| {
+                y.map(|row| {
+                    x.clone()
+                        .filter(|col| is(&pixels[(row * size[0] as usize + col) * 4..][..4]))
+                        .count()
+                })
+                .sum::<usize>()
+            };
+        if matches!(name, "trace" | "lift" | "wire") {
+            let green = count(817..891, 170..600, |p| {
+                p[1] > 140 && i16::from(p[1]) - i16::from(p[0]) > 35
+            });
+            assert!(
+                green > 12,
+                "highlighted wire should reach beyond the sockets, got {green} pixels"
+            );
+        }
+        if name == "wire" {
+            let green = |p: &[u8]| p[1] > 140 && i16::from(p[1]) - i16::from(p[0]) > 35;
+            assert!(count(807..822, 534..548, green) > 25, "missing source");
+            assert!(count(888..902, 183..197, green) > 25, "missing destination");
+            assert_eq!(
+                count(807..822, 479..493, green),
+                0,
+                "a drag must not trace an unrelated wire"
+            );
+        }
+        if name == "format" {
+            let selection = selection.expect("selected word must be drawn");
+            let range = |a: f32, b: f32, max: u32| {
+                (a * scale).max(0.) as usize..(b * scale).min(max as f32) as usize
+            };
+            let blue = count(
+                range(selection.left(), selection.right(), size[0]),
+                range(selection.top(), selection.bottom(), size[1]),
+                |p| p[2] > 195 && p[0] < 169,
+            );
+            assert!(
+                blue > 55,
+                "the original selected glyph colour should remain visible {selection:?}, {blue} blue pixels"
+            );
+        }
+        if let Some(out) = std::env::var_os("ASTRAE_DIALOGUE_PREVIEW_DIR") {
+            let path = std::path::PathBuf::from(out).join(format!("dialogue-{name}.png"));
+            image::RgbaImage::from_raw(size[0], size[1], pixels)
+                .unwrap()
+                .save(path)
+                .unwrap();
+        }
+    };
+    run(&mut editor, &mut renderer, "birth", [1440, 800]);
+    run(&mut editor, &mut renderer, "graph", [1440, 800]);
+    run(&mut editor, &mut renderer, "small", [900, 640]);
+    let tab = editor.stories.current_mut().unwrap();
+    let Content::Dialogue(doc) = &tab.content else {
+        panic!()
+    };
+    tab.text_edit = Some(Session::new(doc.node(1).unwrap()));
+    run(&mut editor, &mut renderer, "text", [1280, 800]);
+    run(&mut editor, &mut renderer, "text-compact", [493, 254]);
+    let session = editor
+        .stories
+        .current_mut()
+        .unwrap()
+        .text_edit
+        .as_mut()
+        .unwrap();
+    let mut next = session.draft.clone();
+    next.text = "Привет, капитан!\nСигнал из туманности.\nПривет, команда!".into();
+    next.selection = "Привет, ".len().."Привет, капитан".len();
+    next.paint(|f| {
+        f.bold = true;
+        f.italic = true;
+        f.underline = true;
+        f.font_size = 28.;
+        f.color = Some([127, 183, 255]);
+    });
+    next.format.alignment = astrae_dialogue::TextAlign::Center;
+    next.format.line_height = 1.5;
+    session.edit(next, None, 0.);
+    session.rewrite_fields = true;
+    run(&mut editor, &mut renderer, "format", [1280, 900]);
+    editor
+        .stories
+        .current_mut()
+        .unwrap()
+        .text_edit
+        .as_mut()
+        .unwrap()
+        .color = Some([127, 183, 255]);
+    run(&mut editor, &mut renderer, "color", [1280, 900]);
+    run(&mut editor, &mut renderer, "color-compact", [493, 254]);
+    let session = editor
+        .stories
+        .current_mut()
+        .unwrap()
+        .text_edit
+        .as_mut()
+        .unwrap();
+    session.color = None;
+    session.find_open = true;
+    session.search = "ПРИВЕТ".into();
+    session.replacement = "Здравствуй".into();
+    run(&mut editor, &mut renderer, "search", [760, 900]);
+    run(&mut editor, &mut renderer, "search-compact", [493, 254]);
+    editor.stories.current_mut().unwrap().text_edit = None;
+    editor.preview_story().unwrap();
+    editor
+        .stories
+        .current_mut()
+        .unwrap()
+        .preview
+        .as_mut()
+        .unwrap()
+        .player
+        .apply(
+            astrae_dialogue::runtime::DialogueAction::Advance,
+            &mut vec![],
+        );
+    run(&mut editor, &mut renderer, "play", [1280, 800]);
+    editor.stories.current_mut().unwrap().preview = None;
+    editor.stories.show_variables = true;
+    run(&mut editor, &mut renderer, "library", [1280, 815]);
+    editor.stories.show_variables = false;
+    use crate::editor::narrative::Popup;
+    editor.stories.current_mut().unwrap().popup = Some(Popup::Condition(1, Some(0)));
+    run(&mut editor, &mut renderer, "condition", [1280, 815]);
+    editor.stories.current_mut().unwrap().popup = None;
+    let story = editor.stories.active.unwrap();
+    editor.create_story(true).unwrap();
+    run(&mut editor, &mut renderer, "empty", [1280, 815]);
+    let tab = editor.stories.current_mut().unwrap();
+    let Content::Character(c) = &mut tab.content else {
+        unreachable!()
+    };
+    c.name = "Астра".into();
+    c.description = "Навигатор исследовательского корабля. Слышит звёзды раньше остальных.".into();
+    for (name, size, col) in [
+        ("Спокойствие", 144, [67, 113, 170, 255u8]),
+        ("Тревога", 108, [195, 122, 57, 255]),
+        ("Радость", 240, [57, 142, 121, 255]),
+    ] {
+        let path = format!("{name}.png");
+        image::RgbaImage::from_pixel(size, 144, image::Rgba(col))
+            .save(editor.root.join(&path))
+            .unwrap();
+        c.portraits.push(astrae_dialogue::Portrait {
+            label: name.to_owned(),
+            uid: None,
+            path,
+        });
+    }
+    let person = tab.path.to_string_lossy().into_owned();
+    run(&mut editor, &mut renderer, "loading", [760, 815]);
+    run(&mut editor, &mut renderer, "character", [760, 815]);
+    run(&mut editor, &mut renderer, "character-compact", [493, 310]);
+    editor.browser.entries = crate::files::scan(&editor.root).unwrap();
+    editor.stories.current_mut().unwrap().popup = Some(Popup::Image(None));
+    run(&mut editor, &mut renderer, "images", [960, 660]);
+    editor.stories.current_mut().unwrap().popup = None;
+    editor.stories.active = Some(story);
+    editor.stories.current_mut().unwrap().popup = Some(Popup::Speaker(1));
+    run(&mut editor, &mut renderer, "speaker", [1280, 815]);
+    let tab = editor.stories.current_mut().unwrap();
+    let Content::Dialogue(d) = &mut tab.content else {
+        unreachable!()
+    };
+    d.node_mut(1).unwrap().speaker = Some(person.clone());
+    tab.popup = Some(Popup::Portrait(1));
+    run(&mut editor, &mut renderer, "portraits", [1280, 815]);
+    run(&mut editor, &mut renderer, "portraits-compact", [493, 254]);
+
+    // Same positions and screen area as the reference editor's GPU workflow
+    // (1280 by 900 minus the native title row and application footer).
+    editor.create_story(false).unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    tab.add(NodeKind::Line, None);
+    let Content::Dialogue(d) = &mut tab.content else {
+        unreachable!()
+    };
+    d.title = "Сигнал из туманности".into();
+    d.node_mut(0).unwrap().position = [64., 180.];
+    let line = d.node_mut(1).unwrap();
+    line.position = [504., 180.];
+    line.text = "Капитан, мы поймали сигнал. Исследуем источник или продолжим маршрут?".into();
+    line.add_answer();
+    line.add_answer();
+    line.choices[0].text = "Исследовать сигнал".into();
+    line.choices[1].text = "Продолжить маршрут".into();
+    for (i, (name, y)) in [
+        ("Курс на источник сигнала", 180.),
+        ("Корабль продолжает путь", 458.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = d.add(NodeKind::End, 1);
+        let end = d.node_mut(id).unwrap();
+        end.position = [944., y];
+        end.text = name.into();
+        d.node_mut(1).unwrap().set_output(i, Some(id));
+    }
+    for step in [
+        "settled", "compare", "click", "trace", "wire", "drop", "lift", "cancel",
+    ] {
+        run(&mut editor, &mut renderer, step, [1280, 814]);
+    }
+    let tab = editor.stories.current_mut().unwrap();
+    tab.selected = 3;
+    tab.delete_node();
+    run(&mut editor, &mut renderer, "dissolve", [1280, 814]);
+    editor.stories.current_mut().unwrap().history(false);
+    run(&mut editor, &mut renderer, "restore", [1280, 814]);
+
+    use astrae_dialogue::conditions::{Operator, Rule, Value, Variable};
+    for (id, name, value) in [
+        (1, "Ключ найден", Value::Flag(true)),
+        (2, "Количество расшифрованных сигналов", Value::Number(3)),
+    ] {
+        editor.stories.catalog.variables.insert(
+            id,
+            Variable {
+                name: name.into(),
+                default: value,
+            },
+        );
+    }
+    editor.stories.catalog.next_id = 3;
+    editor.stories.catalog.save(&editor.root).unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    tab.selected = 0;
+    let Content::Dialogue(d) = &mut tab.content else {
+        unreachable!()
+    };
+    let key = Rule {
+        variable: 1,
+        operator: Operator::Eq,
+        value: Value::Flag(true),
+    };
+    d.node_mut(1).unwrap().set_output(1, Some(3));
+    d.node_mut(0).unwrap().condition.rules.push(key.clone());
+    d.node_mut(1).unwrap().condition.rules = vec![
+        Rule {
+            variable: 2,
+            operator: Operator::Ge,
+            value: Value::Number(3),
+        },
+        key,
+    ];
+    run(&mut editor, &mut renderer, "conditions", [1280, 814]);
+    run(&mut editor, &mut renderer, "dpi-125", [1600, 1018]);
+    run(&mut editor, &mut renderer, "dpi-150", [1920, 1221]);
+    run(&mut editor, &mut renderer, "compact-dpi-150", [740, 381]);
+    for (name, popup, size) in [
+        ("rules", Some(Popup::Condition(1, None)), [1280, 814]),
+        ("rules-compact", Some(Popup::Condition(1, None)), [493, 254]),
+        ("issues", Some(Popup::Issues), [1024, 600]),
+        ("navigator", Some(Popup::Find), [1280, 814]),
+        ("find-compact", Some(Popup::Find), [493, 254]),
+        ("compact", None, [493, 254]),
+    ] {
+        editor.stories.current_mut().unwrap().popup = popup;
+        run(&mut editor, &mut renderer, name, size);
+    }
+    editor.stories.show_variables = true;
+    run(&mut editor, &mut renderer, "variables", [1024, 650]);
+    editor.stories.show_variables = false;
+    let tab = editor.stories.current_mut().unwrap();
+    let Content::Dialogue(d) = &mut tab.content else {
+        unreachable!()
+    };
+    let line = d.node_mut(1).unwrap();
+    line.speaker = Some(person);
+    line.condition = Default::default();
+    line.choices[0].condition.rules.push(Rule {
+        variable: 1,
+        operator: Operator::Eq,
+        value: Value::Flag(true),
+    });
+    d.node_mut(0).unwrap().condition = Default::default();
+    tab.selected = 1;
+    run(&mut editor, &mut renderer, "authoring", [1280, 814]);
+    editor.preview_story().unwrap();
+    let preview = editor
+        .stories
+        .current_mut()
+        .unwrap()
+        .preview
+        .as_mut()
+        .unwrap();
+    assert!(preview.issue.is_none(), "{:?}", preview.issue);
+    preview.player.apply(
+        astrae_dialogue::runtime::DialogueAction::Advance,
+        &mut vec![],
+    );
+    run(&mut editor, &mut renderer, "reading", [1280, 814]);
+    run(&mut editor, &mut renderer, "reading-compact", [493, 254]);
+    editor.create_story(false).unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    for _ in 0..12 {
+        tab.add(NodeKind::Line, None);
+    }
+    tab.add(NodeKind::End, None);
+    run(&mut editor, &mut renderer, "large", [1280, 630]);
+}
+
+#[test]
+fn speaker_picker_filters_cyrillic_and_accepts_the_keyboard_selection() {
+    use egui::{
+        Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, pos2, vec2,
+    };
+    let (temp, root) = project();
+    for path in [
+        "people/Иван.dcharacter",
+        "team/Иванка.dcharacter",
+        "team/Ольга.dcharacter",
+    ] {
+        let path = Path::new(path);
+        fs::create_dir_all(root.join(path.parent().unwrap())).unwrap();
+        let name = path.file_stem().unwrap().to_string_lossy().into_owned();
+        Content::Character(astrae_dialogue::Character {
+            version: 1,
+            name,
+            description: String::new(),
+            portraits: vec![],
+        })
+        .save(&root, path)
+        .unwrap();
+    }
+    fs::write(root.join("team/Иван.png"), b"").unwrap();
+    let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
+    editor.create_story(false).unwrap();
+    editor
+        .stories
+        .current_mut()
+        .unwrap()
+        .add(NodeKind::Line, None);
+    let ctx = Context::default();
+    crate::theme::style(&ctx);
+    let mut frame = |events| {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 840.))),
+                events,
+                ..Default::default()
+            },
+            |ui| crate::ui::story_canvas(ui, &mut editor),
+        )
+    };
+    for _ in 0..24 {
+        frame(vec![]);
+    }
+    let out = frame(vec![]);
+    let pos = out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(t) if t.galley.text() == "Выбрать персонажа" => {
+                Some(t.pos + vec2(6., 7.))
+            }
+            _ => None,
+        })
+        .unwrap();
+    frame(vec![Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        frame(vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    frame(vec![Event::PointerMoved(pos2(3., 410.))]);
+    for _ in 0..18 {
+        frame(vec![]);
+    }
+    frame(vec![Event::Text("ИВАН".into())]);
+    let out = frame(vec![]);
+    let labels = out
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        labels.contains(&"Иван") && labels.contains(&"Иванка"),
+        "{labels:?}"
+    );
+    assert!(!labels.contains(&"Ольга") && !labels.contains(&"team/Иван.png"));
+    for key in [Key::ArrowDown, Key::Enter] {
+        for pressed in [true, false] {
+            frame(vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
+        }
+    }
+    let Content::Dialogue(d) = &editor.stories.current().unwrap().content else {
+        unreachable!()
+    };
+    assert_eq!(
+        d.node(1).unwrap().speaker.as_deref(),
+        Some("team/Иванка.dcharacter")
+    );
+}

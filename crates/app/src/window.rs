@@ -47,7 +47,7 @@ impl Display {
     fn new(events: &ActiveEventLoop, runtime: &mut Runtime, assets: &mut Assets) -> Result<Self> {
         let window = Arc::new(
             events.create_window(
-                Window::default_attributes()
+                astrae_platform::window::astrae_attributes()
                     .with_title(if runtime.playing() {
                         "Astrae v0.2 | WASD move · RMB look · E use"
                     } else {

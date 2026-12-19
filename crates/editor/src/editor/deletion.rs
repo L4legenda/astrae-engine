@@ -235,6 +235,7 @@ impl Editor {
         self.tabs
             .iter()
             .any(|tab| tab.path.as_deref() == Some(path))
+            || self.stories.tabs.iter().any(|tab| tab.path == path)
     }
 
     pub fn can_restore_deleted_file(&self) -> bool {
@@ -366,6 +367,30 @@ impl Editor {
         );
         let removed = (|| -> Result<TrashedFile> {
             let _lock = transfer::Lock::idle(&self.root)?;
+            anyhow::ensure!(!self.is_file_open(&path), "Сначала закройте вкладку файла");
+            if astrae_assets::files::is_narrative(&path) || astrae_assets::files::is_image(&path) {
+                anyhow::ensure!(
+                    !self
+                        .stories
+                        .tabs
+                        .iter()
+                        .any(|t| t.content.clone().remap(&path, &path)),
+                    "Документ используется в открытой вкладке"
+                );
+                for file in self.browser.entries.iter().filter(|entry| {
+                    !entry.directory
+                        && entry.path != path
+                        && astrae_assets::files::is_narrative(&entry.path)
+                }) {
+                    let mut content = astrae_dialogue::Content::read(&self.root, &file.path)
+                        .map_err(anyhow::Error::msg)?;
+                    anyhow::ensure!(
+                        !content.remap(&path, &path),
+                        "Ресурс используется в {}",
+                        file.path.display()
+                    );
+                }
+            }
             Ok(trash::remove(&self.root, &path)?)
         })();
         match removed {

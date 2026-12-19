@@ -50,6 +50,8 @@ pub fn supported(path: &str) -> bool {
                 | "hdr"
                 | "exr"
                 | "ktx2"
+                | "dialog"
+                | "dcharacter"
                 | "scene"
                 | "sceneb"
         )

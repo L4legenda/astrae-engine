@@ -79,8 +79,12 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor) {
         TEXT,
     );
 
-    let notice_right = if let Some(tab) = editor.active_scene() {
-        let (state, color) = if tab.dirty_for_display() {
+    let notice_right = if let Some(dirty) = editor
+        .active_scene()
+        .map(|t| t.dirty_for_display())
+        .or_else(|| editor.stories.current().map(|t| t.dirty()))
+    {
+        let (state, color) = if dirty {
             ("Изменено", AMBER)
         } else {
             ("Сохранено", OK)

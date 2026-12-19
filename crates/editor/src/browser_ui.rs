@@ -243,6 +243,7 @@ enum Action {
     Delete(PathBuf),
     NewFolder,
     NewScene,
+    NewStory(bool),
 }
 
 impl Action {
@@ -264,7 +265,9 @@ impl Action {
             }
             Self::Choose(path) => editor.browser.selected = Some(path),
             Self::Open(path) => {
-                if astrae_assets::files::is_scene_path(&path) {
+                if astrae_assets::files::is_scene_path(&path)
+                    || astrae_assets::files::is_narrative(&path)
+                {
                     let result = editor.open(path);
                     editor.report(result);
                 } else if astrae_assets::files::is_model(&path) {
@@ -296,6 +299,10 @@ impl Action {
             }
             Self::Delete(path) => editor.dialog = Some(Dialog::DeleteFile(path)),
             Self::NewFolder => editor.request_new_folder(),
+            Self::NewStory(character) => {
+                let result = editor.create_story(character);
+                editor.report(result);
+            }
             Self::NewScene => editor.request_new_scene_in_folder(),
         }
     }
@@ -661,6 +668,7 @@ fn menu(
         menu::header(ui, &heading);
         if let Some((path, directory)) = entry {
             if (directory
+                || astrae_assets::files::is_narrative(path)
                 || astrae_assets::files::is_scene_path(path)
                 || astrae_assets::files::is_model(path))
                 && menu::item(ui, Icon::Open, "Открыть", "")
@@ -689,6 +697,12 @@ fn menu(
         }
         if menu::item(ui, Icon::Layer, "Создать сцену", "") {
             *action = Some(Action::NewScene);
+        }
+        if menu::item(ui, Icon::Dialogue, "Создать диалог", "") {
+            *action = Some(Action::NewStory(false));
+        }
+        if menu::item(ui, Icon::Character, "Создать персонажа", "") {
+            *action = Some(Action::NewStory(true));
         }
     });
 }

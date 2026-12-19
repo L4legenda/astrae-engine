@@ -688,7 +688,7 @@ impl Assets {
     }
 
     /// Load a model from a GLB or FBX file. Textures are resolved relative to
-    /// the model file; the clinic FBX palette is resolved from the project's
+    /// the model file; an optional FBX palette is resolved from the project's
     /// `assets` directory.
     pub fn load_model(&mut self, path: &Path) -> Result<ModelId> {
         let canonical = super::canonical_path(path)?;
@@ -1226,23 +1226,25 @@ impl Assets {
 
         let root = asset_root(path);
         let profile = hospital::Profile::load(&root, path, scene_index, inputs)?;
-        let palette = if path.starts_with(root.join("models").join("clinic_rooms")) {
-            self.load_palette(&root, payload, inputs)?
-        } else {
-            None
+        // A palette applies to FBX files in its directory and subdirectories.
+        let palette_path = path
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| dir.starts_with(&root))
+            .map(|dir| dir.join("materials.json"))
+            .find(|file| file.is_file());
+        let palette = match palette_path {
+            Some(file) => self.load_palette(&root, &file, payload, inputs)?,
+            None => None,
         };
         let mut material_cache: HashMap<u32, PbrMaterialId> = HashMap::new();
         let mut fallback: Option<PbrMaterialId> = None;
         let mut texture_cache = HashMap::new();
         for material in &scene.materials {
-            let id = if let Some(palette) = &palette {
-                let name: &str = &material.element.name;
-                let entry = palette.get(name).with_context(|| {
-                    format!(
-                        "FBX {} references clinic material {name:?} missing from materials.json",
-                        path.display()
-                    )
-                })?;
+            // A local palette can override just a subset of an FBX's materials.
+            // Unlisted materials retain the values and textures embedded in the FBX.
+            let name: &str = &material.element.name;
+            let id = if let Some(entry) = palette.as_ref().and_then(|p| p.get(name)) {
                 inputs.extend(entry.inputs.iter().cloned());
                 entry.material
             } else {
@@ -1472,16 +1474,17 @@ impl Assets {
     fn load_palette(
         &mut self,
         root: &Path,
+        path: &Path,
         payload: ModelPayload,
         inputs: &mut FileInputs,
     ) -> Result<Option<MaterialPalette>> {
-        let path = root
-            .join("models")
-            .join("clinic_rooms")
-            .join("materials.json");
-        let Some(path) = track_file(inputs, &path) else {
+        let Some(path) = track_file(inputs, path) else {
             return Ok(None);
         };
+        ensure!(
+            path.starts_with(root),
+            "Material palette is outside the asset directory"
+        );
         let key = (path.clone(), payload);
         if let Some(palette) = self.palettes.get(&key) {
             return Ok(Some(palette.clone()));
@@ -1495,13 +1498,20 @@ impl Assets {
             let mut inputs = FileInputs::new();
             let mut texture = |name: Option<&str>, srgb: bool| -> Option<TextureId> {
                 let name = name.filter(|_| payload != ModelPayload::Geometry)?;
+                if !crate::authoring::relative_asset(Path::new(name)) {
+                    return None;
+                }
                 let path = track_file(&mut inputs, &root.join(name))?;
+                if !path.starts_with(root) {
+                    return None;
+                }
                 self.load_canonical_texture(path, srgb).ok()
             };
             let base_color_texture = texture(entry.base_color_texture.as_deref(), true);
             let metallic_roughness_texture =
                 texture(entry.metallic_roughness_texture.as_deref(), false);
             let emissive_texture = texture(entry.emissive_texture.as_deref(), true);
+            let normal_texture = texture(entry.normal_texture.as_deref(), false);
             let material = self.add_pbr_material(PbrMaterial {
                 name: name.clone(),
                 base_color: entry.base_color,
@@ -1513,7 +1523,7 @@ impl Assets {
                 back_face_texture: None,
                 metallic_roughness_texture,
                 emissive_texture,
-                normal_texture: None,
+                normal_texture,
                 alpha_mode: if entry.blend {
                     AlphaMode::Blend
                 } else {
@@ -1554,6 +1564,8 @@ struct PaletteMaterial {
     metallic_roughness_texture: Option<String>,
     #[serde(default)]
     emissive_texture: Option<String>,
+    #[serde(default)]
+    normal_texture: Option<String>,
 }
 
 fn one() -> f32 {

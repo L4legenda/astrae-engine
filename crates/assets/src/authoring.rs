@@ -13,7 +13,8 @@ use crate::{Assets, Camera, DirectionalLight, Material, MeshId, Object, Scene, T
 pub mod bevy;
 pub mod native;
 
-pub const SCENE_LIGHT_PROBE: &str = "lighting/office_probe.ktx2";
+pub const SCENE_LIGHT_PROBE: &str = "lighting/probe.ktx2";
+pub const LEGACY_LIGHT_PROBE: &str = "lighting/office_probe.ktx2";
 pub const SUFFIX: &str = ".scene";
 pub const LEGACY_SUFFIX: &str = ".astrae.scene";
 
@@ -472,9 +473,13 @@ impl Document {
         self.native.as_ref()?;
         let lights = self.native_lights_with_poses(poses);
         let environment = self.native_environment();
-        let probe = resolve_asset(root, Path::new(SCENE_LIGHT_PROBE))
-            .ok()
-            .filter(|path| path.is_file());
+        let probe = [SCENE_LIGHT_PROBE, LEGACY_LIGHT_PROBE]
+            .into_iter()
+            .find_map(|file| {
+                resolve_asset(root, Path::new(file))
+                    .ok()
+                    .filter(|path| path.is_file())
+            });
         (!lights.is_empty() || environment.is_some() || probe.is_some()).then_some(
             crate::SceneLighting {
                 lights,

@@ -60,9 +60,8 @@ impl Display {
                 LogicalSize::new(740., 510.),
             )
         };
-        let attributes = Window::default_attributes()
+        let attributes = astrae_platform::window::astrae_attributes()
             .with_title(title)
-            .with_window_icon(winit::window::Icon::from_rgba(theme::LOGO.to_vec(), 48, 48).ok())
             .with_decorations(false)
             .with_min_inner_size(minimum)
             .with_inner_size(size);
@@ -97,6 +96,7 @@ impl Display {
         if manager {
             effects::install_manager_ambience(&mut ui, &gpu.device, config.format);
         } else {
+            effects::narrative::install(&mut ui, &gpu.device, config.format);
             effects::install_handles(&mut ui, &gpu.device, config.format);
         }
         let preview = Preview::new(gpu, &mut ui);
@@ -279,6 +279,23 @@ impl Display {
             .resize_cursor(&self.window, &self.placement)
         {
             output.platform_output.cursor_icon = cursor;
+        }
+        // Toolbar paste follows the same platform input path as Ctrl+V.
+        if output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .is_some_and(|v| {
+                v.commands
+                    .iter()
+                    .any(|c| matches!(c, egui::ViewportCommand::RequestPaste))
+            })
+            && let Some(value) = self.input.clipboard_text()
+        {
+            self.input
+                .egui_input_mut()
+                .events
+                .push(egui::Event::Paste(value.replace("\r\n", "\n")));
+            self.context.request_repaint();
         }
         self.input
             .handle_platform_output(&self.window, output.platform_output);

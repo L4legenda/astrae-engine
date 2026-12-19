@@ -118,7 +118,7 @@ impl<'a> Toggle<'a> {
                     MUTED
                 },
             ),
-            ToggleStyle::Toolbar => (
+            ToggleStyle::Toolbar | ToggleStyle::Shading => (
                 16.,
                 if !enabled {
                     DISABLED_TEXT
@@ -128,7 +128,6 @@ impl<'a> Toggle<'a> {
                     TEXT
                 },
             ),
-            ToggleStyle::Shading => (16., if !enabled { DISABLED_TEXT } else { TEXT }),
         };
         icon::paint(ui, self.icon, tint, rect.center(), icon_size);
         response.widget_info(|| {

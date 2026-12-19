@@ -145,6 +145,11 @@ fn validate_move(source: &Path, target: &Path, old: &Path, new: &Path) -> Result
     );
     if source.is_file() {
         ensure!(
+            project_files::is_character(old) == project_files::is_character(new)
+                && project_files::is_dialogue(old) == project_files::is_dialogue(new),
+            "Сохраните расширение документа"
+        );
+        ensure!(
             !project_files::is_native_scene(old)
                 || (project_files::is_native_scene(new)
                     && native::is_source(old) == native::is_source(new)
@@ -166,7 +171,10 @@ fn reference_writes(root: &Path, old: &Path, new: &Path) -> Result<Vec<PendingWr
     for entry in scan(root)?.into_iter().filter(|entry| !entry.directory) {
         let path = root.join(&entry.path);
         let previous;
-        let change = if native::is_source(&entry.path) {
+        let change = if project_files::is_narrative(&entry.path) {
+            previous = bevy_scene_format::read_limited(&path, 8 * 1024 * 1024)?;
+            rewrite_narrative(&previous, &entry.path, old, new)
+        } else if native::is_source(&entry.path) {
             previous = bevy_scene_format::read_limited(&path, bevy_scene_format::MAX_SOURCE_BYTES)?;
             rewrite_native_source(&previous, old, new)
         } else if SceneFormat::of_path(&entry.path) == SceneFormat::Legacy {
@@ -190,6 +198,22 @@ fn reference_writes(root: &Path, old: &Path, new: &Path) -> Result<Vec<PendingWr
     Ok(writes)
 }
 
+// Update only typed references, so game-specific extensions and legacy links survive moves.
+fn rewrite_narrative(bytes: &[u8], path: &Path, old: &Path, new: &Path) -> Result<Option<Vec<u8>>> {
+    use astrae_dialogue::Content;
+    let mut doc = if project_files::is_dialogue(path) {
+        Content::Dialogue(serde_json::from_slice(bytes)?)
+    } else {
+        Content::Character(serde_json::from_slice(bytes)?)
+    };
+    if !doc.remap(old, new) {
+        return Ok(None);
+    }
+    Ok(Some(match doc {
+        Content::Dialogue(d) => serde_json::to_vec_pretty(&d)?,
+        Content::Character(c) => serde_json::to_vec_pretty(&c)?,
+    }))
+}
 fn rewrite_native_source(bytes: &[u8], old: &Path, new: &Path) -> Result<Option<Vec<u8>>> {
     match bevy_scene_format::Scene::from_slice(bytes) {
         Ok(mut scene) => native::remap_source(&mut scene, |path| mapped(path, old, new))

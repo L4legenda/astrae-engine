@@ -9,6 +9,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::authoring::{Document, aim_direction, relative_asset, resolve_asset_ref};
 
+/// Legacy Bevy scenes store photometric intensities. Astrae's PBR lights
+/// use one unit per thousand source units, including imported area lights.
+pub fn imported_intensity(value: f32) -> f32 {
+    (value * 0.001).clamp(0., 100_000.)
+}
+
+pub const BEVY_NEUTRAL_EV100: f32 = 6.0;
+
+/// Convert camera EV100 into a relative EV offset in the same units that
+/// Astrae uses for imported lights. A stop higher halves the exposure.
+pub fn imported_exposure(ev100: f32) -> f32 {
+    (BEVY_NEUTRAL_EV100 - ev100).clamp(-12., 12.)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LightKind {

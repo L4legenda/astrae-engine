@@ -26,10 +26,22 @@ pub(super) fn shading_buttons(ui: &mut Ui, view: &mut View, outer: Rect) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.;
                         for (mode, icon, hint) in [
-                            (EditorShading::Wire, Icon::Globe, "Каркас"),
-                            (EditorShading::Solid, Icon::Solid, "Сплошной"),
-                            (EditorShading::Material, Icon::Material, "Материал"),
-                            (EditorShading::Lit, Icon::Rendered, "Свет сцены"),
+                            (EditorShading::Wire, Icon::Globe, "Каркас — видны все рёбра"),
+                            (
+                                EditorShading::Solid,
+                                Icon::Solid,
+                                "Сплошной — форма без текстур",
+                            ),
+                            (
+                                EditorShading::Material,
+                                Icon::Material,
+                                "Предпросмотр материалов — студийный свет",
+                            ),
+                            (
+                                EditorShading::Lit,
+                                Icon::Rendered,
+                                "Рендер — свет и окружение сцены",
+                            ),
                         ] {
                             if Toggle::shading(icon, view.shading == mode, hint).show(ui) {
                                 view.shading = mode;

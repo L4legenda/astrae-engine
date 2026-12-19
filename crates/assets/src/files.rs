@@ -145,6 +145,18 @@ pub fn is_model(path: &Path) -> bool {
 }
 
 /// Image formats the editor can preview.
+pub fn is_dialogue(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("dialog"))
+}
+pub fn is_character(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("dcharacter"))
+}
+pub fn is_narrative(path: &Path) -> bool {
+    is_dialogue(path) || is_character(path)
+}
+
 pub fn is_image(path: &Path) -> bool {
     ["png", "jpeg", "jpg", "webp", "gif", "tga", "bmp"]
         .into_iter()

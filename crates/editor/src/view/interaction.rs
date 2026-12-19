@@ -417,10 +417,10 @@ impl View {
             "Перспектива"
         };
         let shading = match self.shading {
-            EditorShading::Lit => "Свет сцены",
+            EditorShading::Lit => "Рендер",
             EditorShading::Wire => "Каркас",
             EditorShading::Solid => "Сплошной",
-            EditorShading::Material => "Материал",
+            EditorShading::Material => "Предпросмотр материалов",
         };
         let label = format!("{projection} · {shading}");
         let galley = painter.layout_no_wrap(label, egui::FontId::proportional(12.), theme::TEXT);

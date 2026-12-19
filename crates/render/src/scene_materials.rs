@@ -33,6 +33,7 @@ impl PreparedGeometry {
 #[derive(Default)]
 pub struct SceneMaterials {
     renderer: Option<PbrRenderer>,
+    studio: Option<Arc<crate::EnvironmentMaps>>,
     probe: Option<PathBuf>,
     probe_loaded: bool,
     environment_error: Option<String>,
@@ -190,6 +191,10 @@ impl SceneMaterials {
         show_background: bool,
     ) -> Result<()> {
         let lit = shading == crate::EditorShading::Lit;
+        let preview = shading == crate::EditorShading::Material;
+        if preview && self.studio.is_none() {
+            self.studio = Some(Arc::new(crate::hdri::preview_studio()?));
+        }
         let environment = &lighting.environment;
         let authored_probe = environment.map.as_deref();
         let probe =
@@ -197,6 +202,7 @@ impl SceneMaterials {
         let renderer = self
             .renderer
             .get_or_insert_with(|| PbrRenderer::new(gpu, format, size[0], size[1]));
+        renderer.use_environment_maps(gpu, if preview { self.studio.as_ref() } else { None });
         if lit && self.probe.as_deref() != probe {
             self.probe = probe.map(Path::to_path_buf);
             self.environment_error = probe.and_then(|path| {
@@ -240,7 +246,11 @@ impl SceneMaterials {
                 Vec::new(),
                 [0.; 3],
                 PostProcess {
-                    tonemap: Tonemap::Linear,
+                    tonemap: if preview {
+                        Tonemap::AgX
+                    } else {
+                        Tonemap::Linear
+                    },
                     ..Default::default()
                 },
             )
@@ -261,18 +271,22 @@ impl SceneMaterials {
                 clip_plane: [0., 0., 0., 1.],
                 time: 0.,
                 post,
-                environment: [
-                    if !lit || !self.probe_loaded {
-                        0.
-                    } else if authored_probe.is_some() {
-                        environment.intensity
-                    } else {
-                        0.32
-                    },
-                    environment.rotation_degrees.to_radians(),
-                ],
+                environment: if preview {
+                    [1., 0.]
+                } else {
+                    [
+                        if !lit || !self.probe_loaded {
+                            0.
+                        } else if authored_probe.is_some() {
+                            environment.intensity
+                        } else {
+                            0.32
+                        },
+                        environment.rotation_degrees.to_radians(),
+                    ]
+                },
             },
-            lit,
+            lit || preview,
             Some(StaticGeometry {
                 revision: self.revision,
                 palettes: &self.geometry.palettes,
@@ -383,10 +397,7 @@ fn lighting_settings(
                     environment.ambient_color.map(|channel| {
                         srgb_to_linear(channel) * environment.ambient_brightness * 0.004
                     }),
-                    (astrae_assets::authoring::native::BEVY_NEUTRAL_EV100
-                        - environment.exposure_ev100)
-                        .clamp(-12.0, 12.0)
-                        .exp2(),
+                    astrae_assets::lighting::imported_exposure(environment.exposure_ev100).exp2(),
                 )
             });
     let post = PostProcess {

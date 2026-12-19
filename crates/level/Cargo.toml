@@ -1,0 +1,17 @@
+[package]
+name = "astrae-level"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glam.workspace = true
+anyhow.workspace = true
+astrae-assets.workspace = true
+astrae-render.workspace = true
+bevy-scene-format = { path = "../scene-format" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

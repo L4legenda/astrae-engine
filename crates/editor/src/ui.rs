@@ -1,7 +1,10 @@
 mod dialogs;
 mod empty;
 mod footer;
+mod narrative;
 mod shortcuts;
+#[cfg(test)]
+pub(crate) use narrative::{show as story_canvas, toolbar as story_toolbar};
 mod title_bar;
 mod toolbar;
 
@@ -95,7 +98,11 @@ impl Shell {
         }
         egui::Panel::top("chrome")
             .frame(chrome(CHROME).inner_margin(egui::Margin::symmetric(12, 4)))
-            .exact_size(TOP)
+            .exact_size(if editor.stories.active.is_some() {
+                52.
+            } else {
+                TOP
+            })
             .show_inside(ui, |ui| {
                 PanelBackground::new(theme::CHROME_STOPS)
                     .stars(StarPanel::Header)
@@ -111,8 +118,17 @@ impl Shell {
                 ui.spacing_mut().item_spacing.y = 3.;
                 let tool_top = ui.next_widget_position().y + 38.;
                 self.title_drag_regions = title_bar(ui, editor, view, window, placement, logo);
-                toolbar(ui, tool_top, editor, view);
+                if editor.stories.active.is_none() {
+                    toolbar(ui, tool_top, editor, view);
+                }
             });
+        if editor.stories.active.is_some() {
+            egui::Panel::top("story-tools")
+                .exact_size(narrative::TOOLBAR_HEIGHT)
+                .show_separator_line(false)
+                .frame(Frame::NONE)
+                .show_inside(ui, |ui| narrative::toolbar(ui, ui.max_rect().top(), editor));
+        }
         egui::Panel::bottom("status")
             .frame(Frame::NONE)
             .show_separator_line(false)
@@ -126,7 +142,9 @@ impl Shell {
         if editor.deletion.needs_frame() {
             ctx.request_repaint();
         }
-        self.sidebar.show(ui, editor, view);
+        if editor.stories.active.is_none() {
+            self.sidebar.show(ui, editor, view);
+        }
         let resizing = self.sidebar.resizing()
             || self.sidebar.dragging_node()
             || self.drawer_grab_offset.is_some();
@@ -138,7 +156,10 @@ impl Shell {
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show_inside(ui, |ui| {
-                if self.viewing_model.is_some() {
+                if editor.stories.active.is_some() {
+                    view.clear_interaction(editor);
+                    narrative::show(ui, editor);
+                } else if self.viewing_model.is_some() {
                     view.clear_interaction(editor);
                     let outer = ui.available_rect_before_wrap();
                     self.model_view

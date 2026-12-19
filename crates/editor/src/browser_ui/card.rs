@@ -84,6 +84,10 @@ pub(super) fn card(
             format!("Сцена · {}", stem(&entry.path)),
             Some(Kind::Scene),
         )
+    } else if astrae_assets::files::is_dialogue(&entry.path) {
+        (Icon::Dialogue, BLUE, "Диалог".to_owned(), None)
+    } else if astrae_assets::files::is_character(&entry.path) {
+        (Icon::Character, AMBER, "Персонаж".to_owned(), None)
     } else if picture {
         (
             Icon::Picture,

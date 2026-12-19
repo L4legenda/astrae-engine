@@ -152,7 +152,7 @@ impl Renderer {
                     } else {
                         wgpu::PrimitiveTopology::TriangleList
                     },
-                    cull_mode: (!wire).then_some(wgpu::Face::Back),
+                    cull_mode: (!wire && fragment != "fs_solid").then_some(wgpu::Face::Back),
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {

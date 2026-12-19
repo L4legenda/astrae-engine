@@ -4,6 +4,7 @@ struct Effect {
     pointer: vec4<f32>,
     metrics: vec4<f32>,
     activation: vec4<f32>,
+    radii: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> effect: Effect;
 
@@ -29,7 +30,8 @@ fn fragment(in: Fullscreen) -> @location(0) vec4<f32> {
     let border = effect.activation.w;
     let inset = border + 0.6;
     let inner_half_size = max(size * 0.5 - vec2<f32>(inset), vec2<f32>(0.0));
-    let outer_radius = clamp(effect.metrics.w, 0.0, min(size.x, size.y) * 0.5);
+    let corners = select(effect.radii.xy, effect.radii.zw, point.y > 0.0);
+    let outer_radius = clamp(select(corners.x, corners.y, point.x > 0.0), 0.0, min(size.x, size.y) * 0.5);
     let radius = select(outer_radius, max(outer_radius - inset, 0.0), border > 0.0);
     let box = abs(point) - (inner_half_size - vec2<f32>(radius));
     let distance_to_edge = length(max(box, vec2<f32>(0.0)))

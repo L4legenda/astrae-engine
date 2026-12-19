@@ -118,11 +118,14 @@ pub fn chrome(fill: Color32) -> Frame {
 }
 
 pub fn keyboard_focused(ui: &Ui, response: &egui::Response) -> bool {
-    response.has_focus()
-        && ui.ctx().data(|data| {
-            data.get_temp::<bool>(egui::Id::new("keyboard_focus"))
-                .unwrap_or(false)
-        })
+    response.has_focus() && focus_from_keyboard(ui)
+}
+
+pub fn focus_from_keyboard(ui: &Ui) -> bool {
+    ui.data(|data| {
+        data.get_temp::<bool>(egui::Id::new("keyboard_focus"))
+            .unwrap_or(false)
+    })
 }
 
 pub fn track_focus(ctx: &egui::Context) {
@@ -140,9 +143,9 @@ pub fn track_focus(ctx: &egui::Context) {
     }
 }
 
-pub const LOGO_SIDE: u16 = 48;
-pub const LOGO: &[u8; LOGO_SIDE as usize * LOGO_SIDE as usize * 4] =
-    include_bytes!("../art/logo.rgba");
+pub use astrae_platform::window::LOGO;
+#[cfg(target_os = "macos")]
+pub use astrae_platform::window::LOGO_SIDE;
 
 #[derive(Clone, Copy)]
 pub(super) enum Icon {
@@ -159,6 +162,8 @@ pub(super) enum Icon {
     Material,
     Rendered,
     Layer,
+    Character,
+    Dialogue,
     Cursor,
     Move,
     Rotate,
@@ -181,6 +186,22 @@ pub(super) enum Icon {
     Fog,
     Pencil,
     Trash,
+    Hash,
+    Flag,
+    ChevronUp,
+    Checked,
+    Message,
+    Branch,
+    Save,
+    Fit,
+    Sliders,
+    Alert,
+    Check,
+    Person,
+    More,
+    Filter,
+    Redo,
+    Undo,
     Play,
     Stop,
 }
@@ -199,6 +220,8 @@ pub(super) fn image(icon: Icon, color: Color32) -> egui::Image<'static> {
         Icon::Solid => egui::include_image!("../art/shading-solid.svg"),
         Icon::Material => egui::include_image!("../art/shading-material.svg"),
         Icon::Rendered => egui::include_image!("../art/shading-rendered.svg"),
+        Icon::Dialogue => egui::include_image!("../art/asset-dialogue.svg"),
+        Icon::Character => egui::include_image!("../art/asset-character.svg"),
         Icon::Layer => egui::include_image!("../art/layers.svg"),
         Icon::Cursor => egui::include_image!("../art/mouse-pointer.svg"),
         Icon::Move => egui::include_image!("../art/move.svg"),
@@ -221,6 +244,22 @@ pub(super) fn image(icon: Icon, color: Color32) -> egui::Image<'static> {
         Icon::Lightbulb => egui::include_image!("../art/lightbulb.svg"),
         Icon::Fog => egui::include_image!("../art/cloud-fog.svg"),
         Icon::Pencil => egui::include_image!("../art/pencil.svg"),
+        Icon::Undo => egui::include_image!("../art/undo-2.svg"),
+        Icon::Redo => egui::include_image!("../art/redo-2.svg"),
+        Icon::Message => egui::include_image!("../art/message-lines.svg"),
+        Icon::Branch => egui::include_image!("../art/branch.svg"),
+        Icon::Save => egui::include_image!("../art/save.svg"),
+        Icon::Fit => egui::include_image!("../art/fit-view.svg"),
+        Icon::Sliders => egui::include_image!("../art/sliders.svg"),
+        Icon::Alert => egui::include_image!("../art/triangle-alert.svg"),
+        Icon::Check => egui::include_image!("../art/check.svg"),
+        Icon::Person => egui::include_image!("../art/person.svg"),
+        Icon::More => egui::include_image!("../art/more-horizontal.svg"),
+        Icon::Filter => egui::include_image!("../art/filter.svg"),
+        Icon::Checked => egui::include_image!("../art/check-square.svg"),
+        Icon::ChevronUp => egui::include_image!("../art/chevron-up.svg"),
+        Icon::Flag => egui::include_image!("../art/flag.svg"),
+        Icon::Hash => egui::include_image!("../art/hash.svg"),
         Icon::Trash => egui::include_image!("../art/trash-2.svg"),
         Icon::Play => egui::include_image!("../art/play.svg"),
         Icon::Stop => egui::include_image!("../art/stop.svg"),
@@ -242,6 +281,29 @@ pub fn style(ctx: &egui::Context) {
         .entry(egui::FontFamily::Proportional)
         .or_default()
         .insert(0, "Liberation Sans".into());
+    for (name, bytes) in [
+        (
+            "NarrativeBold",
+            include_bytes!("../art/LiberationSans-Bold.ttf").as_slice(),
+        ),
+        (
+            "NarrativeItalic",
+            include_bytes!("../art/LiberationSans-Italic.ttf").as_slice(),
+        ),
+        (
+            "NarrativeBoldItalic",
+            include_bytes!("../art/LiberationSans-BoldItalic.ttf").as_slice(),
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), egui::FontData::from_static(bytes).into());
+        let mut faces = fonts.families[&egui::FontFamily::Proportional].clone();
+        faces.insert(0, name.into());
+        fonts
+            .families
+            .insert(egui::FontFamily::Name(name.into()), faces);
+    }
     ctx.set_fonts(fonts);
     let mut style = egui::Style {
         visuals: egui::Visuals::dark(),

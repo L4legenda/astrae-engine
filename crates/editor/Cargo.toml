@@ -1,10 +1,12 @@
 [package]
 name = "astrae-editor"
+build = "../platform/windows-icon.rs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+astrae-dialogue.workspace = true
 anyhow.workspace = true
 bytemuck.workspace = true
 astrae-assets.workspace = true
@@ -23,3 +25,7 @@ serde_json = "1"
 tempfile = "3"
 wgpu.workspace = true
 winit = "0.30"
+
+[target.'cfg(windows)'.build-dependencies]
+image = { version = "0.25", default-features = false, features = ["ico"] }
+winresource = { version = "0.1.34", default-features = false }

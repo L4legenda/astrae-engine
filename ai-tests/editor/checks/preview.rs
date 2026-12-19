@@ -118,7 +118,7 @@ fn launching_previews_the_open_scene_and_cleans_temporary_snapshots() {
         editor.toggle_play().unwrap();
         let args = player_args(&args_file);
         assert_eq!(args[0], "--scene");
-        assert!(args[1].ends_with("preview.astrae.scene"));
+        assert!(args[1].ends_with("preview.scene"));
         let snapshot = Path::new(&args[1]);
         assert!(snapshot.is_file());
         let directory = snapshot.parent().unwrap().to_owned();
@@ -186,4 +186,38 @@ fn a_preview_that_exits_by_itself_cleans_its_snapshot() {
     assert!(!snapshot.exists());
     assert!(!directory.exists());
     assert!(!Path::new(&args[1]).exists());
+}
+
+#[test]
+fn native_preview_preserves_original_components_and_unsaved_transforms() {
+    use astrae_assets::authoring::native;
+    let (project, root) = project();
+    let mut editor = Editor::new(project.path(), "astrae.exe".into()).unwrap();
+    editor
+        .add_model("models/crate.glb".into(), Vec3::ZERO)
+        .unwrap();
+    editor.save(0, "Room.scene".into()).unwrap();
+    let file = root.join("Room.scene");
+    let mut source: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    source["settings"]["story.v1"] = serde_json::json!({"dialogue":"hello.dialog"});
+    source["entities"][0]["components"]["interaction.v1"] = serde_json::json!({"distance":1.5});
+    let original = serde_json::to_vec_pretty(&source).unwrap();
+    std::fs::write(&file, &original).unwrap();
+    let mut editor = Editor::new(project.path(), "astrae.exe".into()).unwrap();
+    editor.open("Room.scene".into()).unwrap();
+    editor.tab().document.nodes[0].transform.translation = [4., 5., 6.];
+    let (_guard, snapshot) = editor.preview_snapshot().unwrap();
+    let scene = native::resolved_level(&snapshot, &root).unwrap();
+    assert_eq!(
+        scene.entities[0].id,
+        source["entities"][0]["id"].as_str().unwrap()
+    );
+    assert_eq!(scene.entities[0].transform.translation, [4., 5., 6.]);
+    assert_eq!(
+        scene.entities[0].components["interaction.v1"]["distance"],
+        1.5
+    );
+    assert_eq!(scene.settings["story.v1"]["dialogue"], "hello.dialog");
+    assert_eq!(std::fs::read(file).unwrap(), original);
 }

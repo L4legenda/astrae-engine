@@ -2,6 +2,7 @@
 struct View {
     world_from_clip: mat4x4<f32>,
     eye_and_grid: vec4<f32>,
+    studio: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> view: View;
@@ -33,6 +34,7 @@ fn fragment(in: Fullscreen) -> @location(0) vec4<f32> {
     let warm_offset = (uv - vec2<f32>(0.19, 0.74)) * vec2<f32>(1.5, 2.8);
     color = color + violet * exp(-dot(cool_offset, cool_offset) * 3.0) * 0.42;
     color = color + gold * exp(-dot(warm_offset, warm_offset) * 3.0) * 0.25;
+    color = mix(color, view.studio.rgb * (1.18 - 0.36 * uv.y), view.studio.w);
     let edge = length((uv - vec2<f32>(0.5)) * vec2<f32>(1.0, 0.75));
     color = color * (1.0 - smoothstep(0.20, 0.72, edge) * 0.22);
     // A barely visible, static grain prevents banding in the dark gradients.
@@ -61,8 +63,10 @@ fn fragment(in: Fullscreen) -> @location(0) vec4<f32> {
     let x_alpha = x_axis * 0.42;
     let z_alpha = z_axis * 0.42;
     let total = minor_alpha + major_alpha + x_alpha + z_alpha;
-    let light = vec3<f32>(0.16, 0.21, 0.29) * minor_alpha
-        + vec3<f32>(0.31, 0.33, 0.37) * major_alpha
+    let minor_color = mix(vec3<f32>(0.16, 0.21, 0.29), vec3<f32>(0.005), view.studio.w);
+    let major_color = mix(vec3<f32>(0.31, 0.33, 0.37), vec3<f32>(0.0), view.studio.w);
+    let light = minor_color * minor_alpha
+        + major_color * major_alpha
         + vec3<f32>(0.46, 0.16, 0.115) * x_alpha
         + vec3<f32>(0.12, 0.245, 0.46) * z_alpha;
 

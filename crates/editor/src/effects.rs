@@ -2,12 +2,13 @@ mod button;
 mod delete;
 mod handles;
 mod manager_ambience;
+pub(crate) mod narrative;
 mod orbital;
 mod stars;
 
 pub use button::{
-    ManagerActionFx, button_fx, install_buttons, paint_button_fx, paint_outline_button_fx,
-    paint_regular_button_fx,
+    ManagerActionFx, button_fx, install_buttons, paint_button_fx, paint_dialogue_button_fx,
+    paint_outline_button_fx, paint_regular_button_fx,
 };
 pub use delete::{install_delete, paint_black_hole, paint_delete_blocked};
 pub use handles::{install_handles, paint_handles};
@@ -15,6 +16,7 @@ pub use manager_ambience::{MANAGER_LIST_RADIUS, install_manager_ambience, paint_
 pub use orbital::{install_orbital, paint_orbital};
 pub use stars::{StarPanel, install_stars, paint_stars};
 
+use astrae_render::EditorShading;
 use glam::{Mat4, Vec3};
 
 struct Uniform {
@@ -107,10 +109,11 @@ impl Backdrop {
                 alpha: behind,
             },
         );
-        let data = Uniform::new(device, &pipeline, 80);
+        let data = Uniform::new(device, &pipeline, 96);
         Self { pipeline, data }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn encode(
         &self,
         queue: &wgpu::Queue,
@@ -119,10 +122,16 @@ impl Backdrop {
         clip_from_world: Mat4,
         eye: Vec3,
         grid: bool,
+        shading: EditorShading,
     ) {
-        let mut params = [0.; 20];
+        let mut params = [0.; 24];
         params[..16].copy_from_slice(&clip_from_world.inverse().to_cols_array());
-        params[16..].copy_from_slice(&eye.extend(f32::from(grid)).to_array());
+        params[16..20].copy_from_slice(&eye.extend(f32::from(grid)).to_array());
+        params[20..].copy_from_slice(&match shading {
+            EditorShading::Wire | EditorShading::Solid => [0.045, 0.048, 0.055, 1.],
+            EditorShading::Material => [0.135, 0.14, 0.15, 1.],
+            EditorShading::Lit => [0.; 4],
+        });
         self.data.write(queue, &params);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Editor viewport backdrop and world grid"),
