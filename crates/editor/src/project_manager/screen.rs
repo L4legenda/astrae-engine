@@ -42,13 +42,13 @@ impl Manager {
             .exact_size(62.)
             .show_separator_line(false)
             .frame(Frame::new())
-            .show_inside(ui, |ui| self.header(ui, window, logo, placement))
+            .show(ui, |ui| self.header(ui, window, logo, placement))
             .inner;
         egui::Panel::bottom("manager_footer")
             .exact_size(42.)
             .frame(Frame::new())
             .show_separator_line(false)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 let r = ui.max_rect();
                 PanelBackground::chrome().paint(ui, r);
                 ui.painter()
@@ -76,7 +76,7 @@ impl Manager {
             });
         let list_action = egui::CentralPanel::default()
             .frame(Frame::new().fill(PANEL).inner_margin(16))
-            .show_inside(ui, |ui| self.recent_list(ui))
+            .show(ui, |ui| self.recent_list(ui))
             .inner;
         match &mut self.form {
             Some(form) => form.show(ui.ctx(), logo),

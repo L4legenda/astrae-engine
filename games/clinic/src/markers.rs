@@ -37,7 +37,7 @@ pub fn draw(ctx: &egui::Context, view_projection: Mat4, destination: Vec2, time:
     let center = Pos2::new(point.x, point.y);
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
-        egui::Id::new("destination_marker"),
+        egui::Id::unique("destination_marker"),
     ));
     // Expanding safe-zone rings.
     for ring in 0..3 {

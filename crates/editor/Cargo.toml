@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 astrae-build = { path = "../build" }
+astrae-paint = { path = "../paint" }
 astrae-audio = { path = "../audio", features = ["preview"] }
 astrae-music.workspace = true
 astrae-dialogue.workspace = true
@@ -21,13 +22,13 @@ astrae-assets.workspace = true
 astrae-render.workspace = true
 astrae-platform.workspace = true
 bevy-scene-format = { path = "../scene-format" }
-egui = "=0.34.3"
-egui_extras = { version = "=0.34.3", default-features = false, features = ["svg"] }
-egui-wgpu = { version = "=0.34.3", default-features = false }
-egui-winit = { version = "=0.34.3", default-features = false, features = ["clipboard"] }
+egui = { version = "=0.38.1", features = ["default_fonts"] }
+resvg = { version = "0.45.1", default-features = false }
+egui_extras = { version = "=0.38.1", default-features = false, features = ["svg"] }
+egui-wgpu = { version = "=0.38.1", default-features = false }
+egui-winit = { version = "=0.38.1", default-features = false, features = ["clipboard"] }
 glam.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tga", "ico"] }
-resvg = { version = "0.45", default-features = false }
 ufbx = "0.11.5"
 subcraft-spp = { path = "vendor/subcraft-spp" }
 lz4_flex = "0.14.2"
@@ -39,6 +40,13 @@ serde_json = "1"
 tempfile = "3"
 wgpu.workspace = true
 winit = "0.30"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "NSApplication", "NSEvent"] }
+objc2-foundation = { version = "0.2.2", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_Pointer", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 image = { version = "0.25", default-features = false, features = ["ico"] }

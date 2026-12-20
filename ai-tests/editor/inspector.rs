@@ -17,7 +17,7 @@ fn one_scrub_is_one_undo_even_after_many_live_updates() {
     let mut time = 0.;
     let mut frame = |tab: &mut Tab, events| {
         time += 1. / 60.;
-        ctx.run_ui(
+        let mut out = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 240.))),
                 time: Some(time),
@@ -25,7 +25,9 @@ fn one_scrub_is_one_undo_even_after_many_live_updates() {
                 ..Default::default()
             },
             |ui| edit_properties(ui, tab, "обзор", &[]),
-        )
+        );
+        out.textures_delta.clear();
+        out
     };
     let button = |pos, pressed| Event::PointerButton {
         pos,

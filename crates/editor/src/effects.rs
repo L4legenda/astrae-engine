@@ -5,7 +5,9 @@ mod manager_ambience;
 mod music;
 pub(crate) mod narrative;
 mod orbital;
+pub(crate) mod photo;
 mod stars;
+pub(crate) mod ui_material;
 
 pub use button::{
     ManagerActionFx, button_fx, install_buttons, paint_button_fx, paint_dialogue_button_fx,
@@ -20,6 +22,20 @@ pub use stars::{StarPanel, install_stars, paint_stars};
 
 use astrae_render::EditorShading;
 use glam::{Mat4, Vec3};
+
+/// Upload every patch for a texture in order. Release retired textures after submission.
+pub(crate) fn upload_textures(
+    renderer: &mut egui_wgpu::Renderer,
+    gpu: &astrae_render::Gpu,
+    mut changes: egui::TexturesDelta,
+) -> impl Iterator<Item = egui::TextureId> + use<> {
+    for (id, patches) in changes.set.drain() {
+        for patch in patches {
+            renderer.update_texture(&gpu.device, &gpu.queue, id, &patch);
+        }
+    }
+    std::mem::take(&mut changes.free).into_iter()
+}
 
 struct Uniform {
     buffer: wgpu::Buffer,

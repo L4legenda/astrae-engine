@@ -8,8 +8,8 @@ use crate::{
     theme::{self, EDGE, FOCUS, HOVER, Icon, MUTED, TEXT, WELL},
 };
 use egui::{
-    Color32, FontFamily, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
-    WidgetType, pos2, vec2,
+    Color32, FontFamily, FontId, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
+    pos2, vec2,
 };
 
 pub const SEARCH: &str = "music.search";
@@ -75,14 +75,14 @@ pub fn focus(ui: &Ui, r: &Response) {
 pub fn hit(ui: &mut Ui, rect: Rect, id: &str, hint: &str, enabled: bool) -> Response {
     let r = ui.interact(
         rect,
-        ui.id().with(id),
+        ui.scope_id().with(id),
         if enabled {
             Sense::click()
         } else {
             Sense::hover()
         },
     );
-    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled && ui.is_enabled(), hint));
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, enabled && ui.is_enabled(), hint));
     if enabled {
         inspect::response(ui, id, "button", &r);
     }
@@ -210,7 +210,7 @@ pub fn slider(
     step: f32,
 ) -> (Response, Option<f32>) {
     let r = ui
-        .interact(rect, ui.id().with(id), Sense::click_and_drag())
+        .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     r.widget_info(|| WidgetInfo::slider(ui.is_enabled(), value as f64, hint));
     inspect::response(ui, id, "slider", &r);

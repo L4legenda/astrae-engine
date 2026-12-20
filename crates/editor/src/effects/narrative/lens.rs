@@ -15,7 +15,7 @@ pub(crate) struct PortraitLens {
 
 impl PortraitLens {
     fn id() -> Id {
-        Id::new("portrait-lens")
+        Id::unique("portrait-lens")
     }
 
     pub fn request(ui: &Ui, card: Rect, phase: f32) {
@@ -122,8 +122,8 @@ struct LensPipeline {
     region: Option<(wgpu::Texture, wgpu::BindGroup)>,
 }
 
-pub(super) fn install(renderer: &mut Renderer, device: &wgpu::Device, format: wgpu::TextureFormat) {
-    let render = super::fullscreen(
+pub(crate) fn install(renderer: &mut Renderer, device: &wgpu::Device, format: wgpu::TextureFormat) {
+    let render = crate::effects::fullscreen(
         device,
         format,
         concat!(

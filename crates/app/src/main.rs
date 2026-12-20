@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 use astrae::{benchmark, headless, scenes, scenes::Input, window};
 use astrae_assets::Assets;
 
-const USAGE: &str = "Usage: astrae [--scene PATH [--asset-root PATH] | --cook-scene SOURCE.scene OUTPUT.sceneb | --play PATH | --triangle | --benchmark | --headless [OPTIONS]]";
+const USAGE: &str = "Usage: astrae [--scene PATH [--asset-root PATH] | --cook-assets PROJECT.astraengine | --cook-scene SOURCE.scene OUTPUT.sceneb | --play PATH | --triangle | --benchmark | --headless [OPTIONS]]";
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
@@ -59,6 +59,16 @@ fn main() -> Result<()> {
                 Input::Room(path).load_runtime(None, &mut assets)?,
                 &mut assets,
             )
+        }
+        Some("--cook-assets") => {
+            let project = args.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
+            ensure!(args.next().is_none(), "{USAGE}");
+            let report = astrae_assets::images::cook_project(Path::new(&project))?;
+            println!(
+                "Изображения. Собрано {}. Без изменений {}. Удалено {}.",
+                report.built, report.reused, report.removed
+            );
+            Ok(())
         }
         Some("--cook-scene") => {
             let path = args.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;

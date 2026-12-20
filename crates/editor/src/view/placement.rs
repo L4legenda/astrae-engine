@@ -38,13 +38,15 @@ pub(super) struct PlacementJob {
 }
 
 impl PlacementJob {
-    fn start(root: PathBuf, path: PathBuf) -> Result<Self> {
+    fn start(root: PathBuf, path: PathBuf, wake: egui::Context) -> Result<Self> {
         let (sender, receiver) = mpsc::channel();
         let request = path.clone();
         std::thread::Builder::new()
             .name("Astrae model placement".into())
             .spawn(move || {
-                let _ = sender.send(PlacementPreview::load(&root, request));
+                if sender.send(PlacementPreview::load(&root, request)).is_ok() {
+                    wake.request_repaint();
+                }
             })?;
         Ok(Self { path, receiver })
     }
@@ -233,6 +235,27 @@ impl View {
         else {
             return;
         };
+        if astrae_assets::files::is_image(path) {
+            if let Some(point) = project(camera.matrix(aspect(self.rect)), self.rect, contact) {
+                ui.painter_at(self.rect).circle_stroke(
+                    point,
+                    6.,
+                    Stroke::new(1.5_f32, crate::theme::FOCUS),
+                );
+            }
+            if pointer.released[0]
+                && let Some(path) = editor.dragged_model.take()
+            {
+                match PlacementJob::start(editor.root.clone(), path, ui.ctx().clone()) {
+                    Ok(job) => {
+                        self.placement_drops.push_back((contact, job));
+                        editor.status = "Подготовка референса…".into();
+                    }
+                    Err(error) => editor.report(Err(error)),
+                }
+            }
+            return;
+        }
         if astrae_assets::authoring::native::is_source(path) {
             if let Some(point) = project(camera.matrix(aspect(self.rect)), self.rect, contact) {
                 ui.painter_at(self.rect).circle_stroke(
@@ -259,10 +282,12 @@ impl View {
                 .as_ref()
                 .is_none_or(|job| job.path != *path)
             {
-                PlacementJob::start(editor.root.clone(), path.clone()).map(|job| {
-                    self.placement_job = Some(job);
-                    None
-                })
+                PlacementJob::start(editor.root.clone(), path.clone(), ui.ctx().clone()).map(
+                    |job| {
+                        self.placement_job = Some(job);
+                        None
+                    },
+                )
             } else {
                 self.placement_job.as_ref().unwrap().poll()
             };

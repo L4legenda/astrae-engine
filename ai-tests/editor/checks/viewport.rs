@@ -31,7 +31,8 @@ fn outliner_mouse_drags_and_eye_use_separate_actions() {
     };
     let mut frame = |editor: &mut Editor, events| {
         time += 0.1;
-        let _ = ctx.run_ui(
+        crate::checks::ui_frame(
+            &ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000., 720.))),
                 time: Some(time),
@@ -108,7 +109,8 @@ fn picking_reveals_the_tree_row_and_visibility_updates_the_live_viewport() {
             placement: None,
         };
         time += 0.1;
-        ctx.run_ui(
+        crate::checks::ui_frame(
+            &ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1000., 720.))),
                 time: Some(time),
@@ -119,7 +121,7 @@ fn picking_reveals_the_tree_row_and_visibility_updates_the_live_viewport() {
                 sidebar.show(ui, editor, view);
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show_inside(ui, |ui| {
+                    .show(ui, |ui| {
                         view.show(ui, editor, preview, None, &SceneInput::default(), false);
                     });
             },

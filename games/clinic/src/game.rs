@@ -11,6 +11,7 @@ use astrae_render::{Light, PbrObject};
 use glam::{Mat4, Vec2, Vec3};
 use winit::keyboard::KeyCode;
 
+use crate::arrival::Arrival;
 use crate::character::{Character, ROBE_ASSET};
 use crate::dialogue::DialogueLibrary;
 use crate::dialogue::runtime::{DialogueAction, DialogueEvent, DialoguePhase, DialogueState};
@@ -177,6 +178,7 @@ pub struct Game {
     pub office: Option<Office>,
     pub room: Room,
     pub location: Option<Location>,
+    pub(crate) arrival: Option<Arrival>,
     pub ending: Option<Ending>,
     pub chapter_dialogue_started: bool,
     pub screen: Screen,
@@ -237,6 +239,7 @@ impl Game {
             office: None,
             room: Room::Office,
             location: None,
+            arrival: None,
             ending: None,
             chapter_dialogue_started: false,
             screen: Screen::Menu,
@@ -313,6 +316,7 @@ impl Game {
         self.last_error = None;
         self.room = Room::Office;
         self.location = None;
+        self.arrival = None;
         self.ending = None;
         self.chapter_dialogue_started = false;
         self.screen = if result.is_ok() {
@@ -343,6 +347,16 @@ impl Game {
                 self.library = loaded.library;
                 if let Some(location) = loaded.location {
                     self.enter_location(location);
+                } else if self.opening == "intro"
+                    && let Some(office) = &self.office
+                {
+                    // Direct dialogue previews cut to the speaker after 350 ms.
+                    self.arrival = Some(Arrival::new(
+                        self.room,
+                        office.player.position,
+                        &office.level,
+                        &self.assets,
+                    ));
                 }
                 Ok(())
             }
@@ -545,6 +559,12 @@ impl Game {
             office.upcoming_travel = None;
         }
         location.reset_entry(yaw);
+        self.arrival = Some(Arrival::new(
+            destination,
+            position,
+            &location.level,
+            &self.assets,
+        ));
         // Only the corridor and WC can be revisited. Keep the other room's
         // meshes, material IDs and outlines instead of importing them on every crossing.
         self.prefetch = self
@@ -755,6 +775,11 @@ impl Game {
         }
         if self.screen == Screen::Menu {
             return;
+        }
+        if let Some(arrival) = &mut self.arrival
+            && !arrival.advance(dt)
+        {
+            self.arrival = None;
         }
         if self.injection.is_open() && input.pressed(KeyCode::KeyR) {
             self.injection.reset();
@@ -1191,8 +1216,9 @@ impl Game {
                 actions.set_fullscreen = menu_actions.set_fullscreen;
             }
         } else if let Some(office) = &self.office {
+            let opacity = self.arrival.as_ref().map_or(1.0, Arrival::hud_opacity);
             if let Some(hint) = self.travel_hint() {
-                crate::hud::travel_hint(ctx, hint);
+                crate::hud::travel_hint(ctx, hint, opacity);
             }
             if !self.uses_paper() {
                 self.dialogue_view
@@ -1205,6 +1231,7 @@ impl Game {
                 ctx,
                 office.patients.is_complete(),
                 office.patients.patient_count(),
+                opacity,
             );
             if office.seated
                 && office.patients.in_consultation()
@@ -1235,7 +1262,7 @@ impl Game {
                 // Paint the stopper ring without creating a pointer-catching UI area.
                 ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
-                    egui::Id::new("vial_stopper_guide"),
+                    egui::Id::unique("vial_stopper_guide"),
                 ))
                 .add(guide);
             }
@@ -1244,7 +1271,7 @@ impl Game {
             draw_ending(ctx, ending.elapsed);
         }
         if let Some(error) = &self.last_error {
-            egui::Area::new(egui::Id::new("game_error"))
+            egui::Area::new(egui::Id::unique("game_error"))
                 .order(egui::Order::Tooltip)
                 .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -24.0])
                 .show(ctx, |ui| {
@@ -1476,6 +1503,7 @@ pub(crate) fn room_post(
         deband_dither: true,
         contact_shadows: room_contact_shadows(room),
         transparent_background: false,
+        reveal: None,
     }
 }
 
@@ -1615,7 +1643,7 @@ pub(crate) fn draw_loading(ctx: &egui::Context, percent: u8) {
     let screen = ctx.content_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::new("loading_screen"),
+        egui::Id::unique("loading_screen"),
     ));
     painter.rect_filled(screen, 0.0, egui::Color32::BLACK);
     painter.text(
@@ -1632,7 +1660,7 @@ fn draw_ending(ctx: &egui::Context, elapsed: f32) {
     let alpha = (elapsed / 3.0).clamp(0.0, 1.0);
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
-        egui::Id::new("chapter_ending"),
+        egui::Id::unique("chapter_ending"),
     ));
     painter.rect_filled(
         screen,
@@ -2757,9 +2785,10 @@ mod tests {
                 events: vec![egui::Event::PointerMoved(pos)],
                 ..Default::default()
             };
-            let output = context.run_ui(raw, |ui| {
+            let mut output = context.run_ui(raw, |ui| {
                 game.ui(ui.ctx(), &mut UiActions::default(), &mut Vec::new());
             });
+            output.textures_delta.clear();
             assert!(
                 output.shapes.iter().any(|s| s.shape == guide),
                 "missing vial ring"
@@ -3258,6 +3287,7 @@ mod tests {
             game.update(1.0 / 60.0, &Input::default());
         }
         assert_eq!(game.dialogue.session_id(), Some("cases/ayano_report"));
+        assert!(game.arrival.is_none());
         let mut input = Input::default();
         input.pressed.insert(KeyCode::Escape);
         game.update(1.0 / 60.0, &input);

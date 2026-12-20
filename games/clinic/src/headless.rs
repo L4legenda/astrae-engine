@@ -397,11 +397,8 @@ pub fn run(root: &Path, options: &GameShotOptions, path: Option<&Path>) -> Resul
         let warm = context.run_ui(make_input(0.0), |root_ui| {
             game.ui(root_ui.ctx(), &mut warm_ui, &mut warm_dialogue);
         });
-        for (id, delta) in &warm.textures_delta.set {
-            ui.update_texture(&gpu.device, &gpu.queue, *id, delta);
-        }
-        for id in &warm.textures_delta.free {
-            ui.free_texture(id);
+        for id in crate::ui::upload_textures(&mut ui, &gpu, warm.textures_delta) {
+            ui.free_texture(&id);
         }
     }
     // The window has already drawn the HUD during the simulated walk.
@@ -422,9 +419,7 @@ pub fn run(root: &Path, options: &GameShotOptions, path: Option<&Path>) -> Resul
         let textures_delta = output.textures_delta;
         let pixels_per_point = output.pixels_per_point;
         let jobs = context.tessellate(shapes, pixels_per_point);
-        for (id, delta) in &textures_delta.set {
-            ui.update_texture(&gpu.device, &gpu.queue, *id, delta);
-        }
+        let retired = crate::ui::upload_textures(&mut ui, &gpu, textures_delta);
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [width, height],
             pixels_per_point,
@@ -454,8 +449,8 @@ pub fn run(root: &Path, options: &GameShotOptions, path: Option<&Path>) -> Resul
         let submission = gpu
             .queue
             .submit(command_buffers.into_iter().chain([encoder.finish()]));
-        for id in &textures_delta.free {
-            ui.free_texture(id);
+        for id in retired {
+            ui.free_texture(&id);
         }
         // Serialise frames so the measurement includes all GPU work, without vsync.
         gpu.wait(Some(submission))

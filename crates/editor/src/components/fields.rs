@@ -102,20 +102,19 @@ impl<'a> Vector3Field<'a> {
                             .any(|other| (other[axis] - original).abs() > 1e-5);
                         let mut value = original;
                         ui.label(RichText::new(["X", "Y", "Z"][axis]).color(VIEW_AXES[axis]));
-                        let widget = number::value(
+                        let widget = number::value_with_mode(
                             &mut value,
                             f32::MIN..=f32::MAX,
                             self.speed.into(),
+                            true,
                             |v| {
-                                v.fixed_decimals(2)
-                                    .update_while_editing(false)
-                                    .custom_formatter(move |value, _| {
-                                        if mixed && (value - f64::from(original)).abs() < 1e-5 {
-                                            "—".to_owned()
-                                        } else {
-                                            format!("{value:.2}")
-                                        }
-                                    })
+                                v.fixed_decimals(2).custom_formatter(move |value, _| {
+                                    if mixed && (value - f64::from(original)).abs() < 1e-5 {
+                                        "—".to_owned()
+                                    } else {
+                                        format!("{value:.2}")
+                                    }
+                                })
                             },
                         );
                         let edit = ui
@@ -183,9 +182,13 @@ impl<'a> NumberField<'a> {
                 }
             }
             let range = self.range.unwrap_or(f32::MIN..=f32::MAX);
-            ui.add(number::value(self.value, range, self.speed.into(), |v| {
-                v.update_while_editing(matches!(self.style, NumberStyle::Inspector))
-            }))
+            ui.add(number::value_with_mode(
+                self.value,
+                range,
+                self.speed.into(),
+                !matches!(self.style, NumberStyle::Inspector),
+                |v| v,
+            ))
         })
         .inner
     }

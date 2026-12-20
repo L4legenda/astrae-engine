@@ -39,7 +39,8 @@ impl Canvas {
     }
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
         self.time += 0.075;
-        self.ctx.run_ui(
+        crate::checks::ui_frame(
+            &self.ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
@@ -53,12 +54,12 @@ impl Canvas {
                         .frame(egui::Frame::NONE)
                         .show_separator_line(false)
                         .exact_size(50.)
-                        .show_inside(ui, |ui| {
+                        .show(ui, |ui| {
                             crate::ui::story_toolbar(ui, ui.max_rect().top(), &mut self.editor)
                         });
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
-                        .show_inside(ui, |ui| crate::ui::story_canvas(ui, &mut self.editor));
+                        .show(ui, |ui| crate::ui::story_canvas(ui, &mut self.editor));
                 } else {
                     crate::ui::story_canvas(ui, &mut self.editor);
                 }
@@ -108,6 +109,7 @@ impl Canvas {
         let pos = label(&self.settle(), text);
         self.frame(vec![Event::PointerMoved(pos)]);
         self.frame(vec![Event::MouseWheel {
+            source: egui::MouseWheelSource::Wheel,
             unit: egui::MouseWheelUnit::Line,
             delta: vec2(0., steps),
             phase: egui::TouchPhase::Move,
@@ -435,33 +437,30 @@ fn formatted_line_uses_visible_offsets_in_card_and_editor() {
     let plain = "Наш позывной — завтра.";
     ui.line_mut().text = raw.into();
     let stored = ui.line().clone();
-    let check = |out: &FullOutput| {
-        let mut found = false;
-        for item in &out.shapes {
-            let Shape::Text(t) = &item.shape else {
-                continue;
-            };
-            assert!(!t.galley.text().contains("[color="));
-            if t.galley.text() == plain {
-                found = true;
-                let sections = &t.galley.job.sections;
-                assert!(
-                    sections
-                        .iter()
-                        .any(|s| &plain[s.byte_range.clone()] == "завтра"
-                            && s.format.color == egui::Color32::from_rgb(239, 190, 125))
-                );
-                assert!(
-                    sections
-                        .iter()
-                        .any(|s| &plain[s.byte_range.clone()] == "позывной"
-                            && s.format.font_id.family
-                                == egui::FontFamily::Name("NarrativeBold".into()))
-                );
+    let check =
+        |out: &FullOutput| {
+            let mut found = false;
+            for item in &out.shapes {
+                let Shape::Text(t) = &item.shape else {
+                    continue;
+                };
+                assert!(!t.galley.text().contains("[color="));
+                if t.galley.text() == plain {
+                    found = true;
+                    let sections = &t.galley.job.sections;
+                    assert!(sections.iter().any(|s| &plain
+                        [s.byte_range.start.0..s.byte_range.end.0]
+                        == "завтра"
+                        && s.format.color == egui::Color32::from_rgb(239, 190, 125)));
+                    assert!(sections.iter().any(|s| &plain
+                        [s.byte_range.start.0..s.byte_range.end.0]
+                        == "позывной"
+                        && s.format.font_id.family
+                            == egui::FontFamily::Name("NarrativeBold".into())));
+                }
             }
-        }
-        assert!(found);
-    };
+            assert!(found);
+        };
     let card = ui.settle();
     check(&card);
     ui.click("Редактор");
@@ -502,6 +501,7 @@ fn wheel_and_drag_adjust_font_size_without_moving_the_graph() {
     let at = label(&ui.settle(), "17");
     ui.frame(vec![Event::PointerMoved(at)]);
     let scroll = |y| Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: egui::MouseWheelUnit::Line,
         delta: vec2(0., y),
         phase: egui::TouchPhase::Move,
@@ -585,7 +585,7 @@ fn search_highlights_across_styles_and_paste_restores_the_visible_caret() {
     let hits: String = styled
         .iter()
         .filter(|s| s.format.background != egui::Color32::TRANSPARENT)
-        .map(|s| &value[s.byte_range.clone()])
+        .map(|s| &value[s.byte_range.start.0..s.byte_range.end.0])
         .collect();
     assert_eq!(hits, "СигналСигнал");
     ui.key(Key::Escape, Modifiers::NONE);

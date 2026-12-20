@@ -150,15 +150,15 @@ fn graph_opens_fitted_and_wires_are_editable_with_the_pointer() {
     let ctx = Context::default();
     crate::theme::style(&ctx);
     let frame = |editor: &mut Editor, width: f32, events: Vec<Event>| {
-        ctx.run_ui(
+        crate::checks::ui_frame(
+            &ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.))),
                 events,
                 ..Default::default()
             },
             |ui| {
-                egui::CentralPanel::default()
-                    .show_inside(ui, |ui| crate::ui::story_canvas(ui, editor));
+                egui::CentralPanel::default().show(ui, |ui| crate::ui::story_canvas(ui, editor));
             },
         )
     };
@@ -306,7 +306,7 @@ fn selecting_a_start_without_outputs_does_not_change_the_file() {
     editor.open(path.into()).unwrap();
     let ctx = egui::Context::default();
     crate::theme::style(&ctx);
-    let _ = ctx.run_ui(Default::default(), |ui| {
+    crate::checks::ui_frame(&ctx, Default::default(), |ui| {
         crate::ui::story_canvas(ui, &mut editor)
     });
     let tab = editor.stories.current_mut().unwrap();
@@ -346,7 +346,8 @@ fn large_text_editor_protects_a_draft_on_exit_and_applies_one_undo_step() {
     let ctx = egui::Context::default();
     crate::theme::style(&ctx);
     let frame = |editor: &mut Editor, events| {
-        ctx.run_ui(
+        crate::checks::ui_frame(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -434,7 +435,8 @@ fn shipped_dialogues_can_be_edited_previewed_and_reopened_without_losing_metadat
     let mut counts = (0, 0);
     for path in docs {
         editor.open(path.clone()).unwrap();
-        let _ = ctx.run_ui(
+        crate::checks::ui_frame(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -475,7 +477,7 @@ fn shipped_dialogues_can_be_edited_previewed_and_reopened_without_losing_metadat
                 .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
             let playback = editor.stories.current().unwrap().preview.as_ref().unwrap();
             assert!(playback.player.is_active(), "{:?}", playback.issue);
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            crate::checks::ui_frame(&ctx, Default::default(), |ui| {
                 crate::ui::story_canvas(ui, &mut editor)
             });
             editor.preview_story().unwrap();
@@ -572,7 +574,7 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
         Default::default(),
     );
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
-    crate::effects::narrative::install(&mut renderer, &gpu.device, format);
+    crate::effects::ui_material::install(&mut renderer, &gpu.device, format);
     crate::effects::install_buttons(&mut renderer, &gpu.device, format, false);
     crate::effects::install_stars(&mut renderer, &gpu.device, format);
     let run = |editor: &mut Editor,
@@ -586,6 +588,7 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
             _ => 1.,
         };
         let mut jobs = Vec::new();
+        let mut updates = egui::TexturesDelta::default();
         let mut scale = 1.;
         let mut selection = None;
         let check_picker = name.starts_with("speaker") || name.starts_with("portraits");
@@ -696,16 +699,14 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
                     .frame(egui::Frame::NONE)
                     .show_separator_line(false)
                     .exact_size(50.)
-                    .show_inside(ui, |ui| {
+                    .show(ui, |ui| {
                         crate::ui::story_toolbar(ui, ui.max_rect().top(), editor);
                     });
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show_inside(ui, |ui| crate::ui::story_canvas(ui, editor));
+                    .show(ui, |ui| crate::ui::story_canvas(ui, editor));
             });
-            for (id, delta) in &output.textures_delta.set {
-                renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
-            }
+
             scale = output.pixels_per_point;
             if check_picker {
                 marks = visible_picker_rows(&output)
@@ -731,15 +732,17 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
                     let row = t.galley.rows.first()?;
                     let region = row.rect().translate(t.pos.to_vec2());
                     let rect = region
-                        .with_min_x(region.left() + row.x_offset("Привет, ".chars().count()))
+                        .with_min_x(region.left() + row.x_offset("Привет, ".chars().count().into()))
                         .with_max_x(
-                            region.left() + row.x_offset("Привет, капитан".chars().count()),
+                            region.left() + row.x_offset("Привет, капитан".chars().count().into()),
                         );
                     Some(rect.intersect(shape.clip_rect))
                 });
             }
+            updates.append(output.textures_delta);
             jobs = ctx.tessellate(output.shapes, scale);
         }
+        let retired = crate::effects::upload_textures(renderer, &gpu, updates);
         // Step the whole motion, but only read back key frames unless exporting previews.
         if animated
             && !matches!(removal, Some(17 | 25 | 36 | 68))
@@ -747,6 +750,9 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
             && !matches!(signal, Some(9 | 23 | 45 | 72 | 89 | 103))
             && std::env::var_os("ASTRAE_DIALOGUE_PREVIEW_DIR").is_none()
         {
+            for id in retired {
+                renderer.free_texture(&id);
+            }
             return;
         }
         assert!((scale - dpi).abs() < 0.01, "wrong display scale for {name}");
@@ -787,6 +793,9 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
         target.copy(&mut encoder);
         gpu.queue
             .submit(buffers.into_iter().chain([encoder.finish()]));
+        for id in retired {
+            renderer.free_texture(&id);
+        }
         let pixels = target.rgba(&gpu).unwrap();
         assert!(
             pixels
@@ -1358,7 +1367,8 @@ fn speaker_picker_filters_cyrillic_and_accepts_the_keyboard_selection() {
     let ctx = Context::default();
     crate::theme::style(&ctx);
     let mut frame = |events| {
-        ctx.run_ui(
+        crate::checks::ui_frame(
+            &ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 840.))),
                 events,

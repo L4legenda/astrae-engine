@@ -1,0 +1,29 @@
+
+running 24 tests
+test ui::images::tests::a_layer_effect_can_be_previewed_cancelled_and_accepted_as_one_step ... ok
+test ui::images::tests::cancelled_color_drops_never_open_the_picker_or_leave_a_brush_mark ... ok
+test ui::images::tests::captured_stroke_updates_the_document_once_and_survives_reopening ... ok
+test ui::images::tests::creation_import_and_dirty_close_respect_pairs_and_name_collisions ... ok
+test ui::images::tests::frame_controls_cannot_close_a_smart_object_while_editing_its_contents ... ok
+test ui::images::tests::gallery_uses_visible_search_then_the_source_folder_and_remembers_dpi_and_pan ... ok
+test ui::images::tests::glb_drop_is_a_transparent_editable_layer_with_undo_and_native_round_trip ... ok
+test ui::images::tests::gpu_color_drop_draws_the_hold_ring_bead_target_and_fill_wave ... ok
+test ui::images::tests::gpu_image_workspace ... ok
+test ui::images::tests::gradient_acts_only_inside_the_selection_and_preview_is_reversible ... ok
+test ui::images::tests::image_shortcuts_save_and_cook_only_changes_before_starting_the_scene ... ok
+test ui::images::tests::long_timeline_scrolls_to_selection_and_plays_across_the_loop ... ok
+test ui::images::tests::paint_across_workspace_boundaries_and_unfocused_release_keep_one_undo_step ... ok
+test ui::images::tests::painting_uses_the_panned_picture_even_when_both_events_arrive_together ... ok
+test ui::images::tests::rapid_gallery_navigation_drops_obsolete_decodes_and_only_evicts_viewers ... ok
+test ui::images::tests::save_and_close_while_adding_model_waits_for_pixels_even_if_tab_is_inactive ... ok
+test ui::images::tests::save_uses_the_last_transform_in_flight_and_does_not_apply_twice ... ok
+test ui::images::tests::selection_toolbar_flips_only_selected_pixels_and_supports_undo ... ok
+test ui::images::tests::slider_keyboard_and_pipette_do_not_paint_and_esc_restores_size ... ok
+test ui::images::tests::swatches_distinguish_short_click_from_hold_and_drop_to_one_connected_region ... ok
+test ui::images::tests::switching_image_tabs_cancels_a_carried_color_even_if_we_switch_back ... ok
+test ui::images::tests::toolbar_rail_and_animation_controls_do_not_paint ... ok
+test ui::images::tests::trackpad_scroll_pans_both_axes_and_pinch_zooms_around_the_pointer ... ok
+test ui::images::tests::vector_preview_renders_at_the_requested_size_and_keeps_straight_alpha ... ok
+
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 173 filtered out; finished in 9.24s
+

@@ -98,7 +98,7 @@ fn sparks(p: vec2<f32>, spacing: f32, t: f32) -> f32 {
 fn fragment(in: Fullscreen) -> @location(0) vec4<f32> {
     let size = material.metrics.xy;
     let t = material.metrics.z;
-    let p = (story_uv(in.uv) - 0.5) * material.target_info.yz;
+    let p = (local_uv(in.uv) - 0.5) * material.target_info.yz;
     let uv = p / size + 0.5;
     let sdf = rounded_rect_distance(p, size, 14.0);
     if material.motion.x > 0.5 {

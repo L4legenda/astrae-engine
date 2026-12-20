@@ -269,12 +269,7 @@ fn paragraph(ui: &mut Ui, next: &mut Draft) {
             );
         }
         r.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::SelectableLabel,
-                r.enabled(),
-                selected,
-                hint,
-            )
+            egui::WidgetInfo::selected(egui::Role::Button, r.enabled(), selected, hint)
         });
         if r.on_hover_text(hint).clicked() {
             next.format.alignment = v;
@@ -304,7 +299,7 @@ fn lists(ui: &mut Ui, next: &mut Draft) {
                     .hline((p.x + 5.)..=(p.x + 15.), p.y, Stroke::new(1.5_f32, ink));
             }
         }
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), title));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), title));
         if r.on_hover_text(title).clicked() {
             *next = toggle_list(next, numbered);
         }
@@ -341,7 +336,7 @@ pub(super) fn formatting(ui: &mut Ui, s: &mut Session, now: f64, shortcuts: bool
     let mut valid = true;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(3., 0.);
-        let id = ui.id().with("size");
+        let id = ui.scope_id().with("size");
         let focused = ui.memory(|m| m.has_focus(id));
         let accept = focused && key(ui, Modifiers::NONE, Key::Enter);
         if !focused {
@@ -418,8 +413,8 @@ pub(super) fn formatting(ui: &mut Ui, s: &mut Session, now: f64, shortcuts: bool
             }
             r.widget_info(|| {
                 egui::WidgetInfo::selected(
-                    egui::WidgetType::SelectableLabel,
-                    r.enabled(),
+                    egui::Role::Button,
+                    r.enabled() && selected,
                     active,
                     hint,
                 )
@@ -462,7 +457,7 @@ pub(super) fn formatting(ui: &mut Ui, s: &mut Session, now: f64, shortcuts: bool
             rect.right_center() - vec2(12., 0.),
             14.,
         );
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), &title));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), &title));
         let hint = if selected {
             "Цвет выделенного текста"
         } else {

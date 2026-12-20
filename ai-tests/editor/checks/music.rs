@@ -191,11 +191,13 @@ fn composer_numbers_edit_the_score_and_respect_the_tempo_limit() {
         time += 1. / 60.;
         let mut input = raw([300, 550], 1., time);
         input.events = events;
-        let _ = ctx.run_ui(input, |ui| music.composer(ui, ui.max_rect()));
+        ctx.run_ui(input, |ui| music.composer(ui, ui.max_rect()))
+            .drop_without_applying_deltas();
         let score = &music.form.as_ref().unwrap().score;
         (score.bpm, score.bars)
     };
     let wheel = |n| Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit: MouseWheelUnit::Line,
         delta: vec2(0., n),
         phase: TouchPhase::Move,
@@ -237,7 +239,7 @@ fn keyboard_and_pointer_operate_the_real_drawer() {
         time += 1. / 30.;
         let mut input = raw([1140, 600], 1., time);
         input.events = events;
-        frame(&ctx, shell, editor, input)
+        frame(&ctx, shell, editor, input).drop_without_applying_deltas()
     };
     let mut click = |shell: &mut Shell, editor: &mut Editor, at: Pos2| {
         step(shell, editor, vec![Event::PointerMoved(at)]);
@@ -293,7 +295,7 @@ fn keyboard_and_pointer_operate_the_real_drawer() {
     step(&mut shell, &mut editor, vec![key(Key::F, Modifiers::CTRL)]);
     step(&mut shell, &mut editor, vec![Event::Text("сме".to_owned())]);
     assert_eq!(shell.music.query, "сме");
-    ctx.memory_mut(|m| m.surrender_focus(widgets::SEARCH.into()));
+    ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique(widgets::SEARCH)));
     step(&mut shell, &mut editor, vec![key(Key::M, Modifiers::CTRL)]);
     assert!(!shell.music.open);
     assert_eq!(shell.music.player.position, 0.);
@@ -345,7 +347,7 @@ fn frame(ctx: &Context, shell: &mut Shell, editor: &mut Editor, raw: RawInput) -
             .frame(Frame::NONE)
             .show_separator_line(false)
             .exact_size(theme::FOOT)
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 crate::ui::footer::footer(ui, editor, &mut shell.music)
             });
         shell.bottom_drawer(ctx, ui.available_rect_before_wrap(), editor, &view);
@@ -518,6 +520,7 @@ fn music_drawer_gpu() {
                 shell.music.replay = (t < duration).then_some(start);
                 start + t
             };
+            let mut retired = Vec::new();
             let mut jobs = vec![];
             for i in 0..if index == 0 { 3 } else { 1 } {
                 let out = frame(
@@ -535,9 +538,11 @@ fn music_drawer_gpu() {
                     ),
                 );
                 assert!((out.pixels_per_point - dpi).abs() < 0.01);
-                for (id, delta) in &out.textures_delta.set {
-                    renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
-                }
+                retired.extend(crate::effects::upload_textures(
+                    &mut renderer,
+                    &gpu,
+                    out.textures_delta,
+                ));
                 jobs = ctx.tessellate(out.shapes, dpi);
             }
             let target = Capture::new(&gpu, size[0], size[1]);
@@ -568,6 +573,9 @@ fn music_drawer_gpu() {
             target.copy(&mut encoder);
             gpu.queue
                 .submit(buffers.into_iter().chain([encoder.finish()]));
+            for id in retired {
+                renderer.free_texture(&id);
+            }
             let pixels = target.rgba(&gpu).unwrap();
             if name == "playback" && playback.is_none() {
                 // Only the shader is visible in this strip (no title or playhead).

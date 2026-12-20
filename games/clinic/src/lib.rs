@@ -1,4 +1,5 @@
 mod app;
+mod arrival;
 mod asset_paths;
 mod character;
 mod desk_physics;

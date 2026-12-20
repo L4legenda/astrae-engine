@@ -123,7 +123,7 @@ pub fn keyboard_focused(ui: &Ui, response: &egui::Response) -> bool {
 
 pub fn focus_from_keyboard(ui: &Ui) -> bool {
     ui.data(|data| {
-        data.get_temp::<bool>(egui::Id::new("keyboard_focus"))
+        data.get_temp::<bool>(egui::Id::unique("keyboard_focus"))
             .unwrap_or(false)
     })
 }
@@ -139,7 +139,7 @@ pub fn track_focus(ctx: &egui::Context) {
         }
     });
     if let Some(keyboard) = source {
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new("keyboard_focus"), keyboard));
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("keyboard_focus"), keyboard));
     }
 }
 
@@ -184,6 +184,21 @@ pub(super) enum Icon {
     OpenInTab,
     Lightbulb,
     Fog,
+    Brush,
+    Erase,
+    Hand,
+    Bucket,
+    Pipette,
+    FlipHorizontal,
+    FlipVertical,
+    SelectionEllipse,
+    Lasso,
+    Polygon,
+    Wand,
+    Marquee,
+    Mask,
+    Gradient,
+    Square,
     Pencil,
     Trash,
     Hash,
@@ -200,11 +215,13 @@ pub(super) enum Icon {
     Alert,
     Check,
     Person,
+    Pose,
     More,
     Filter,
     Redo,
     Undo,
     Play,
+    Pause,
     Stop,
 }
 
@@ -245,6 +262,21 @@ pub(super) fn image(icon: Icon, color: Color32) -> egui::Image<'static> {
         Icon::OpenInTab => egui::include_image!("../art/open-in-tab.svg"),
         Icon::Lightbulb => egui::include_image!("../art/lightbulb.svg"),
         Icon::Fog => egui::include_image!("../art/cloud-fog.svg"),
+        Icon::Brush => egui::include_image!("../art/brush.svg"),
+        Icon::Erase => egui::include_image!("../art/eraser.svg"),
+        Icon::Hand => egui::include_image!("../art/hand.svg"),
+        Icon::Bucket => egui::include_image!("../art/paint-bucket.svg"),
+        Icon::Pipette => egui::include_image!("../art/pipette.svg"),
+        Icon::FlipHorizontal => egui::include_image!("../art/flip-horizontal.svg"),
+        Icon::FlipVertical => egui::include_image!("../art/flip-vertical.svg"),
+        Icon::SelectionEllipse => egui::include_image!("../art/marquee-ellipse.svg"),
+        Icon::Lasso => egui::include_image!("../art/lasso.svg"),
+        Icon::Polygon => egui::include_image!("../art/lasso-polygon.svg"),
+        Icon::Wand => egui::include_image!("../art/wand.svg"),
+        Icon::Marquee => egui::include_image!("../art/marquee.svg"),
+        Icon::Mask => egui::include_image!("../art/mask.svg"),
+        Icon::Gradient => egui::include_image!("../art/gradient.svg"),
+        Icon::Square => egui::include_image!("../art/square.svg"),
         Icon::Pencil => egui::include_image!("../art/pencil.svg"),
         Icon::Undo => egui::include_image!("../art/undo-2.svg"),
         Icon::Redo => egui::include_image!("../art/redo-2.svg"),
@@ -257,6 +289,7 @@ pub(super) fn image(icon: Icon, color: Color32) -> egui::Image<'static> {
         Icon::Monitor => egui::include_image!("../art/monitor.svg"),
         Icon::Alert => egui::include_image!("../art/triangle-alert.svg"),
         Icon::Check => egui::include_image!("../art/check.svg"),
+        Icon::Pose => egui::include_image!("../art/pose.svg"),
         Icon::Person => egui::include_image!("../art/person.svg"),
         Icon::More => egui::include_image!("../art/more-horizontal.svg"),
         Icon::Filter => egui::include_image!("../art/filter.svg"),
@@ -266,6 +299,7 @@ pub(super) fn image(icon: Icon, color: Color32) -> egui::Image<'static> {
         Icon::Hash => egui::include_image!("../art/hash.svg"),
         Icon::Trash => egui::include_image!("../art/trash-2.svg"),
         Icon::Play => egui::include_image!("../art/play.svg"),
+        Icon::Pause => egui::include_image!("../art/pause.svg"),
         Icon::Stop => egui::include_image!("../art/stop.svg"),
     };
     egui::Image::new(source)

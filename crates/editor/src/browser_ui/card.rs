@@ -30,7 +30,11 @@ pub(super) fn card(
     let browser = &editor.browser;
     let model = !entry.directory && astrae_assets::files::is_model(&entry.path);
     let (rect, _) = ui.allocate_exact_size(vec2(CARD, height), Sense::hover());
-    let response = ui.interact(rect, ui.id().with(&entry.path), Sense::click_and_drag());
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with(&entry.path),
+        Sense::click_and_drag(),
+    );
     crate::mcp::inspect::response(
         ui,
         format_args!("browser.asset.{}", entry.path.display()),
@@ -145,6 +149,12 @@ pub(super) fn card(
         )
     };
     painter.rect_filled(inner, top_corners, WELL);
+    if picture {
+        egui::Image::new((thumbnails.checker(ui.ctx()), inner.size()))
+            .uv(Rect::from_min_size(egui::Pos2::ZERO, inner.size() / 32.))
+            .corner_radius(top_corners)
+            .paint_at(ui, inner);
+    }
     let path = portrait.unwrap_or(&entry.path);
     let open = if scene {
         editor
@@ -158,7 +168,7 @@ pub(super) fn card(
         .and_then(|kind| thumbnails.image(ui.ctx(), &editor.root, path, kind, open))
         .cloned();
     if let Some(thumb) = thumb {
-        let size = thumb.size_vec2();
+        let size = thumb.resolution_vec2();
         if picture && let Some(dims) = thumbnails.dimensions(path) {
             label = format!("{extension} · {:.0} × {:.0}", dims.x, dims.y);
         }
@@ -173,13 +183,18 @@ pub(super) fn card(
         } else {
             egui::CornerRadius::ZERO
         };
-        if picture || portrait.is_some() {
+        if !picture && portrait.is_some() {
             crate::images::checker(ui, area.shrink(1.), 9.);
         }
         egui::Image::new((thumb.id(), area.size()))
             .corner_radius(rounded)
             .paint_at(ui, area);
     } else {
+        let icon = if picture && thumbnails.failed(&entry.path) {
+            Icon::File
+        } else {
+            icon
+        };
         let hint_space = if preview.is_some() && compact {
             16.
         } else {
@@ -222,6 +237,13 @@ pub(super) fn card(
             );
         }
     }
+    let label = if picture && let Some(size) = thumbnails.dimensions(&entry.path) {
+        format!("{extension} · {} × {}", size.x as u32, size.y as u32)
+    } else if picture && thumbnails.failed(&entry.path) {
+        format!("{extension} · Нет превью")
+    } else {
+        label
+    };
     painter.hline(
         inner.x_range(),
         inner.bottom(),
@@ -276,6 +298,40 @@ pub(super) fn card_action(
     entry: &Entry,
     action: &mut Option<Action>,
 ) {
+    if !entry.directory
+        && crate::editor::images::editable(&entry.path)
+        && ui.is_rect_visible(response.rect)
+    {
+        let rect = Rect::from_min_size(
+            response.rect.min
+                + vec2(
+                    CARD - 31.,
+                    if response.rect.height() < CARD_HEIGHT {
+                        (response.rect.height() - 45.).min(PREVIEW)
+                    } else {
+                        PREVIEW
+                    } - 31.,
+                ),
+            vec2(26., 26.),
+        );
+        let edit = ui.interact(rect, response.id.with("edit-image"), Sense::click());
+        ui.painter()
+            .rect_filled(rect, 6., if edit.hovered() { ACTIVE } else { WELL });
+        icon::paint(
+            ui,
+            Icon::Pencil,
+            if edit.hovered() { GOLD } else { TEXT },
+            rect.center(),
+            15.,
+        );
+        paint_button_fx(ui, &edit, 0.75, 6.);
+        let clicked = edit.clicked();
+        edit.on_hover_text("Редактировать изображение");
+        if clicked {
+            *action = Some(Action::EditPicture(entry.path.clone()));
+            return;
+        }
+    }
     if entry.directory && folder_drop(&response, &entry.path, action) {
         ui.painter().rect_stroke(
             response.rect,

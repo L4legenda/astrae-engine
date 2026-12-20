@@ -9,6 +9,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use astrae_assets::files::{is_ignored, portable_asset_path};
+use astrae_assets::images::{companion, is_document};
 use bevy_scene_format::{Revision, content_digest};
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +45,8 @@ struct Journal {
     paired: bool,
     phase: Phase,
     records: Vec<Record>,
+    #[serde(default)]
+    image_pair: bool,
 }
 
 /// The expensive parsing is read-only. Publishing still goes through the
@@ -97,6 +100,8 @@ impl Lock {
             .open(state.join("resource-move.lock"))?;
         file.try_lock()
             .context("Другой редактор выполняет операцию с файлами проекта")?;
+        super::images::recover(&root)?;
+        super::trash::recover(&root)?;
         Ok(Self {
             root,
             state,
@@ -139,6 +144,13 @@ impl Lock {
                     ensure!(
                         super::pair::read(&new)?.is_some(),
                         "После переноса не найден файл правок"
+                    );
+                }
+                if journal.image_pair {
+                    let (from, to) = self.pair_locations(&journal.paths)?;
+                    ensure!(
+                        missing(&from)? && to.is_file(),
+                        "Путь слоёв изменился после переноса"
                     );
                 }
                 Ok(Some(journal.paths))
@@ -203,6 +215,15 @@ impl Lock {
         ensure!(!missing(&source)?, "Исходный ресурс отсутствует");
         validate_move(&source, &target, old, new)?;
         let paired = source.is_file() && super::pair::read(&source)?.is_some();
+        let image_pair =
+            if source.is_file() && astrae_assets::files::is_image(old) && !is_document(old) {
+                let (from, to) = self.pair_locations(&paths)?;
+                ensure!(missing(&to)?, "В папке назначения уже есть файл слоёв");
+                ensure!(missing(&from)? || from.is_file(), "Некорректный файл слоёв");
+                from.is_file()
+            } else {
+                false
+            };
         let writes = if let Some(plan) = plan {
             ensure!(
                 plan.root == self.root && plan.old == old && plan.new == new,
@@ -236,6 +257,7 @@ impl Lock {
             paired,
             phase: Phase::Prepared,
             records,
+            image_pair,
         };
         self.write(&journal)?;
         Ok((journal, writes))
@@ -255,6 +277,11 @@ impl Lock {
             ensure!(missing(&side)?, "Имя файла правок уже занято");
             rename(&source.with_extension("editdata"), &side)?;
             super::pair::read_files(&target, &side)?;
+        }
+        if journal.image_pair {
+            let (from, to) = self.pair_locations(&journal.paths)?;
+            ensure!(missing(&to)?, "Новый файл слоёв уже существует");
+            rename(&from, &to)?;
         }
         for (record, pending) in journal.records.iter().zip(writes) {
             write(
@@ -310,6 +337,14 @@ impl Lock {
                         super::pair::read_files(&new, &before)?;
                     }
                 }
+                if journal.image_pair {
+                    let (from, to) = self.pair_locations(&journal.paths)?;
+                    match (missing(&from)?, missing(&to)?) {
+                        (false, true) => {}
+                        (true, false) => rename(&to, &from)?,
+                        _ => anyhow::bail!("Конфликт путей файла слоёв"),
+                    }
+                }
                 rename(&new, &old)?;
             }
             _ => anyhow::bail!("Исходный и конечный пути конфликтуют. Журнал переноса сохранён"),
@@ -355,6 +390,19 @@ impl Lock {
 
     fn write(&self, journal: &Journal) -> Result<()> {
         atomic_write(&self.state.join(JOURNAL), &serde_json::to_vec(journal)?)
+    }
+
+    fn pair_locations(&self, paths: &Paths) -> Result<(PathBuf, PathBuf)> {
+        ensure!(
+            astrae_assets::files::is_image(&paths.old)
+                && !is_document(&paths.old)
+                && !is_document(&paths.new),
+            "Некорректная пара файлов"
+        );
+        Ok((
+            self.location(&companion(&paths.old))?,
+            self.location(&companion(&paths.new))?,
+        ))
     }
 
     fn locations(&self, paths: &Paths) -> Result<(PathBuf, PathBuf)> {
@@ -460,6 +508,46 @@ mod tests {
         atomic_write(&project.manifest_path, &manifest.bytes().unwrap()).unwrap();
         Editor::for_project(&project, None).unwrap();
         (temp, project, bytes)
+    }
+
+    #[test]
+    fn an_interrupted_image_rename_recovers_both_halves_on_either_side_of_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let old = Path::new("map.png");
+        let new = Path::new("new.png");
+        let source = root.join(old);
+        let dest = root.join(new);
+        image::RgbaImage::new(32, 16).save(&source).unwrap();
+        astrae_paint::Book::open(&source).unwrap();
+        let before = fs::read(companion(&source)).unwrap();
+        for steps in 1..=3 {
+            let lock = Lock::acquire(&root).unwrap();
+            let (journal, _) = lock.prepare(old, new, None).unwrap();
+            assert!(journal.image_pair);
+            rename(&source, &dest).unwrap();
+            if steps >= 2 {
+                rename(&companion(&source), &companion(&dest)).unwrap();
+            }
+            if steps == 3 {
+                lock.mark_moved(journal).unwrap();
+            }
+            drop(lock);
+            let reopened = Lock::acquire(&root).unwrap();
+            let moved = reopened.recover().unwrap().is_some();
+            assert_eq!(moved, steps == 3);
+            let (kept, gone) = if moved {
+                (&dest, &source)
+            } else {
+                (&source, &dest)
+            };
+            assert_eq!(before, fs::read(companion(kept)).unwrap());
+            assert!(astrae_paint::Book::open(kept).is_ok());
+            assert!(!gone.exists() && !companion(gone).exists());
+            if moved {
+                reopened.finish().unwrap();
+            }
+        }
     }
 
     #[test]

@@ -62,7 +62,7 @@ impl Viewer {
             if pending == &key {
                 match result {
                     Ok(data) => {
-                        let size = data.source_size;
+                        let size = data.source_size();
                         let texture =
                             ctx.load_texture("asset_viewer", data, egui::TextureOptions::LINEAR);
                         self.image = Some((texture, size));
@@ -165,6 +165,10 @@ impl Viewer {
             self.zoom = Some(1. / ui.pixels_per_point());
             self.pan = Vec2::ZERO;
         }
+        let edit = crate::editor::images::editable(&path)
+            && bar
+                .add(Button::action("Редактировать").tooltip("Открыть в редакторе изображений"))
+                .clicked();
         let reveal = super::toolbar::reveal_button(&mut bar, "image.reveal");
         if self.image.is_some() {
             bar.label(
@@ -190,7 +194,7 @@ impl Viewer {
         if canvas.is_positive() {
             let response = ui.interact(
                 canvas,
-                ui.id().with("image_canvas"),
+                ui.scope_id().with("image_canvas"),
                 Sense::click_and_drag(),
             );
             crate::mcp::inspect::response(ui, "image.canvas", "image", &response);
@@ -248,7 +252,10 @@ impl Viewer {
                 painter.galley(rect.min, text, color);
             }
         }
-        if reveal {
+        if edit {
+            let result = editor.open_image(path, true);
+            editor.report(result);
+        } else if reveal {
             editor.browser.reveal(path);
         } else if step != 0 && has_neighbors {
             let files: Vec<_> = paths().map(|e| e.path.clone()).collect();

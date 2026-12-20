@@ -267,6 +267,12 @@ pub struct Store(PathBuf);
 
 impl Store {
     pub fn local() -> Result<Self> {
+        Ok(Self(
+            Self::settings_dir()?.join("recent-projects.astraedata"),
+        ))
+    }
+
+    pub(crate) fn settings_dir() -> Result<PathBuf> {
         let home = || {
             std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
                 .filter(|value| !value.is_empty())
@@ -291,9 +297,7 @@ impl Store {
                 _ => home()?.join(".config"),
             }
         };
-        Ok(Self(
-            base.join("AstraeEditor").join("recent-projects.astraedata"),
-        ))
+        Ok(base.join("AstraeEditor"))
     }
 
     pub(crate) fn tabs_path(&self, manifest: &Path) -> PathBuf {

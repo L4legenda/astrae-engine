@@ -20,12 +20,12 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
         pos2(rect.left(), rect.top() + 1.),
         vec2(if narrow { 172. } else { 230. }, rect.height() - 1.),
     );
-    let toggle = ui.interact(browser, ui.id().with("browser_toggle"), Sense::click())
+    let toggle = ui.interact(browser, ui.scope_id().with("browser_toggle"), Sense::click())
         .on_hover_text("Ctrl+Space · Открыть или свернуть ассеты проекта.\nВерхний край панели можно перетаскивать.");
     crate::mcp::inspect::response(ui, "footer.browser", "button", &toggle);
     toggle.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             true,
             editor.browser.visible,
             "Файловый менеджер · Ctrl+Space",
@@ -44,6 +44,14 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
         }
     }
     paint_button_fx(ui, &toggle, 1., 0.);
+    if theme::keyboard_focused(ui, &toggle) {
+        painter.rect_stroke(
+            browser.shrink(2.),
+            3.,
+            Stroke::new(1., FOCUS),
+            egui::StrokeKind::Inside,
+        );
+    }
     let center = browser.center().y;
     let icon = Rect::from_center_size(pos2(browser.left() + 18., center), Vec2::splat(16.));
     icon::paint_rect(ui, Icon::Folder, theme::FOLDER, icon);
@@ -69,12 +77,11 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
         vec2(if narrow { 105. } else { 144. }, browser.height()),
     );
     let button = ui
-        .interact(sound, ui.id().with("music_toggle"), Sense::click())
+        .interact(sound, ui.scope_id().with("music_toggle"), Sense::click())
         .on_hover_text("Ctrl+M · Открыть или свернуть музыку");
     crate::mcp::inspect::response(ui, "footer.music", "button", &button);
-    button.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, true, music.open, "Музыка")
-    });
+    button
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, music.open, "Музыка"));
     if button.clicked() {
         music.toggle(editor);
     }
@@ -129,34 +136,11 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
             MUTED,
         );
     }
-    let mut end = sound.right();
-    if rect.width() >= 650. {
-        let generation = Rect::from_min_size(
-            pos2(sound.right() + 5., browser.top()),
-            vec2(127., browser.height()),
-        );
-        ui.interact(
-            generation,
-            ui.id().with("generation_unavailable"),
-            Sense::hover(),
-        )
-        .on_hover_text("3D-генерация пока недоступна в Astrae");
-        let icon = Rect::from_center_size(pos2(generation.left() + 18., center), Vec2::splat(16.));
-        icon::paint_rect(ui, Icon::Box, FOCUS, icon);
-        painter.text(
-            pos2(icon.right() + 7., center),
-            Align2::LEFT_CENTER,
-            "3D генерация",
-            FontId::proportional(13.),
-            TEXT,
-        );
-        end = generation.right();
-    }
-
     let notice_right = if let Some(dirty) = editor
         .active_scene()
         .map(|t| t.dirty_for_display())
         .or_else(|| editor.stories.current().map(|t| t.dirty()))
+        .or_else(|| editor.images.current().map(|t| t.dirty()))
     {
         let (state, color) = if dirty {
             ("Изменено", AMBER)
@@ -177,16 +161,17 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
         rect.right() - 8.
     };
     let notice = Rect::from_min_max(
-        pos2(end + 8., rect.top()),
+        pos2(sound.right() + 8., rect.top()),
         pos2(notice_right, rect.bottom()),
     );
     if !editor.status.is_empty() && notice.is_positive() {
-        painter.with_clip_rect(notice).text(
-            pos2(notice.right(), center),
-            Align2::RIGHT_CENTER,
-            &editor.status,
-            FontId::proportional(11.),
-            MUTED,
-        );
+        use crate::components::text::{self, TextWrap};
+        let width = text::size(ui, &editor.status, 11.).x;
+        let line = notice.with_min_x((notice.right() - width - 1.).max(notice.left()));
+        text::paint(ui, line, &editor.status, 11., MUTED, TextWrap::SingleLine);
+        if width > notice.width() {
+            ui.interact(notice, ui.scope_id().with("editor-status"), Sense::hover())
+                .on_hover_text(&editor.status);
+        }
     }
 }

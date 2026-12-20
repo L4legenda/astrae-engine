@@ -102,7 +102,7 @@ impl TransformPanel {
         if layout.tab.is_positive() {
             let response = ui.interact(
                 layout.tab,
-                ui.id().with("transform_panel_tab"),
+                ui.scope_id().with("transform_panel_tab"),
                 egui::Sense::click(),
             );
             let painter = ui.painter_at(layout.tab);

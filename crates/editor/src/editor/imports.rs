@@ -74,6 +74,19 @@ impl Editor {
             (!pair::sidecar(path) || !edits.contains(path)) && unique.insert(path.clone())
         });
         ensure!(!sources.is_empty(), "Выберите файлы для импорта");
+        let (pictures, sources): (Vec<_>, Vec<_>) = sources
+            .into_iter()
+            .partition(|p| astrae_assets::files::is_image(p) && p.is_file() && !p.is_symlink());
+        if !pictures.is_empty() {
+            ensure!(
+                self.images.importing.is_none(),
+                "Дождитесь окончания импорта изображений"
+            );
+            self.import_pictures(folder.clone(), pictures);
+        }
+        if sources.is_empty() {
+            return Ok(());
+        }
         self.imports.waiting.push_back(Batch {
             folder,
             sources,

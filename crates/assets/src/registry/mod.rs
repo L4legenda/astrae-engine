@@ -39,6 +39,7 @@ pub fn supported(path: &str) -> bool {
             "glb"
                 | "fbx"
                 | "png"
+                | "pastrae"
                 | "jpg"
                 | "jpeg"
                 | "webp"

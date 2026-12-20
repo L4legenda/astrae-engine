@@ -174,7 +174,8 @@ impl Live {
                     .entry(egui::ViewportId::ROOT)
                     .or_default()
                     .focused = Some(true);
-                raw.modifiers = egui::Modifiers::NONE;
+                raw.events
+                    .push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
             }
             if let Err(e) = script.enter(&self.frame, raw, &mut self.input) {
                 self.failed = Some(failure(e))

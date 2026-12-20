@@ -3,7 +3,7 @@
 use super::*;
 use crate::files::{self, paths};
 use astrae_assets::{authoring::resolve_asset, files::IMAGE_REFERENCES};
-use image::ImageEncoder;
+
 use std::{
     fs,
     io::{self, Write},
@@ -17,47 +17,14 @@ pub struct Reference {
 impl Reference {
     pub fn prepare(root: &Path, path: &Path) -> Result<Self> {
         ensure!(astrae_assets::files::is_image(path), "Выберите изображение");
-        let data = crate::images::decode(&resolve_asset(root, path)?, [2048, 2048])?;
-        let mut pixels = Vec::with_capacity(data.pixels.len() * 4);
-        let mut alpha = false;
-        for pixel in data.pixels {
-            alpha |= pixel.a() != 255;
-            pixels.extend(pixel.to_srgba_unmultiplied());
-        }
-        let mut png = vec![];
-        image::codecs::png::PngEncoder::new(&mut png).write_image(
-            &pixels,
-            data.size[0] as u32,
-            data.size[1] as u32,
-            image::ExtendedColorType::Rgba8,
-        )?;
-        let s = data.source_size;
-        let w = s.x / s.x.max(s.y);
-        let h = 2. * s.y / s.x.max(s.y);
-        let mut part = Part::new("Изображение");
-        part.unlit = true;
-        part.transparent = alpha;
-        part.color = [1.; 4];
-        part.texture = Some(0);
-        for (x, y, u, v) in [
-            (-w, 0., 0., 1.),
-            (w, 0., 1., 1.),
-            (w, h, 1., 0.),
-            (-w, h, 0., 0.),
-        ] {
-            part.vertex(Vec3::new(x, y, 0.), Vec3::Z, Vec2::new(u, v));
-        }
-        part.indices = vec![0, 1, 2, 0, 2, 3];
-        let model = Model {
-            parts: vec![part],
-            images: vec![png],
-            warnings: vec![],
-        };
-        let (bytes, _) = model.encode()?;
-        let name = format!(
-            "Референс · {}",
-            path.file_stem().unwrap_or_default().to_string_lossy()
-        );
+        let data = crate::editor::images::decode_rgba(&resolve_asset(root, path)?, [2048, 2048])?;
+        let bytes = crate::view::image_reference::plane(data)?;
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let name = format!("Референс · {stem}")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
         Ok(Self { name, bytes })
     }
 

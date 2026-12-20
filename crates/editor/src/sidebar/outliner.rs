@@ -162,7 +162,7 @@ pub(super) fn special_row(
     };
     let right = rect.right() - if camera { ROW } else { 0. };
     let icon_color = if camera { color } else { AMBER };
-    let id = ui.id().with(name);
+    let id = ui.scope_id().with(name);
     let label = Rect::from_min_max(
         rect.min + vec2(DISCLOSURE, 0.5),
         pos2(right, rect.bottom() - 0.5),
@@ -228,7 +228,7 @@ pub(super) fn node_row(
     }
     let node = &tab.document.nodes[row.index];
     frame.rows.push(tree_drag::Row { id: node.id, rect });
-    let id = ui.id().with(node.id);
+    let id = ui.scope_id().with(node.id);
     let folded = tab.folded.contains(&node.id);
     let visible = row.parent_visible && node.visible;
     let color = if visible { TEXT } else { MUTED };
@@ -419,7 +419,7 @@ fn outline_label(
     );
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             response.enabled(),
             active.is_some(),
             name,
@@ -429,15 +429,14 @@ fn outline_label(
 }
 
 pub(super) fn button_info(response: &Response, name: &str) {
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), name)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), name));
 }
 
 pub(super) fn icon_button(
     ui: &Ui,
     rect: Rect,
-    id: impl std::hash::Hash,
+    id: impl egui::AsIdSalt,
     icon: Icon,
     color: Color32,
     name: &str,

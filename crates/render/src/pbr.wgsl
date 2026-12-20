@@ -14,7 +14,7 @@ struct Camera {
     // x = ray length, y = blocker thickness, z = step limit (0 disables)
     contact_shadows: vec4<f32>,
     screen_uv: vec4<f32>,
-    // Half-open instance range of the detail subject, empty for normal views.
+    // Half-open instance range of the detail or reveal subject, empty for normal views.
     focus: vec4<u32>,
 };
 
@@ -558,7 +558,7 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
         let fabric = base.rgb * (0.88 + checker * 0.12 + weave);
         base = vec4<f32>(mix(fabric, vec3<f32>(0.95, 0.57, 0.28), min(border, 1.0)), 1.0);
     }
-    // In the opaque detail target, zero alpha marks the visible subject.
+    // In the detail and reveal targets, zero alpha marks the visible subject.
     // An occluder writes one, and translucent foreground fades the mask.
     let opaque_alpha = select(1.0, 0.0, input.focused != 0u);
     let alpha = select(base.a, opaque_alpha, material.emissive.w > 0.5) * input.opacity;

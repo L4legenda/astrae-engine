@@ -236,3 +236,55 @@ fn detail_survives_robe_animation_room_changes_reflections_and_odd_viewports() -
     }
     gpu.wait(None)
 }
+
+#[test]
+#[ignore = "requires a headless GPU adapter and the clinic assets"]
+fn arrival_shows_the_actor_then_near_floor_then_distant_floor() -> Result<()> {
+    let size = [1280, 720];
+    let (mut game, input) = office(size, 0)?;
+    let instance = astrae_render::platform_instance();
+    let gpu = pollster::block_on(Gpu::new(&instance, None, false))?;
+    let mut renderer = PbrRenderer::new(&gpu, Capture::FORMAT, size[0], size[1]);
+    crate::setup_environment(&mut renderer, &gpu, &crate::test_assets_root());
+    let mut output = SceneOutput::default();
+    let capture = Capture::new(&gpu, size[0], size[1]);
+    for (stage, ticks) in [0, 50, 61].into_iter().enumerate() {
+        for _ in 0..ticks {
+            game.update(1.0 / 60.0, &input);
+        }
+        assert_eq!(game.arrival.is_some(), stage != 2);
+        assert!(!game.has_active_dialogue());
+        for low in [size, [640, 360]] {
+            output.prepare(&gpu, Capture::FORMAT, size, low);
+            let mut encoder = gpu.encoder();
+            let crop = render_game_frame(
+                &game,
+                &gpu,
+                &mut renderer,
+                &mut encoder,
+                &capture.view,
+                &output,
+            )?;
+            assert_eq!(crop.is_some(), low != size);
+            capture.copy(&mut encoder);
+            gpu.queue.submit([encoder.finish()]);
+            let pixels = capture.rgba(&gpu)?;
+            // Average a patch instead of relying on one subpixel or a drifting mote.
+            let red = |x: usize, y: usize| {
+                let mut sum = 0;
+                for row in y - 4..y + 5 {
+                    for col in x - 4..x + 5 {
+                        sum += usize::from(pixels[(row * 1280 + col) * 4]);
+                    }
+                }
+                sum / 81
+            };
+            let samples = [red(780, 274), red(700, 407), red(260, 425)];
+            assert!(samples[0] > 145, "{low:?} hair {samples:?}");
+            assert_eq!(samples[1] > 100, stage >= 1, "{low:?} near {samples:?}");
+            assert_eq!(samples[2] > 100, stage == 2, "{low:?} far {samples:?}");
+            assert!(pixels.chunks_exact(4).all(|px| px[3] == 255));
+        }
+    }
+    Ok(())
+}

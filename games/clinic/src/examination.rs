@@ -339,7 +339,7 @@ impl Examination {
             panel_size,
         );
         let mut selected = None;
-        egui::Area::new(egui::Id::new("examination_sidebar"))
+        egui::Area::new(egui::Id::unique("examination_sidebar"))
             .order(egui::Order::Foreground)
             .fade_in(false)
             .movable(false)
@@ -378,7 +378,7 @@ impl Examination {
                     let response = ui
                         .interact(
                             rect,
-                            ui.id().with(("exam_mode", index)),
+                            ui.scope_id().with(("exam_mode", index)),
                             egui::Sense::click(),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand);

@@ -192,7 +192,7 @@ fn scene_selector(ui: &mut Ui, current: Option<&Path>, draft: &mut ProjectDialog
                     for &(i, path) in &paths[range] {
                         if controls::item(
                             ui,
-                            ui.id().with(("scene", i)),
+                            ui.scope_id().with(("scene", i)),
                             &path.to_string_lossy(),
                             draft.startup.as_deref() == Some(path),
                             i,

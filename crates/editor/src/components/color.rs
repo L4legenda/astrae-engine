@@ -23,13 +23,17 @@ pub fn spectrum(ui: &mut Ui, c: &mut Hsva, height: f32) -> bool {
     let plane = bounds.with_max_x(bounds.right() - 26.);
     let strip = bounds.with_min_x(bounds.right() - 18.);
     for (i, rect) in [plane, strip].into_iter().enumerate() {
-        let r = ui.interact(rect, ui.id().with(("spectrum", i)), Sense::click_and_drag());
+        let r = ui.interact(
+            rect,
+            ui.scope_id().with(("spectrum", i)),
+            Sense::click_and_drag(),
+        );
         let label = if i == 0 {
             "Насыщенность и яркость"
         } else {
             "Цветовой тон"
         };
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, r.enabled(), label));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, r.enabled(), label));
         if r.is_pointer_button_down_on()
             && let Some(p) = r.interact_pointer_pos()
         {
@@ -87,9 +91,7 @@ pub fn spectrum(ui: &mut Ui, c: &mut Hsva, height: f32) -> bool {
 /// Scene RGB is linear. Editing a single byte should not quantize the other channels.
 pub fn edit_color(ui: &mut Ui, value: &mut [f32; 3]) {
     let (rect, swatch) = ui.allocate_exact_size(ui.spacing().interact_size, Sense::click());
-    swatch.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::ColorButton, swatch.enabled(), "Цвет")
-    });
+    swatch.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, swatch.enabled(), "Цвет"));
     let [r, g, b] = value.map(gamma_u8_from_linear_f32);
     ui.painter().rect(
         rect,

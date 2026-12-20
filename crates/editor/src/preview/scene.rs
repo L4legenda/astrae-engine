@@ -293,9 +293,9 @@ impl PreviewScene {
                 model,
                 mesh,
             });
-            self.frame
-                .objects
-                .push(RenderObject::new(mesh, material, model, radius));
+            let mut object = RenderObject::new(mesh, material, model, radius);
+            object.casts_shadows = !astrae_assets::files::is_image_reference(path);
+            self.frame.objects.push(object);
         }
         if let Err(error) = self.lighting.resolve_environment(root) {
             self.lighting.environment.map = None;

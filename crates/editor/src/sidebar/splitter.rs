@@ -4,7 +4,7 @@ use super::outliner::button_info;
 use crate::theme::{FOCUS, MUTED, TREE_GRIP};
 
 pub(super) fn splitter(ui: &Ui, rect: Rect, horizontal: bool) -> Response {
-    let id = ui.id().with(if horizontal {
+    let id = ui.scope_id().with(if horizontal {
         "inspector_grip"
     } else {
         "sidebar_grip"

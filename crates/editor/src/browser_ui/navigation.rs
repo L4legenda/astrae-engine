@@ -108,7 +108,7 @@ pub(super) fn navigation(
                 .painter()
                 .layout_no_wrap(name.to_string(), FontId::proportional(13.), TEXT);
         let (_, rect) = path_ui.allocate_space(vec2(galley.size().x + 2. * LABEL_PADDING, HEIGHT));
-        let response = path_ui.interact(rect, path_ui.id().with(path), Sense::click());
+        let response = path_ui.interact(rect, path_ui.scope_id().with(path), Sense::click());
         crate::mcp::inspect::response(
             &path_ui,
             format_args!("browser.path.{}", path.display()),
@@ -179,7 +179,6 @@ fn navigation_surface(
         .effect(Effect::Regular)
         .focus(FocusRing::PressOrKeyboard)
         .paint(ui, response);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
 }

@@ -153,8 +153,23 @@ pub fn value<N: Numeric>(
     speed: f64,
     configure: impl for<'a> FnOnce(DragValue<'a>) -> DragValue<'a>,
 ) -> impl Widget {
+    value_with_mode(value, range, speed, false, configure)
+}
+
+pub fn value_with_mode<N: Numeric>(
+    value: &mut N,
+    range: RangeInclusive<N>,
+    speed: f64,
+    deferred: bool,
+    configure: impl for<'a> FnOnce(DragValue<'a>) -> DragValue<'a>,
+) -> impl Widget {
     move |ui: &mut Ui| {
         let id = ui.next_auto_id();
+        let pending = id.with("pending-number");
+        let ctx = ui.ctx().clone();
+        if !deferred || !ui.memory(|m| m.has_focus(id)) {
+            ui.data_mut(|d| d.remove::<f64>(pending));
+        }
         let dragging = ui.ctx().is_being_dragged(id);
         let keys = arrow_steps(ui, id);
         // Slow integer scrubs can take several pixels per unit. Wheel and
@@ -172,8 +187,28 @@ pub fn value<N: Numeric>(
         })
         .range(range)
         .speed(step)
-        .clamp_existing_to_range(false)
-        .custom_parser(parse);
+        .clamp_existing_to_range(false);
+        // egui keeps DragValue's text private. Track valid drafts through its parser
+        // so arrows and wheel step from the visible input before focus is lost.
+        let widget = if deferred {
+            widget.custom_parser(move |text| {
+                let parsed = parse(text);
+                if ctx.memory(|m| m.has_focus(id)) {
+                    ctx.data_mut(|d| {
+                        if let Some(n) = parsed {
+                            d.insert_temp(pending, n);
+                        } else {
+                            d.remove::<f64>(pending);
+                        }
+                    });
+                    None
+                } else {
+                    parsed
+                }
+            })
+        } else {
+            widget.custom_parser(parse)
+        };
         let widget = if N::INTEGRAL {
             widget.max_decimals(0)
         } else {
@@ -191,9 +226,7 @@ pub fn value<N: Numeric>(
                 // Step from the pending keyboard input, then retire the draft
                 // even if we hit a bound.
                 let start = if response.has_focus() {
-                    ui.data_mut(|d| d.remove_temp::<String>(response.id))
-                        .as_deref()
-                        .and_then(parse)
+                    ui.data_mut(|d| d.remove_temp::<f64>(pending))
                         .unwrap_or(start)
                 } else {
                     start

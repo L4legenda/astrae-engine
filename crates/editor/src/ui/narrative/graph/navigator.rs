@@ -114,7 +114,7 @@ pub(in crate::ui::narrative) fn navigate(ui: &Ui, tab: &mut StoryTab, assets: &m
         Popup::Issues => "Замечания к графу",
         _ => return,
     };
-    let id = ui.id().with(("navigator", tab.id, mode));
+    let id = ui.scope_id().with(("navigator", tab.id, mode));
     let saved = ui.data_mut(|d| d.remove_temp::<Search>(id));
     let fresh = saved.is_none();
     let mut state = saved.unwrap_or_default();
@@ -222,7 +222,7 @@ pub(in crate::ui::narrative) fn navigate(ui: &Ui, tab: &mut StoryTab, assets: &m
                         }
                         row.widget_info(|| {
                             egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
+                                egui::Role::Button,
                                 row.enabled(),
                                 format!("{} · {}", hit.title, hit.detail),
                             )

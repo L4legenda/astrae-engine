@@ -67,7 +67,7 @@ impl Form {
         label(ui, area(r, 0., 0., w, 20.), "Название", 13., MUTED);
         let input = ui.place(
             area(r, 0., 24., w, 36.),
-            TextInput::new(&mut self.title, "Название трека").id("music.title".into()),
+            TextInput::new(&mut self.title, "Название трека").id(egui::Id::unique("music.title")),
         );
         inspect::response(ui, "music.title", "textbox", &input);
         crate::components::focus::ring(ui, &input);
@@ -202,8 +202,8 @@ fn number(
     label(ui, area(r, 0., 0., r.width() - 84., 22.), title, 13., MUTED);
     let field = ui.place(
         area(r, r.width() - 78., 0., 78., 22.),
-        crate::components::number::value(&mut n, range, 1., |v| {
-            v.max_decimals(0).suffix(unit).update_while_editing(false)
+        crate::components::number::value_with_mode(&mut n, range, 1., true, |v| {
+            v.max_decimals(0).suffix(unit)
         }),
     );
     inspect::response(ui, format_args!("{id}.value"), "number", &field);
@@ -299,11 +299,15 @@ impl Music {
             error.is_none(),
         );
         if let Some(lib) = &self.library {
-            ui.interact(create, ui.id().with("music.output"), egui::Sense::hover())
-                .on_hover_text(format!(
-                    "WAV и партитура\n{}",
-                    lib.roots.output.join(&form.title).display()
-                ));
+            ui.interact(
+                create,
+                ui.scope_id().with("music.output"),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(format!(
+                "WAV и партитура\n{}",
+                lib.roots.output.join(&form.title).display()
+            ));
         }
         if clicked {
             let title = form.title.clone();

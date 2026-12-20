@@ -238,7 +238,8 @@ fn dirty_tab_uses_a_stable_close_slot_and_shows_the_cross_on_hover() {
     crate::theme::style(&ctx);
     let mut tab_rect = Rect::NOTHING;
     let mut capture = |tab: &crate::editor::Tab, pointer: Option<Pos2>| {
-        let output = ctx.run_ui(
+        let output = crate::checks::ui_frame(
+            &ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 120.))),
                 events: pointer.into_iter().map(Event::PointerMoved).collect(),
@@ -291,7 +292,7 @@ fn closing_a_scene_does_not_flash_a_red_outline_on_the_next_tab() {
     let ctx = egui::Context::default();
     crate::theme::style(&ctx);
     let draw = |editor: &Editor| {
-        ctx.run_ui(Default::default(), |ui| {
+        crate::checks::ui_frame(&ctx, Default::default(), |ui| {
             ui.horizontal(|ui| {
                 for (index, tab) in editor.tabs.iter().enumerate() {
                     let _ = crate::ui::scene_tab(ui, tab, index == editor.active);

@@ -7,9 +7,7 @@ use crate::{
     mcp::inspect,
     theme::{self, ACTIVE, FOCUS, HOVER, Icon, MUTED, PANEL, TEXT},
 };
-use egui::{
-    Align2, Color32, FontId, Rect, ScrollArea, Stroke, Ui, WidgetInfo, WidgetType, pos2, vec2,
-};
+use egui::{Align2, Color32, FontId, Rect, Role, ScrollArea, Stroke, Ui, WidgetInfo, pos2, vec2};
 
 impl Music {
     pub fn catalog(&mut self, ui: &mut Ui, r: Rect, narrow: bool) {
@@ -61,7 +59,7 @@ impl Music {
             search,
             &mut self.query,
             "Найти трек",
-            SEARCH.into(),
+            egui::Id::unique(SEARCH),
             SearchStyle::Compact,
         );
         inspect::response(ui, SEARCH, "textbox", &input.response);
@@ -152,7 +150,7 @@ impl Music {
                 let id = format!("music.song.{i}");
                 let response = hit(ui, rect, &id, &song.title, !busy);
                 response.widget_info(|| {
-                    WidgetInfo::selected(WidgetType::Button, !busy, current, &song.title)
+                    WidgetInfo::selected(Role::Button, !busy, current, &song.title)
                 });
                 if response.clicked() && !busy {
                     select = Some((i, response.double_clicked()));

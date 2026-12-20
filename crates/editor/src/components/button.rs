@@ -162,8 +162,8 @@ impl<'a> Button<'a> {
 
     /// Show the button at an explicit rect without moving the layout cursor.
     /// Used for overlay controls and icon buttons in painted rows.
-    pub fn show_at(self, ui: &Ui, rect: Rect, id: impl std::hash::Hash) -> Response {
-        let response = ui.interact(rect, ui.id().with(id), Sense::click());
+    pub fn show_at(self, ui: &Ui, rect: Rect, id: impl egui::AsIdSalt) -> Response {
+        let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
         let response = self.paint(ui, response);
         if self.close_on_click && response.clicked() {
             ui.close();
@@ -197,9 +197,7 @@ impl Button<'_> {
             | Look::ManagerPrimary
             | Look::ManagerWindow { .. } => manager::paint(self, ui, &response),
         }
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, self.label)
-        });
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, self.label));
         if let Some(tooltip) = self.tooltip_or_label() {
             response.on_hover_text(tooltip)
         } else {

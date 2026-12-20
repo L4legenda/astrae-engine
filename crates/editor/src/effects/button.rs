@@ -395,7 +395,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            crate::checks::ui_frame(&ctx, input, |ui| {
                 let button = ui.allocate_response(vec2(120., 36.), Sense::click());
                 ManagerActionFx {
                     keyboard_activation,

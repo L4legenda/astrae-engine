@@ -16,6 +16,7 @@ struct Panel {
 
 fn wheel_event(unit: MouseWheelUnit, amount: f32) -> Event {
     Event::MouseWheel {
+        source: egui::MouseWheelSource::Wheel,
         unit,
         delta: vec2(0., amount),
         phase: egui::TouchPhase::Move,
@@ -54,40 +55,54 @@ impl Panel {
     fn frame(&mut self, events: Vec<Event>) -> bool {
         self.time += 1. / 60.;
         let mut changed = false;
-        let _ = self.ctx.run_ui(
-            RawInput {
-                time: Some(self.time),
-                modifiers: self.modifiers,
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 160.))),
-                events,
-                ..Default::default()
-            },
-            |ui| {
-                let panel = ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(130.)
-                    .show(ui, |ui| {
-                        ui.add_enabled_ui(self.enabled, |ui| {
-                            let r = ui.add_sized(
-                                [100., 30.],
-                                value(&mut self.value, 0.0..=1., 0.05, |v| {
-                                    v.fixed_decimals(2).update_while_editing(!self.deferred)
-                                }),
-                            );
-                            changed |= r.changed();
-                            self.field = r.rect;
-                            let edit =
-                                ui.add_sized([150., 30.], TextEdit::singleline(&mut self.integer));
-                            self.other = edit.rect;
-                            let r =
-                                draft(ui, edit.rect, edit, &mut self.integer, DraftNumber::Integer);
-                            changed |= r.changed();
+        self.ctx
+            .run_ui(
+                RawInput {
+                    time: Some(self.time),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 160.))),
+                    events: std::iter::once(Event::ModifiersChanged(self.modifiers))
+                        .chain(events)
+                        .collect(),
+                    ..Default::default()
+                },
+                |ui| {
+                    let panel = ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height(130.)
+                        .show(ui, |ui| {
+                            ui.add_enabled_ui(self.enabled, |ui| {
+                                let r = ui.add_sized(
+                                    [100., 30.],
+                                    value_with_mode(
+                                        &mut self.value,
+                                        0.0..=1.,
+                                        0.05,
+                                        self.deferred,
+                                        |v| v.fixed_decimals(2),
+                                    ),
+                                );
+                                changed |= r.changed();
+                                self.field = r.rect;
+                                let edit = ui.add_sized(
+                                    [150., 30.],
+                                    TextEdit::singleline(&mut self.integer),
+                                );
+                                self.other = edit.rect;
+                                let r = draft(
+                                    ui,
+                                    edit.rect,
+                                    edit,
+                                    &mut self.integer,
+                                    DraftNumber::Integer,
+                                );
+                                changed |= r.changed();
+                            });
+                            ui.allocate_space(vec2(300., 600.));
                         });
-                        ui.allocate_space(vec2(300., 600.));
-                    });
-                self.scroll = panel.state.offset.y;
-            },
-        );
+                    self.scroll = panel.state.clamped_offset().y;
+                },
+            )
+            .drop_without_applying_deltas();
         changed
     }
 
@@ -191,7 +206,7 @@ fn small_integer_ranges_keep_fine_drag_and_whole_wheel_steps() {
     let mut count = 2_u32;
     let mut frame = |events| {
         let mut at = Pos2::ZERO;
-        let _ = ctx.run_ui(
+        ctx.run_ui(
             RawInput {
                 events,
                 ..Default::default()
@@ -199,7 +214,8 @@ fn small_integer_ranges_keep_fine_drag_and_whole_wheel_steps() {
             |ui| {
                 at = ui.add(value(&mut count, 1..=5, 0.25, |v| v)).rect.center();
             },
-        );
+        )
+        .drop_without_applying_deltas();
         (count, at)
     };
     let (_, at) = frame(vec![]);
@@ -292,7 +308,7 @@ fn mixed_axes_keep_disabled_and_untouched_values() {
     let rows = [[1., 2., 3.], [4., 2., 6.]];
     let frame = |events| {
         let mut values = [None; 3];
-        let out = ctx.run_ui(
+        let mut out = ctx.run_ui(
             RawInput {
                 events,
                 ..Default::default()
@@ -305,6 +321,7 @@ fn mixed_axes_keep_disabled_and_untouched_values() {
                     .values;
             },
         );
+        out.textures_delta.clear();
         (out, values)
     };
     let (out, _) = frame(vec![]);
@@ -357,7 +374,7 @@ fn inspector_rgb_wheel_preserves_untouched_linear_channels() {
     let original = [0.12345, 0.67891, 0.31415];
     let mut rgb = original;
     let mut frame = |events| {
-        let _ = ctx.run_ui(
+        ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 420.))),
                 events,
@@ -366,7 +383,8 @@ fn inspector_rgb_wheel_preserves_untouched_linear_channels() {
             |ui| {
                 crate::components::color::edit_color(ui, &mut rgb);
             },
-        );
+        )
+        .drop_without_applying_deltas();
         rgb
     };
     let button_pos = pos2(12., 8.);

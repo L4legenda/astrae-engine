@@ -144,7 +144,7 @@ impl<'a> Toggle<'a> {
         };
         icon::paint(ui, self.icon, tint, rect.center(), icon_size);
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, self.active, self.hint)
+            egui::WidgetInfo::selected(egui::Role::Button, enabled, self.active, self.hint)
         });
         response.on_hover_ui(tooltip).clicked()
     }

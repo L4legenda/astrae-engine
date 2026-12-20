@@ -117,7 +117,7 @@ fn portrait(ui: &mut Ui, images: &mut Thumbnails, root: &Path, path: &str, size:
         .0;
     ui.painter().rect_filled(rect, 8., WELL);
     if let Some(tex) = images.image(ui.ctx(), root, Path::new(path), Kind::Image, None) {
-        let s = tex.size_vec2();
+        let s = tex.resolution_vec2();
         egui::Image::new((tex.id(), s)).corner_radius(6.).paint_at(
             ui,
             Rect::from_center_size(rect.center(), s * (size / s.max_elem())),
@@ -155,11 +155,11 @@ impl Assets<'_> {
         let radius = rect.width() * 0.5;
         ui.painter().circle_filled(rect.center(), radius, WELL);
         if let Some(path) = path
-            && let Some(tex) = self
-                .images
-                .image(ui.ctx(), self.root, Path::new(path), Kind::Image, None)
+            && let Some(tex) =
+                self.images
+                    .image(ui.ctx(), self.root, Path::new(path), Kind::Image, None)
         {
-            let size = tex.size_vec2();
+            let size = tex.resolution_vec2();
             let contained =
                 Rect::from_center_size(rect.center(), size * (rect.width() / size.max_elem()));
             egui::Image::new((tex.id(), size))

@@ -172,7 +172,6 @@ fn search_compact(ui: &mut Ui, rect: Rect, query: &mut String, hint: &str, id: I
             .margin(egui::Margin::ZERO)
             .frame(Frame::NONE)
             .font(egui::FontId::proportional(12.))
-            .vertical_align(Align::Center)
             .hint_text(hint),
     );
     let mut cleared = false;

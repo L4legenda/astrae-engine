@@ -206,7 +206,7 @@ impl CaptureReadback {
     }
 
     fn image(&self) -> Option<ColorImage> {
-        let data = self.buffer.slice(..).get_mapped_range();
+        let data = self.buffer.slice(..).get_mapped_range().ok()?;
         let image = decode(
             self.format,
             &data,
@@ -278,8 +278,8 @@ mod tests {
             pitch,
         )
         .unwrap();
-        assert_eq!(image.size, [10, 18]);
-        assert_eq!(image.pixels[0], Color32::from_rgb(10, 20, 30));
+        assert_eq!(image.resolution(), [10, 18]);
+        assert_eq!(image.pixels()[0], Color32::from_rgb(10, 20, 30));
     }
 
     #[test]
@@ -319,7 +319,7 @@ mod tests {
         let (id, image) = pending.complete().unwrap();
         let image = image.unwrap();
         assert_eq!(id, 42);
-        assert_eq!(image.size, [10, 12]);
-        assert!(image.pixels.iter().all(|&pixel| pixel == Color32::RED));
+        assert_eq!(image.resolution(), [10, 12]);
+        assert!(image.pixels().iter().all(|&pixel| pixel == Color32::RED));
     }
 }

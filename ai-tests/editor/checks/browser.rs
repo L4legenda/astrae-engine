@@ -24,13 +24,13 @@ fn image_tabs_are_read_only_and_do_not_change_the_scene() {
     assert!(!editor.tab().dirty());
     assert!(editor.save(1, "unsafe.scene".into()).is_err());
     let alpha = crate::images::decode(&root.join("alpha.png"), [30, 15]).unwrap();
-    assert_eq!(alpha.source_size, egui::vec2(90., 30.));
-    assert_eq!(alpha.size, [30, 10]);
-    assert!(alpha.pixels.iter().all(|pixel| pixel.a() == 0));
+    assert_eq!(alpha.source_size(), egui::vec2(90., 30.));
+    assert_eq!(alpha.resolution(), [30, 10]);
+    assert!(alpha.pixels().iter().all(|pixel| pixel.a() == 0));
     editor.browse_image("icon.svg".into()).unwrap();
     let vector = crate::images::decode(&root.join("icon.svg"), [128, 128]).unwrap();
-    assert_eq!(vector.source_size, egui::vec2(50., 25.));
-    assert!(vector.pixels.iter().any(|pixel| pixel.r() == 255));
+    assert_eq!(vector.source_size(), egui::vec2(50., 25.));
+    assert!(vector.pixels().iter().any(|pixel| pixel.r() == 255));
     assert_eq!(editor.tabs.len(), 2);
     assert_eq!(editor.tab().source_path(), Some(Path::new("icon.svg")));
     editor.close(1);

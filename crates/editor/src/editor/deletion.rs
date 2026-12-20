@@ -368,6 +368,7 @@ impl Editor {
 
     pub fn is_file_open(&self, path: &Path) -> bool {
         self.tabs.iter().any(|tab| tab.source_path() == Some(path))
+            || self.images.tabs.iter().any(|tab| tab.path == path)
             || self.stories.tabs.iter().any(|tab| tab.path == path)
     }
 

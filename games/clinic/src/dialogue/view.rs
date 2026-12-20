@@ -136,7 +136,7 @@ impl DialogueView {
         let frame = self
             .portraits
             .get(art.frame.as_deref().unwrap_or("dialogue/art/frame.png"));
-        let native = frame.map_or(egui::vec2(247.0, 395.0), TextureHandle::size_vec2);
+        let native = frame.map_or(egui::vec2(247.0, 395.0), TextureHandle::resolution_vec2);
         let [w, h] = art.frame_size;
         let size = if w > 0.0 && h > 0.0 {
             egui::vec2(w, h)
@@ -165,7 +165,7 @@ impl DialogueView {
             painter.image(
                 picture.id(),
                 image_rect,
-                centered_crop(picture.size_vec2(), image_rect.size()),
+                centered_crop(picture.resolution_vec2(), image_rect.size()),
                 tint_color(tint),
             );
             painter.rect_stroke(
@@ -211,7 +211,7 @@ impl DialogueView {
         let rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
             egui::Rect::from_min_max(point(x0, y0), point(x1, y1))
         };
-        egui::Area::new(egui::Id::new("dialogue_overlay"))
+        egui::Area::new(egui::Id::unique("dialogue_overlay"))
             .order(egui::Order::Foreground)
             .fade_in(false)
             .movable(false)
@@ -334,7 +334,7 @@ fn response_button(ui: &mut Ui, number: usize, text: &str, scale: f32) -> Respon
     );
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), galley.text())
+        egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), galley.text())
     });
     let painter = ui.painter();
     let highlight_alpha = if response.is_pointer_button_down_on() {
@@ -493,7 +493,7 @@ mod tests {
         ];
         let frame = |events| {
             let mut responses = Vec::new();
-            let output = context.run_ui(
+            let mut output = context.run_ui(
                 RawInput {
                     events,
                     ..Default::default()
@@ -507,6 +507,7 @@ mod tests {
                     });
                 },
             );
+            output.textures_delta.clear();
             let positions: Vec<_> = output
                 .shapes
                 .iter()
@@ -564,7 +565,7 @@ mod tests {
         let context = egui::Context::default();
         let mut frame = |events| {
             let mut actions = Vec::new();
-            let output = context.run_ui(
+            let mut output = context.run_ui(
                 RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -575,6 +576,7 @@ mod tests {
                 },
                 |ui| view.show(ui.ctx(), &state, &mut actions),
             );
+            output.textures_delta.clear();
             (output, actions)
         };
         frame(vec![]);

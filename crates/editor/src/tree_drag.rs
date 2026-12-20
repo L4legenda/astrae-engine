@@ -331,7 +331,7 @@ fn paint_card(ui: &Ui, point: Pos2, source: &Source, opacity: f32) {
     let rect = card_rect(ui, point);
     let painter = ui.ctx().layer_painter(LayerId::new(
         Order::Foreground,
-        egui::Id::new("tree_drag_card"),
+        egui::Id::unique("tree_drag_card"),
     ));
     painter.rect_filled(
         rect.translate(vec2(0., 3.)),

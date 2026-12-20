@@ -19,6 +19,10 @@ struct PostUniform {
     detail_rect: vec4<f32>,
     // xy = physical output size, z = opacity, w = samples per axis
     detail_output: vec4<f32>,
+    // xyz = world anchor, w = maximum radius (zero disables the effect)
+    reveal_sphere: vec4<f32>,
+    // xy = projected anchor, z = progress, w = aspect
+    reveal_screen: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> post: PostUniform;
@@ -328,7 +332,7 @@ fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     let uv = position.xy * post.size.zw;
     let texel = post.size.zw;
     let scene = textureSample(scene_tex, linear_sampler, uv);
-    let alpha = scene.a;
+    let alpha = select(scene.a, 1.0, post.reveal_sphere.w > 0.0);
     if alpha == 0.0 {
         return vec4<f32>(0.0);
     }
@@ -336,7 +340,12 @@ fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32
     if (post.camera.w > 0.5) {
         color = fxaa_color(uv, texel);
     }
-    return grade(color, alpha, uv, position.xy);
+    let graded = grade(color, alpha, uv, position.xy);
+    if (post.reveal_sphere.w > 0.0) {
+        let depth = textureLoad(depth_tex, vec2<i32>(position.xy), 0);
+        return vec4<f32>(reveal(graded.rgb, scene.a, uv, depth), 1.0);
+    }
+    return graded;
 }
 
 fn detail_fringe(uv: vec2<f32>, step: vec2<f32>) -> f32 {
@@ -398,7 +407,14 @@ fn fs_detail(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
                           post.detail_rect.xy + post.detail_rect.zw == post.detail_output.xy);
     let margin = min(near_edge, far_edge);
     let weight = smoothstep(0.0, 16.0, min(margin.x, margin.y)) * post.detail_output.z;
-    return grade(color, 1.0, screen_uv, position.xy) * (weight * coverage);
+    var graded = grade(color, 1.0, screen_uv, position.xy);
+    if (post.reveal_sphere.w > 0.0) {
+        // The detail texture is a padded crop. Sample its local depth but
+        // reconstruct against the full frame, including the feathered fringe.
+        let depth = textureLoad(depth_tex, vec2<i32>(p * post.detail_output.w), 0);
+        graded = vec4<f32>(reveal(graded.rgb, sample.a, screen_uv, depth), 1.0);
+    }
+    return graded * (weight * coverage);
 }
 
 fn grade(hdr: vec3<f32>, alpha: f32, uv: vec2<f32>, pixel: vec2<f32>) -> vec4<f32> {

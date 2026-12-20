@@ -69,10 +69,10 @@ impl Shot {
     }
     fn encode(&self, image: egui::ColorImage) -> Result<Encoded> {
         use std::io::Write;
-        let [w, h] = image.size;
+        let [w, h] = image.resolution();
         ensure!(w * h <= 8_388_608, "Слишком большой снимок");
         let mut png = Vec::new();
-        let bytes: &[u8] = bytemuck::cast_slice(&image.pixels);
+        let bytes: &[u8] = image.as_raw();
         image::codecs::png::PngEncoder::new_with_quality(
             &mut png,
             image::codecs::png::CompressionType::Fast,

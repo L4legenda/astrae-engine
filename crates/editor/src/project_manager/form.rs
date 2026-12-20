@@ -21,7 +21,7 @@ impl Form {
         } else {
             "Открыть проект"
         };
-        let id = egui::Id::new("project_manager_form");
+        let id = egui::Id::unique("project_manager_form");
         let now = ctx.input(|i| i.time);
         let elapsed = (now - *self.opened_at.get_or_insert(now)) as f32;
         let remaining = |duration: f32| (1. - elapsed / duration).clamp(0., 1.).powi(3);
@@ -227,7 +227,7 @@ impl Form {
                 }
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
-                        egui::WidgetType::RadioButton,
+                        egui::Role::RadioButton,
                         ui.is_enabled(),
                         self.starter == starter,
                         title,
@@ -264,7 +264,7 @@ impl Form {
         }
         check.widget_info(|| {
             egui::WidgetInfo::selected(
-                egui::WidgetType::Checkbox,
+                egui::Role::CheckBox,
                 ui.is_enabled(),
                 self.subfolder,
                 "Подпапка проекта",

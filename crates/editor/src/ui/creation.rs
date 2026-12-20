@@ -11,7 +11,7 @@ use crate::{
 use egui::{Align, Layout, RichText, Ui};
 
 pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, form: &mut Form) -> bool {
-    let id = egui::Id::new("create_resource");
+    let id = egui::Id::unique("create_resource");
     let width = (ctx.content_rect().width() * 0.9 - 46.).clamp(240., 430.);
     let modal = Modal::new(id, width)
         .margin(22)

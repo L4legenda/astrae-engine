@@ -50,7 +50,7 @@ pub fn paint_manager_ambience(ui: &Ui, rect: Rect, modal_open: bool) {
     });
     let target = [target[0], target[1], target[2], f32::from(modal_open)];
     let follow = 1. - (-dt * 5.).exp();
-    let id = ui.id().with("project_list_ambience");
+    let id = ui.scope_id().with("project_list_ambience");
     let cursor = ui.ctx().data_mut(|data| {
         let current = data.get_temp::<[f32; 4]>(id).unwrap_or([0.5, 0.4, 0., 0.]);
         let next = std::array::from_fn(|i| egui::lerp(current[i]..=target[i], follow));

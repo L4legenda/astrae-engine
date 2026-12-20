@@ -82,7 +82,7 @@ impl Music {
             );
             let body = area(notice, 34., 0., r.width() - 75., 34.);
             label(ui, body, error, 13., TEXT);
-            ui.interact(body, ui.id().with("music.error"), Sense::hover())
+            ui.interact(body, ui.scope_id().with("music.error"), Sense::hover())
                 .on_hover_text(error);
             if icon_button(
                 ui,
@@ -295,8 +295,12 @@ impl Music {
             if compact || width < 212. { 18. } else { 22. },
             TEXT,
         );
-        ui.interact(name, ui.id().with("music.track_title"), Sense::hover())
-            .on_hover_text(head_text);
+        ui.interact(
+            name,
+            ui.scope_id().with("music.track_title"),
+            Sense::hover(),
+        )
+        .on_hover_text(head_text);
         if empty {
             return;
         }
@@ -308,7 +312,7 @@ impl Music {
             13.,
             if build.is_some() { FOCUS } else { MUTED },
         );
-        ui.interact(sub, ui.id().with("music.metadata"), Sense::hover())
+        ui.interact(sub, ui.scope_id().with("music.metadata"), Sense::hover())
             .on_hover_text(description);
         if let Some(b) = &build {
             let line = field.bottom() - 1.;

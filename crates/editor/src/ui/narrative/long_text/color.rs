@@ -129,7 +129,7 @@ impl Picker {
                 };
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
+                        egui::Role::Button,
                         response.enabled(),
                         format!("#{}", hex(col)),
                     )
@@ -188,7 +188,7 @@ impl Picker {
                         12.,
                         MUTED,
                     );
-                    let id = ui.id().with(i);
+                    let id = ui.scope_id().with(i);
                     let (_, slot) = ui.allocate_space(vec2(if i == 6 { 144. } else { 58. }, 30.));
                     let text = &mut self.values[i];
                     let edit = widgets::field(ui, id, slot, text, "", 1., false);

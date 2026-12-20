@@ -14,7 +14,7 @@ use crate::{
 };
 
 pub(super) fn shading_buttons(ui: &mut Ui, view: &mut View, outer: Rect) {
-    egui::Area::new(egui::Id::new("shading"))
+    egui::Area::new(egui::Id::unique("shading"))
         .fixed_pos(shading_rect(outer).min)
         .movable(false)
         .show(ui.ctx(), |ui| {
@@ -255,7 +255,7 @@ pub(super) fn toolbar(
             );
             crate::mcp::inspect::response(ui, "scene.play", "button", &play);
             play.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, play.enabled(), label)
+                egui::WidgetInfo::labeled(egui::Role::Button, play.enabled(), label)
             });
             if play.on_hover_text("F5").clicked() {
                 let result = editor.toggle_play();

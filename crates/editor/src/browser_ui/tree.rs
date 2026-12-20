@@ -79,7 +79,7 @@ pub(super) fn folder_row(
     }
     let response = ui.interact(
         item,
-        ui.id().with(path),
+        ui.scope_id().with(path),
         if root {
             Sense::click()
         } else {
@@ -138,7 +138,7 @@ mod tests {
         let children = HashMap::from([(root.to_owned(), vec![PathBuf::from("models")])]);
         let context = egui::Context::default();
         crate::theme::style(&context);
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::checks::ui_frame(&context, egui::RawInput::default(), |ui| {
             for (path, depth) in folder_rows(&children, &browser.expanded) {
                 folder_row(
                     ui,

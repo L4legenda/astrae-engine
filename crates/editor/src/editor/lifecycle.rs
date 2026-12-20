@@ -34,6 +34,7 @@ impl Editor {
                 Dialog::Project(_)
                     | Dialog::ConfirmClose { .. }
                     | Dialog::Save { after: Some(_), .. }
+                    | Dialog::ImageCopy(_)
             )
         ) {
             return;
@@ -47,6 +48,12 @@ impl Editor {
             .active_tab()
             .filter(|tab| tab.dirty())
             .map(|tab| tab.id)
+            .or_else(|| {
+                self.images
+                    .current()
+                    .filter(|t| t.dirty() || t.saving())
+                    .map(|t| t.id)
+            })
             .or_else(|| {
                 self.stories
                     .current()
@@ -68,6 +75,13 @@ impl Editor {
                     .filter(|tab| Some(tab.id) != active && tab.dirty())
                     .map(|tab| tab.id),
             )
+            .chain(
+                self.images
+                    .tabs
+                    .iter()
+                    .filter(|t| Some(t.id) != active && (t.dirty() || t.saving()))
+                    .map(|t| t.id),
+            )
             .collect();
         self.advance_exit();
     }
@@ -82,6 +96,8 @@ impl Editor {
             CloseRequest::Tab(tab) => {
                 if let Some(index) = self.tab_index(tab) {
                     self.close(index);
+                } else if self.images.get(tab).is_some() {
+                    self.dismiss_image(tab);
                 } else {
                     self.stories.close(tab);
                 }
@@ -92,7 +108,23 @@ impl Editor {
 
     fn advance_exit(&mut self) {
         while let Some(tab) = self.exit_queue.pop_front() {
+            if let Some(image) = self.images.tabs.iter_mut().find(|t| t.id == tab) {
+                if image.saving() {
+                    image.after = Some(CloseRequest::Exit(tab));
+                    return;
+                }
+                if image.dirty() {
+                    self.activate_image(tab);
+                    self.dialog = Some(Dialog::ConfirmClose {
+                        request: CloseRequest::Exit(tab),
+                        focus: true,
+                        error: None,
+                    });
+                    return;
+                }
+            }
             if self.stories.get(tab).is_some_and(|tab| tab.dirty()) {
+                self.images.active = None;
                 self.stories.active = Some(tab);
                 self.dialog = Some(Dialog::ConfirmClose {
                     request: CloseRequest::Exit(tab),
@@ -124,7 +156,10 @@ impl Editor {
         });
         if self.tabs.is_empty() {
             self.active = 0;
-            if self.stories.active.is_none() {
+            if self.stories.active.is_none() && self.images.active.is_none() {
+                self.images.active = self.images.tabs.last().map(|t| t.id);
+            }
+            if self.stories.active.is_none() && self.images.active.is_none() {
                 self.stories.active = self.stories.tabs.last().map(|tab| tab.id);
             }
             self.dragged_model = None;

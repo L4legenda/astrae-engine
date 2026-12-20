@@ -55,7 +55,13 @@ impl Rig {
         }
     }
 
-    fn frame(&mut self, mut input: RawInput) -> FullOutput {
+    fn frame(&mut self, input: RawInput) -> FullOutput {
+        let mut out = self.render_frame(input);
+        out.textures_delta.clear();
+        out
+    }
+
+    fn render_frame(&mut self, mut input: RawInput) -> FullOutput {
         self.time += 1. / 30.;
         input.time = Some(self.time);
         input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, self.size));
@@ -91,8 +97,8 @@ impl Rig {
     fn key(&mut self, p: Pos2, key: Key, modifiers: Modifiers) {
         for pressed in [true, false] {
             self.frame(RawInput {
-                modifiers,
                 events: vec![
+                    Event::ModifiersChanged(modifiers),
                     Event::PointerMoved(p),
                     Event::Key {
                         key,
@@ -205,10 +211,7 @@ fn browser_drop_targets_the_actual_breadcrumb_and_keeps_the_search() {
     assert!(label(&hint, "Копировать в «Ассеты / models»").is_some());
     rig.frame(RawInput {
         events: vec![Event::PointerMoved(crumb)],
-        dropped_files: vec![egui::DroppedFile {
-            path: Some(source.clone()),
-            ..Default::default()
-        }],
+        dropped_files: vec![std::sync::Arc::new(TestDrop(source.clone()))],
         ..Default::default()
     });
     rig.editor.wait_for_imports();
@@ -409,9 +412,11 @@ fn browser_gpu_snapshots_at_native_and_high_dpi() {
             for id in free.drain(..) {
                 renderer.free_texture(&id);
             }
-            let out = rig.frame(Default::default());
+            let mut out = rig.render_frame(Default::default());
             for (id, delta) in &out.textures_delta.set {
-                renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+                for update in delta {
+                    renderer.update_texture(&gpu.device, &gpu.queue, *id, update);
+                }
             }
             let ready = match title {
                 "image" => out.shapes.iter().any(|s| {
@@ -424,7 +429,8 @@ fn browser_gpu_snapshots_at_native_and_high_dpi() {
                     && label(&out, "Главная сцена").is_some()
                     && label(&out, "Загрузка…").is_none(),
             };
-            free = out.textures_delta.free;
+            free = out.textures_delta.free.iter().copied().collect();
+            out.textures_delta.clear();
             jobs = rig.ctx.tessellate(out.shapes, out.pixels_per_point);
             if step >= 5 && ready {
                 settled = true;
@@ -501,4 +507,15 @@ fn browser_gpu_snapshots_at_native_and_high_dpi() {
     rig.editor.open("models/Знак.png".into()).unwrap();
     rig.editor.browser.visible = false;
     snapshot(&mut rig, "image");
+}
+
+#[derive(Debug)]
+struct TestDrop(std::path::PathBuf);
+impl egui::DroppedFile for TestDrop {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
 }

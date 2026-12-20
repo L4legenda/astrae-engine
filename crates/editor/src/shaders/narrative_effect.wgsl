@@ -7,7 +7,7 @@ fn rounded(p: vec2<f32>, half_size: vec2<f32>, radius: f32) -> f32 {
 @fragment
 fn fragment(in: Fullscreen) -> @location(0) vec4<f32> {
     let t=clamp(material.metrics.z,0.0,1.0);
-    let p=story_uv(in.uv)*material.metrics.xy-material.metrics.xy*0.5;
+    let p=local_uv(in.uv)*material.metrics.xy-material.metrics.xy*0.5;
     let half_size=max(material.metrics.xy*0.5-vec2<f32>(20.0),vec2<f32>(1.0));
     let radius=min(12.0*material.tint.w,min(half_size.x,half_size.y));
     if material.metrics.w<0.5 {

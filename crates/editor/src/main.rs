@@ -9,6 +9,7 @@ mod files;
 mod images;
 mod launch;
 mod mcp;
+mod model_preview;
 mod navigation;
 mod preview;
 mod project_manager;

@@ -5,6 +5,9 @@ use image::DynamicImage;
 use std::path::Path;
 
 pub fn decode(path: &Path, max: [u32; 2]) -> Result<ColorImage> {
+    if astrae_assets::images::is_document(path) {
+        return crate::editor::images::decode(path, max);
+    }
     let meta = path.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= 256 << 20,
@@ -66,7 +69,7 @@ pub fn decode(path: &Path, max: [u32; 2]) -> Result<ColorImage> {
             ),
         )
     };
-    pixels.source_size = size;
+    pixels = pixels.with_source_size(size);
     Ok(pixels)
 }
 

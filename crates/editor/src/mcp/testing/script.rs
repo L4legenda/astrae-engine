@@ -215,7 +215,7 @@ impl Script {
                     pos,
                     button,
                     pressed,
-                    modifiers: raw.modifiers,
+                    modifiers: Modifiers::NONE,
                 });
             }
             Ok(())
@@ -260,15 +260,16 @@ impl Script {
                     "Некорректная прокрутка"
                 );
                 raw.events.push(Event::MouseWheel {
+                    source: egui::MouseWheelSource::Trackpad,
                     unit: egui::MouseWheelUnit::Point,
                     delta: Vec2::from(*delta),
                     phase: egui::TouchPhase::Move,
-                    modifiers: raw.modifiers,
+                    modifiers: Modifiers::NONE,
                 });
             }
             Step::Key { key, down } => {
                 let (key, modifiers) = chord(key)?;
-                raw.modifiers = modifiers;
+                raw.events.push(Event::ModifiersChanged(modifiers));
                 for pressed in [true, false] {
                     if down.is_some_and(|d| d != pressed) {
                         continue;

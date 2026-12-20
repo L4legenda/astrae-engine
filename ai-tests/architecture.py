@@ -53,6 +53,11 @@ def verify():
             if name in seen:
                 continue
             seen.add(name)
+            # Vendored PhotoCraft is a separate workspace, like a registry dependency.
+            if name not in packages and name.startswith("photocraft-"):
+                continue
+            if name not in packages:
+                raise ValueError(f"Unexpected dependency outside the workspace: {name}")
             todo.extend(dep["name"] for dep in packages[name]["dependencies"]
                         if dep.get("path") and dep["kind"] != "dev")
         return seen - {start}
@@ -70,6 +75,8 @@ def verify():
             raise ValueError(f"{name} pulls in optional dependencies {attached}")
     if "astrae-render" in closure("astrae-dialogue"):
         raise ValueError("Dialogue playback must work without a renderer")
+    if "astrae-paint" in runtime or any(dep.startswith("photocraft-") for dep in runtime):
+        raise ValueError("The player must not load the image editor")
     bridge = {"astrae-editor-protocol", "astrae-editor-ipc"}
     for name in ("astrae", "astrae-ecs", "astrae-render", "astrae-assets", "astrae-dialogue"):
         if attached := closure(name) & bridge:

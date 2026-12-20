@@ -40,7 +40,7 @@ impl Gpu {
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: surface,
-                force_fallback_adapter: false,
+                ..Default::default()
             })
             .await
             .context("selecting a graphics adapter")?;

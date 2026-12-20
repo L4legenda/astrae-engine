@@ -55,6 +55,7 @@ pub struct Sidebar {
     height_grab: Option<f32>,
     tree_collapsed: bool,
     tree_offset: f32,
+    tree_scroll_pending: bool,
     tree_drag: TreeDrag,
     tree_key: Option<(u64, u64, u64)>,
     tree_rows: Vec<TreeRow>,
@@ -84,7 +85,7 @@ impl Sidebar {
             .resizable(false)
             .exact_size(width)
             .show_separator_line(false)
-            .show_inside(ui, |ui| self.panel(ui, editor, view, widths));
+            .show(ui, |ui| self.panel(ui, editor, view, widths));
     }
 
     fn panel(
@@ -170,7 +171,7 @@ impl Sidebar {
         );
         let add = Rect::from_center_size(pos2(rect.right() - 36., rect.center().y), vec2(46., 29.));
         let toggle = Rect::from_min_max(rect.min + vec2(13., 0.), add.left_bottom());
-        let response = ui.interact(toggle, ui.id().with("toggle_tree"), Sense::click());
+        let response = ui.interact(toggle, ui.scope_id().with("toggle_tree"), Sense::click());
         row_surface(ui, &response, 4., None, false);
         crate::mcp::inspect::response(ui, "tree.toggle", "button", &response);
         button_info(&response, "Дерево сцены");
@@ -201,7 +202,7 @@ impl Sidebar {
         if editor.active_scene().is_none() {
             return toggle;
         }
-        let response = ui.interact(add, ui.id().with("scene_add"), Sense::click());
+        let response = ui.interact(add, ui.scope_id().with("scene_add"), Sense::click());
         row_surface(ui, &response, 5., None, false);
         icon::paint(ui, Icon::Plus, TEXT, add.center() - vec2(7.5, 0.), 15.);
         icon::paint(ui, Icon::Down, TEXT, add.center() + vec2(9.5, 0.), 11.);
@@ -301,6 +302,8 @@ impl Sidebar {
                 .tree_offset
                 .clamp((top + ROW - content.height()).clamp(0., top), top);
             scroll = scroll.vertical_scroll_offset(offset);
+        } else if self.tree_scroll_pending {
+            scroll = scroll.vertical_scroll_offset(self.tree_offset);
         }
         let output = scroll.show_rows(&mut tree, ROW, rows.len() + 2, |ui, range| {
             for index in range {
@@ -324,11 +327,10 @@ impl Sidebar {
             frame.start,
             enabled && !egui::Popup::is_any_open(ui.ctx()),
         );
-        let mut state = output.state;
         let max_scroll = (output.content_size.y - output.inner_rect.height()).max(0.);
-        state.offset.y = (state.offset.y + update.scroll).clamp(0., max_scroll);
-        self.tree_offset = state.offset.y;
-        state.store(ui.ctx(), output.id);
+        let offset = output.state.clamped_offset().y;
+        self.tree_offset = (offset + update.scroll).clamp(0., max_scroll);
+        self.tree_scroll_pending = self.tree_offset != offset;
 
         if let Some((source, drop)) = update.drop {
             match tree_order::place(tab, source, drop) {
@@ -424,8 +426,9 @@ impl Sidebar {
             self.search_open = !self.search_open;
             self.query.clear();
             if self.search_open {
-                ui.ctx()
-                    .memory_mut(|memory| memory.request_focus(ui.id().with("property_query")));
+                ui.ctx().memory_mut(|memory| {
+                    memory.request_focus(ui.scope_id().with("property_query"))
+                });
             }
         }
         if self.search_open {
@@ -436,7 +439,7 @@ impl Sidebar {
                 search,
                 &mut self.query,
                 "Поиск свойств",
-                ui.id().with("property_query"),
+                ui.scope_id().with("property_query"),
                 SearchStyle::Compact,
             );
         }

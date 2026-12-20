@@ -17,7 +17,7 @@ fn fragment(in: Fullscreen) -> @location(0) vec4<f32> {
     let close = material.metrics.w > 0.5;
     let z = material.tint.w;
     let size = material.metrics.xy / z;
-    let p = (story_uv(in.uv) - 0.5) * material.target_info.yz / z;
+    let p = (local_uv(in.uv) - 0.5) * material.target_info.yz / z;
     let extent = 0.5 * size;
     let band = clamp(material.motion.xy / z - extent.y, vec2<f32>(-extent.y), vec2<f32>(extent.y));
     let y = p.y - clamp(p.y, band.x, band.y);

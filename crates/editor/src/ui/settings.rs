@@ -3,8 +3,8 @@ mod controls;
 mod pages;
 
 use egui::{
-    Align, Align2, FontId, Id, Key, Layout, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui,
-    WidgetInfo, WidgetType, vec2,
+    Align, Align2, FontId, Id, Key, Layout, Modifiers, Rect, Role, Sense, Stroke, StrokeKind, Ui,
+    WidgetInfo, vec2,
 };
 
 use crate::{
@@ -49,8 +49,8 @@ pub(super) fn toolbar_button(ui: &mut Ui, row: Rect, editor: &mut Editor, story:
     if blocked {
         bar.disable();
     }
-    let response = bar.interact(r, bar.id().with("open"), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), TITLE));
+    let response = bar.interact(r, bar.scope_id().with("open"), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, response.enabled(), TITLE));
     let p = bar.painter();
     p.rect_filled(r, 7., CHROME);
     Surface::new(7.)
@@ -123,10 +123,8 @@ fn sections(ui: &mut Ui, r: Rect, draft: &mut ProjectDialog, compact: bool) {
         };
         let slot = Rect::from_min_size(inner.min + offset, vec2(w, 36.));
         let selected = draft.section == section;
-        let resp = ui.interact(slot, ui.id().with(("settings", key)), Sense::click());
-        resp.widget_info(|| {
-            WidgetInfo::selected(WidgetType::SelectableLabel, resp.enabled(), selected, name)
-        });
+        let resp = ui.interact(slot, ui.scope_id().with(("settings", key)), Sense::click());
+        resp.widget_info(|| WidgetInfo::selected(Role::Button, resp.enabled(), selected, name));
         inspect::response(ui, format_args!("modal.settings.{key}"), "tab", &resp);
         Surface::new(7.)
             .selected(selected)
@@ -229,7 +227,7 @@ fn footer(ui: &mut Ui, r: Rect, draft: &mut ProjectDialog) -> (bool, bool) {
     if message.is_positive() {
         let response = footer.interact(
             message,
-            footer.id().with("message"),
+            footer.scope_id().with("message"),
             if issue.is_some() {
                 Sense::click()
             } else {
@@ -280,7 +278,7 @@ pub(super) fn show(
     let space = ctx.content_rect().size() - vec2(24., 24.);
     let size = vec2(space.x.clamp(310., 748.), space.y.clamp(268., 484.));
     let compact = size.x < 622.;
-    let modal = Modal::new(Id::new("project-settings"), size.x)
+    let modal = Modal::new(Id::unique("project-settings"), size.x)
         .margin(0)
         .spacing(0.)
         .backdrop_alpha(158)

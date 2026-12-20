@@ -144,13 +144,6 @@ pub fn is_model(path: &Path) -> bool {
     ModelFormat::of_path(path).is_some()
 }
 
-/// Bevy-compatible, self-contained image planes are only visible in the editor.
-pub const IMAGE_REFERENCES: &str = ".bevy-editor/image-references";
-
-pub fn is_image_reference(path: &Path) -> bool {
-    path.starts_with(IMAGE_REFERENCES) && is_glb(path)
-}
-
 pub fn is_dialogue(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("dialog"))
@@ -163,10 +156,18 @@ pub fn is_narrative(path: &Path) -> bool {
     is_dialogue(path) || is_character(path)
 }
 
+/// Portable editor-only image planes. Separate from the disposable editor cache.
+pub const IMAGE_REFERENCES: &str = ".astrae-references";
+
+pub fn is_image_reference(path: &Path) -> bool {
+    (path.starts_with(IMAGE_REFERENCES) || path.starts_with(".bevy-editor/image-references"))
+        && is_glb(path)
+}
+
 /// Image formats the editor can preview.
 pub fn is_image(path: &Path) -> bool {
     [
-        "png", "jpeg", "jpg", "webp", "gif", "tga", "bmp", "ico", "svg",
+        "png", "jpeg", "jpg", "webp", "gif", "tga", "bmp", "ico", "svg", "pastrae",
     ]
     .into_iter()
     .any(|ext| has_extension(path, ext))

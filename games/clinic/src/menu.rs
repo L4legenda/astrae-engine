@@ -28,11 +28,11 @@ pub fn show(
     let screen = ctx.content_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
-        egui::Id::new("main_menu_background"),
+        egui::Id::unique("main_menu_background"),
     ));
     painter.rect_filled(screen, 0.0, Color32::BLACK);
     let panel_width = 320.0f32.min(screen.width() * 0.9);
-    egui::Area::new(egui::Id::new("main_menu"))
+    egui::Area::new(egui::Id::unique("main_menu"))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .movable(false)

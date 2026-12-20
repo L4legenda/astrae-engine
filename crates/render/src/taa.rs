@@ -178,7 +178,10 @@ impl TemporalAa {
             previous_view_projection: previous
                 .map_or(Mat4::IDENTITY, |last| last.camera)
                 .to_cols_array_2d(),
-            current_eye: frame.camera_position.extend(0.0).to_array(),
+            current_eye: frame
+                .camera_position
+                .extend(f32::from(frame.reveal().is_some()))
+                .to_array(),
             previous_eye: previous
                 .map_or(Vec3::ZERO, |last| last.eye)
                 .extend(0.0)

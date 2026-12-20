@@ -4,6 +4,7 @@ use egui::{Pos2, Rect};
 use glam::Vec3;
 
 mod camera;
+pub(crate) mod image_reference;
 mod interaction;
 mod placement;
 
@@ -300,7 +301,8 @@ mod tests {
         let scene = crate::preview::PreviewScene::default();
         let ctx = egui::Context::default();
         let draw = |view: &mut View, editor: &mut Editor| {
-            let _ = ctx.run_ui(
+            crate::checks::ui_frame(
+                &ctx,
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800., 600.))),
                     ..Default::default()
@@ -376,7 +378,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run_ui(input, |ui| {
+            crate::checks::ui_frame(&ctx, input, |ui| {
                 view.show(
                     ui,
                     &mut editor,

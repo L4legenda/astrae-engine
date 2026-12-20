@@ -133,7 +133,11 @@ impl Timeline<'_> {
                     13.,
                     if drawing { c } else { TEXT },
                 );
-                let tip = ui.interact(name, ui.id().with(("music.lane", index)), Sense::hover());
+                let tip = ui.interact(
+                    name,
+                    ui.scope_id().with(("music.lane", index)),
+                    Sense::hover(),
+                );
                 inspect::response(ui, format!("music.lane.{index}"), "track", &tip);
                 if let (Some(score), Some(track)) = (self.score, track) {
                     tip.on_hover_text(format!(

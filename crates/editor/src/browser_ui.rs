@@ -259,6 +259,9 @@ enum Action {
     Reveal(PathBuf),
     Relink(String, PathBuf),
     Open(PathBuf),
+    EditPicture(PathBuf),
+    NewPicture(PathBuf),
+    Build,
     Drag(PathBuf),
     Move(PathBuf),
     DropIn(PathBuf, PathBuf),
@@ -307,6 +310,15 @@ impl Action {
             }
             Self::Reveal(path) => {
                 let result = crate::project_manager::reveal_asset(&editor.root, &path);
+                editor.report(result);
+            }
+            Self::NewPicture(folder) => editor.new_picture(folder),
+            Self::Build => {
+                let result = editor.build_images(None);
+                editor.report(result);
+            }
+            Self::EditPicture(path) => {
+                let result = editor.open_image(path, true);
                 editor.report(result);
             }
             Self::Open(path) => {
@@ -365,7 +377,7 @@ struct DropHint {
 }
 
 fn hint_id() -> egui::Id {
-    egui::Id::new("astrae_asset_drop")
+    egui::Id::unique("astrae_asset_drop")
 }
 
 fn drop_hint(ctx: &egui::Context, folder: &Path, copy: bool, reason: Option<&'static str>) {
@@ -454,7 +466,7 @@ fn external_drop(
         if !input.raw.dropped_files.is_empty() {
             let paths = std::mem::take(&mut input.raw.dropped_files)
                 .into_iter()
-                .filter_map(|file| file.path)
+                .map(|file| file.path().to_owned())
                 .collect();
             *action = Some(Action::ImportFiles(folder.to_owned(), paths));
             return true;
@@ -490,6 +502,16 @@ fn folder_drop(response: &egui::Response, folder: &Path, action: &mut Option<Act
 
 #[cfg(test)]
 mod drag_tests {
+    #[derive(Debug)]
+    struct DropPath(PathBuf);
+    impl egui::DroppedFile for DropPath {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
     use super::*;
 
     #[test]
@@ -513,21 +535,22 @@ mod drag_tests {
         editor.browser.query = "hidden".into();
         let ctx = egui::Context::default();
         let mut drawer = Drawer::default();
-        let _ = ctx.run_ui(
+        ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 400.))),
                 events: vec![egui::Event::PointerMoved(pos2(820., 310.))],
                 dropped_files: [source.clone(), model.clone()]
                     .into_iter()
-                    .map(|path| egui::DroppedFile {
-                        path: Some(path),
-                        ..Default::default()
+                    .map(|path| {
+                        std::sync::Arc::new(DropPath(path))
+                            as std::sync::Arc<dyn egui::DroppedFile + Send + Sync>
                     })
                     .collect(),
                 ..Default::default()
             },
             |ui| drawer.show(ui, &mut editor, &View::default()),
-        );
+        )
+        .drop_without_applying_deltas();
         editor.wait_for_imports();
         assert_eq!(std::fs::read(&source).unwrap(), b"new");
         assert_eq!(std::fs::read(folder.join("test.txt")).unwrap(), b"existing");
@@ -570,25 +593,26 @@ mod drag_tests {
         let mut editor = Editor::new(project.path(), PathBuf::new()).unwrap();
         let ctx = egui::Context::default();
         let mut action = None;
-        let _ = ctx.run_ui(
+        ctx.run_ui(
             egui::RawInput {
                 events: vec![egui::Event::PointerMoved(pos2(35., 22.))],
                 dropped_files: [source, root.clone()]
                     .into_iter()
-                    .map(|path| egui::DroppedFile {
-                        path: Some(path),
-                        ..Default::default()
+                    .map(|path| {
+                        std::sync::Arc::new(DropPath(path))
+                            as std::sync::Arc<dyn egui::DroppedFile + Send + Sync>
                     })
                     .collect(),
                 ..Default::default()
             },
             |ui| {
                 let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(100., 50.));
-                let response = ui.interact(rect, ui.id().with("folder"), Sense::click());
+                let response = ui.interact(rect, ui.scope_id().with("folder"), Sense::click());
                 folder_drop(&response, Path::new("Art"), &mut action);
                 external_drop(ui.ctx(), rect, Path::new(""), &mut action);
             },
-        );
+        )
+        .drop_without_applying_deltas();
         action.unwrap().apply(&mut editor, &View::default());
         editor.wait_for_imports();
         assert!(!root.join("notes.txt").exists());
@@ -618,7 +642,8 @@ mod drag_tests {
                     modifiers: egui::Modifiers::NONE,
                 },
             ];
-            let _ = ctx.run_ui(
+            crate::checks::ui_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 240.))),
                     events,
@@ -627,7 +652,7 @@ mod drag_tests {
                 |ui| {
                     let response = ui.interact(
                         Rect::from_min_size(egui::Pos2::ZERO, vec2(112., 48.)),
-                        ui.id().with("folder"),
+                        ui.scope_id().with("folder"),
                         Sense::click(),
                     );
                     folder_drop(&response, Path::new("Archive"), action);
@@ -704,6 +729,11 @@ fn file_shortcuts(ctx: &egui::Context, editor: &mut Editor, hovered: Option<Path
 }
 
 impl Drawer {
+    #[cfg(test)]
+    pub(crate) fn preview_finished(&self, path: &Path) -> bool {
+        self.thumbnails.dimensions(path).is_some() || self.thumbnails.failed(path)
+    }
+
     pub fn suspend_thumbnails(&mut self) {
         self.thumbnails.suspend();
     }
@@ -832,7 +862,7 @@ impl Drawer {
             filter,
             &mut editor.browser.query,
             "Поиск файлов и папок…",
-            ui.id().with("asset_search"),
+            ui.scope_id().with("asset_search"),
             SearchStyle::Compact,
         );
 
@@ -904,7 +934,11 @@ impl Drawer {
                 Layout::top_down(Align::Min),
             );
             grid.spacing_mut().item_spacing = Vec2::splat(GAP);
-            let background = grid.interact(grid_rect, grid.id().with("empty_area"), Sense::click());
+            let background = grid.interact(
+                grid_rect,
+                grid.scope_id().with("empty_area"),
+                Sense::click(),
+            );
             menu(&background, &path, None, &mut action);
             let columns = ((grid_rect.width() + GAP) / (CARD + GAP)).floor().max(1.) as usize;
             // A short drawer should still show one complete row and its labels.
@@ -1015,7 +1049,7 @@ impl Drawer {
             });
             let info = editor.imports.progress.clone().unwrap_or_else(|| {
                 detail.map_or_else(
-                    || "Перетащите модель в сцену · ПКМ — создать папку".to_owned(),
+                    || "Перетащите модели и изображения сюда · ПКМ — создать папку".to_owned(),
                     |entry| {
                         format!(
                             "{}    {}",
@@ -1163,6 +1197,18 @@ fn menu(
                     {
                         *action = Some(Action::Convert(path.to_owned()));
                     }
+                    if !directory
+                        && crate::editor::images::editable(path)
+                        && asset_menu_item(
+                            ui,
+                            "edit_image",
+                            Icon::Pencil,
+                            "Редактировать изображение",
+                            "",
+                        )
+                    {
+                        *action = Some(Action::EditPicture(path.into()));
+                    }
                     if asset_menu_item(ui, "rename", Icon::Pencil, "Переименовать…", "F2")
                     {
                         *action = Some(Action::Move(path.to_owned()));
@@ -1208,6 +1254,18 @@ fn menu(
                         *action = Some(Action::Create(folder.to_owned(), kind));
                     }
                 }
+                if asset_menu_item(
+                    ui,
+                    "picture",
+                    Icon::Picture,
+                    "Создать документ Pastrae…",
+                    "",
+                ) {
+                    *action = Some(Action::NewPicture(folder.to_owned()));
+                }
+                if asset_menu_item(ui, "build", Icon::Box, "Собрать ресурсы", "") {
+                    *action = Some(Action::Build);
+                }
             });
     });
 }
@@ -1221,7 +1279,7 @@ fn filename(path: &Path) -> std::borrow::Cow<'_, str> {
     path.file_name().unwrap_or_default().to_string_lossy()
 }
 
-fn file_size(bytes: u64) -> String {
+pub(crate) fn file_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} Б")
     } else if bytes < 1024 * 1024 {
@@ -1229,4 +1287,16 @@ fn file_size(bytes: u64) -> String {
     } else {
         format!("{:.1} МБ", bytes as f64 / (1024. * 1024.))
     }
+}
+
+pub(crate) fn images_in_view(browser: &Browser) -> Vec<PathBuf> {
+    let mut listing = Listing::default();
+    listing.update(browser);
+    listing
+        .entries
+        .into_iter()
+        .map(|i| &browser.entries[i])
+        .filter(|entry| !entry.directory && astrae_assets::files::is_image(&entry.path))
+        .map(|entry| entry.path.clone())
+        .collect()
 }

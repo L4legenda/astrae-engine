@@ -240,7 +240,7 @@ impl Music {
             && !self.busy()
         {
             self.show_list = true;
-            ctx.memory_mut(|m| m.request_focus(widgets::SEARCH.into()));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(widgets::SEARCH)));
         } else if self.form.is_none()
             && !self.busy()
             && !ctx.egui_wants_keyboard_input()

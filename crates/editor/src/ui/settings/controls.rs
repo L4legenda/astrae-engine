@@ -10,8 +10,8 @@ use crate::{
     theme::{ACTIVE, CHROME, EDGE, FOCUS, GOLD, Icon, MUTED, TEXT, WELL},
 };
 use egui::{
-    Align2, Color32, FontId, Id, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui,
-    WidgetInfo, WidgetType, vec2,
+    Align2, Color32, FontId, Id, Rect, Response, RichText, Role, Sense, Stroke, StrokeKind, Ui,
+    WidgetInfo, vec2,
 };
 use std::ops::RangeInclusive;
 
@@ -26,7 +26,7 @@ pub(super) fn hint(ui: &mut Ui, label: &str) {
 pub(super) fn input(ui: &mut Ui, key: &str, label: &str, value: &mut String, placeholder: &str) {
     let caption = caption(ui, label);
     let field = ui
-        .add(TextInput::new(value, placeholder).id(ui.id().with(key)))
+        .add(TextInput::new(value, placeholder).id(ui.scope_id().with(key)))
         .labelled_by(caption.id);
     focus::ring(ui, &field);
     inspect::response(ui, format_args!("modal.settings.{key}"), "input", &field);
@@ -90,7 +90,7 @@ pub(super) fn path(ui: &mut Ui, key: &str, title: &str, path: &std::path::Path) 
     };
     let body = Rect::from_min_max(r.min + vec2(36., 0.), r.max - vec2(45., 0.));
     if paint_path(ui, body, &value, TEXT) {
-        ui.interact(body, ui.id().with(("path", key)), Sense::hover())
+        ui.interact(body, ui.scope_id().with(("path", key)), Sense::hover())
             .on_hover_text(value.as_ref());
     }
     let copy = Button::flat_icon(Icon::Copy, "Скопировать путь")
@@ -112,9 +112,8 @@ pub(super) fn toggle(ui: &mut Ui, key: &str, label: &str, value: &mut bool) {
         *value = !*value;
         response.mark_changed();
     }
-    response.widget_info(|| {
-        WidgetInfo::selected(WidgetType::Checkbox, response.enabled(), *value, label)
-    });
+    response
+        .widget_info(|| WidgetInfo::selected(Role::CheckBox, response.enabled(), *value, label));
     inspect::response(
         ui,
         format_args!("modal.settings.{key}"),
@@ -160,13 +159,13 @@ pub(super) fn segments<T: PartialEq + Copy>(
             .all(|(_, name, _)| text::size(ui, name, 13.).x + 35. <= w);
     for (i, &(option, name, glyph)) in choices.iter().enumerate() {
         let part = Rect::from_min_size(r.min + vec2(2. + w * i as f32, 2.), vec2(w, 32.));
-        let resp = ui.interact(part, ui.id().with((key, i)), Sense::click());
+        let resp = ui.interact(part, ui.scope_id().with((key, i)), Sense::click());
         if resp.clicked() {
             *value = option;
         }
         let selected = *value == option;
         resp.widget_info(|| {
-            WidgetInfo::selected(WidgetType::RadioButton, resp.enabled(), selected, name)
+            WidgetInfo::selected(Role::RadioButton, resp.enabled(), selected, name)
         });
         inspect::response(
             ui,
@@ -229,8 +228,8 @@ pub(super) fn field_button(
     label: &str,
     icon_: Icon,
 ) -> Response {
-    let response = ui.interact(slot, ui.id().with(key), Sense::click());
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::ComboBox, response.enabled(), label));
+    let response = ui.interact(slot, ui.scope_id().with(key), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, response.enabled(), label));
     inspect::response(
         ui,
         format_args!("modal.settings.{key}"),
@@ -262,9 +261,7 @@ pub(super) fn field_button(
 pub(super) fn item(ui: &mut Ui, key: Id, name: &str, selected: bool, idx: usize) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
     let resp = ui.interact(r, key, Sense::click());
-    resp.widget_info(|| {
-        WidgetInfo::selected(WidgetType::SelectableLabel, resp.enabled(), selected, name)
-    });
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, resp.enabled(), selected, name));
     inspect::response(
         ui,
         format_args!("modal.settings.scene.{idx}"),

@@ -143,7 +143,6 @@ impl Node {
     pub fn load_mesh(&self, root: &Path, assets: &mut Assets) -> Result<Option<MeshId>> {
         self.mesh
             .as_ref()
-            .filter(|path| !crate::files::is_image_reference(path))
             .map(|path| {
                 let path = resolve_asset_ref(root, path, self.mesh_uid.as_deref())?;
                 assets.load_scene_mesh(&path)
@@ -452,7 +451,12 @@ impl Document {
         let mut objects = Vec::new();
         for node in &self.nodes {
             let (matrix, visible) = poses[&node.id];
-            if !visible {
+            if !visible
+                || node
+                    .mesh
+                    .as_deref()
+                    .is_some_and(crate::files::is_image_reference)
+            {
                 continue;
             }
             let Some(mesh) = node.load_mesh(root, assets)? else {
