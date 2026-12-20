@@ -1,6 +1,6 @@
 use astrae_assets::lighting::LightKind;
 use egui::{
-    Frame, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2,
+    Frame, Rect, Sense, Stroke, Ui, Vec2, pos2,
     scroll_area::{ScrollBarVisibility, ScrollSource},
     vec2,
 };
@@ -40,7 +40,7 @@ mod inspector;
 mod outliner;
 mod splitter;
 
-use inspector::{edit_properties, inspector_identity};
+use inspector::{has_materials, inspector_identity, show_properties};
 use outliner::{
     TreeFrame, TreeRow, add_choice, button_info, icon_button, node_row, row_surface, special_row,
     unfold_ancestors, visible_rows,
@@ -61,10 +61,40 @@ pub struct Sidebar {
     tree_rows: Vec<TreeRow>,
     active_gradient: Option<egui::TextureHandle>,
     search_open: bool,
+    inspector_page: usize,
+    textures: crate::thumbnails::Thumbnails,
+    library: astrae_assets::materials::MaterialLibrary,
+    material_key: Option<(u64, u64, u64)>,
+    sources: Vec<astrae_assets::materials::Material3d>,
     query: String,
 }
 
 impl Sidebar {
+    pub fn sync_materials(&mut self, editor: &Editor, scene: &crate::preview::PreviewScene) {
+        let node = editor.active_tab().and_then(|tab| {
+            let id = if tab.is_model {
+                tab.document.nodes.first()?.id
+            } else {
+                tab.selected_node()?
+            };
+            Some((tab, id))
+        });
+        let key = node.map(|(tab, id)| (tab.id, id, scene.revision));
+        if key != self.material_key {
+            self.material_key = key;
+            self.library.clear();
+            self.sources = node.map_or_else(Vec::new, |(tab, id)| {
+                let color = tab
+                    .document
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map_or([1.; 3], |n| n.color);
+                scene.material_sources(id, color)
+            });
+        }
+    }
+
     pub fn dragging_node(&self) -> bool {
         self.tree_drag.dragging()
     }
@@ -129,8 +159,11 @@ impl Sidebar {
             .is_some_and(|tab| tab.is_model || tab.selection.active() == Some(Target::Environment));
         let default_height = if wide_inspector {
             (body.height() * 0.65).clamp(280., 520.)
+        } else if editor.active_tab().is_some_and(has_materials) {
+            // Keep the tabs under the pointer while changing pages.
+            (body.height() * 0.70).clamp(376., 714.)
         } else {
-            300.
+            (body.height() * 0.58).clamp(310., 520.)
         };
         let inspector_height = if collapsed {
             available
@@ -358,7 +391,15 @@ impl Sidebar {
             self.search_open = false;
             self.query.clear();
         }
-        let header_height: f32 = if self.search_open { 82. } else { 47. };
+        let materials = editor.active_tab().is_some_and(has_materials);
+        if self.search_open
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.search_open = false;
+            self.query.clear();
+        }
+        let header_height: f32 =
+            47. + if self.search_open { 35. } else { 0. } + if materials { 36. } else { 0. };
         let header = Rect::from_min_size(
             rect.min,
             vec2(rect.width(), header_height.min(rect.height())),
@@ -379,8 +420,34 @@ impl Sidebar {
         icon::paint(ui, glyph, FOCUS, badge.center(), 16.);
         let search_button =
             Rect::from_min_size(identity.right_top() - vec2(29., 0.), vec2(29., 30.));
+        let expand_button = search_button.translate(vec2(-30., 0.));
+        if can_search
+            && icon_button(
+                ui,
+                expand_button,
+                "expand-inspector",
+                if self.tree_collapsed {
+                    Icon::Minimize
+                } else {
+                    Icon::Maximize
+                },
+                MUTED,
+                if self.tree_collapsed {
+                    "Вернуть дерево сцены"
+                } else {
+                    "Развернуть инспектор"
+                },
+            )
+            .clicked()
+        {
+            self.tree_collapsed = !self.tree_collapsed;
+        }
+        if can_search {
+            crate::mcp::inspect::target(ui, "inspector.expand", "button", expand_button);
+            crate::mcp::inspect::target(ui, "inspector.search", "button", search_button);
+        }
         let title_right = if can_search {
-            search_button.left() - 4.
+            expand_button.left() - 4.
         } else {
             identity.right()
         };
@@ -412,29 +479,54 @@ impl Sidebar {
             MUTED,
             TextWrap::SingleLine,
         );
-        if can_search
+        let keyboard_search = can_search
+            && !editor.browser.visible
+            && editor.dialog.is_none()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && !ui.ctx().text_edit_focused()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+        let toggle_search = can_search
             && icon_button(
                 ui,
                 search_button,
                 "property_search",
                 Icon::Search,
                 TEXT,
-                "Найти свойство",
+                "Найти свойство · Ctrl+F / ⌘F",
             )
-            .clicked()
-        {
+            .clicked();
+        if toggle_search {
             self.search_open = !self.search_open;
             self.query.clear();
-            if self.search_open {
-                ui.ctx().memory_mut(|memory| {
-                    memory.request_focus(ui.scope_id().with("property_query"))
-                });
+        }
+        self.search_open |= keyboard_search;
+        if materials {
+            let rect =
+                Rect::from_min_size(header.min + vec2(9., 45.), vec2(header.width() - 18., 31.));
+            let old = self.inspector_page;
+            inspector::controls::segments(
+                &mut region_ui::top_down(ui, "property_tabs", rect),
+                [("Объект", Icon::Box), ("Материал", Icon::Material)],
+                &mut self.inspector_page,
+            );
+            if old != self.inspector_page {
+                self.query.clear();
+                if self.inspector_page == 1
+                    && matches!(
+                        view.shading,
+                        astrae_render::EditorShading::Wire | astrae_render::EditorShading::Solid
+                    )
+                {
+                    view.shading = astrae_render::EditorShading::Material;
+                }
             }
         }
         if self.search_open {
-            let search =
-                Rect::from_min_size(header.min + vec2(10., 45.), vec2(header.width() - 20., 28.));
-            input::search(
+            let search = Rect::from_min_size(
+                header.min + vec2(10., if materials { 81. } else { 45. }),
+                vec2(header.width() - 20., 28.),
+            );
+            let result = input::search(
                 ui,
                 search,
                 &mut self.query,
@@ -442,22 +534,63 @@ impl Sidebar {
                 ui.scope_id().with("property_query"),
                 SearchStyle::Compact,
             );
+            // TextEdit drops focus on outside clicks, including the button
+            // that opened the field. Give it focus after its interaction.
+            if toggle_search || keyboard_search {
+                result.response.request_focus();
+            }
+            crate::mcp::inspect::response(ui, "inspector.query", "text", &result.response);
         }
         let fields = Rect::from_min_max(header.left_bottom(), rect.max).shrink2(vec2(8., 6.));
         if let Some(tab) = editor.active_tab()
             && tab.is_model
         {
-            if let Some(path) = tab.path.as_ref() {
-                region_ui::top_down(ui, "model_properties", fields)
-                    .label(RichText::new(path.display().to_string()).color(MUTED));
+            let mut model = region_ui::top_down(ui, "model_properties", fields);
+            let mut open = false;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(&mut model, |ui| {
+                    open = inspector::model_preview(ui, tab, &self.sources);
+                });
+            if open {
+                let result = editor.scene_from_model_preview();
+                if result.is_ok() {
+                    self.inspector_page = 1;
+                    view.shading = astrae_render::EditorShading::Material;
+                }
+                editor.report(result);
             }
             return;
         }
         if editor.active_scene().is_some() && fields.is_positive() {
+            let material_page = materials && self.inspector_page == 1;
+            let scroll_key = (
+                editor.tab().id,
+                editor.tab().selection.active(),
+                material_page,
+                !self.query.is_empty(),
+            );
+            let mut content = region_ui::top_down(ui, "inspector", fields);
+            content.spacing_mut().scroll = egui::style::ScrollStyle::thin();
             egui::ScrollArea::vertical()
-                .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-                .scroll_source(ScrollSource::MOUSE_WHEEL)
-                .show(&mut region_ui::top_down(ui, "inspector", fields), |ui| {
+                .id_salt(scroll_key)
+                .scroll_bar_visibility(ScrollBarVisibility::VisibleWhenNeeded)
+                .scroll_source(ScrollSource::default())
+                .auto_shrink([false, false])
+                .show(&mut content, |ui| {
+                    ui.spacing_mut().item_spacing.y = 5.;
+                    if material_page
+                        && self.query.is_empty()
+                        && !matches!(
+                            view.shading,
+                            astrae_render::EditorShading::Material
+                                | astrae_render::EditorShading::Lit
+                        )
+                        && inspector::controls::action(ui, "Предпросмотр материала", Icon::Material)
+                            .clicked()
+                    {
+                        view.shading = astrae_render::EditorShading::Material;
+                    }
                     if editor.dialog.is_none()
                         && editor.tab().selected_camera().is_some()
                         && self.query.is_empty()
@@ -498,12 +631,31 @@ impl Sidebar {
                             tab.checkpoint(before);
                         }
                     }
-                    edit_properties(
+                    self.textures
+                        .focus(ui.ctx(), editor.browser.revision, &editor.root, "", 0..0);
+                    let mut assets = inspector::InspectorAssets {
+                        textures: &mut self.textures,
+                        library: &mut self.library,
+                        published: false,
+                        root: &editor.root,
+                        entries: &editor.browser.entries,
+                        save: None,
+                    };
+                    show_properties(
                         ui,
                         &mut editor.tabs[editor.active],
                         &self.query.trim().to_lowercase(),
-                        &editor.browser.entries,
+                        &mut assets,
+                        material_page,
+                        &self.sources,
                     );
+                    if assets.published {
+                        self.library.clear();
+                        editor.refresh_after_change("Общий файл материала обновлён");
+                    } else if let Some(material) = assets.save {
+                        let result = editor.save_material_preset(material);
+                        editor.report(result);
+                    }
                     if self.query.is_empty()
                         && let Some(id) = editor.tab().selected_node()
                         && editor.tab().document.native.as_ref().is_some_and(|source| {

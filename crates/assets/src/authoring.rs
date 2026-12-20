@@ -104,6 +104,8 @@ pub struct Node {
     /// Stable identity of the mesh asset, independent of its current path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<Box<crate::materials::MaterialSlots>>,
     pub color: [f32; 3],
     pub visible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +126,7 @@ impl Node {
             name,
             mesh,
             mesh_uid: None,
+            material: None,
             parent: None,
             color: Self::DEFAULT_COLOR,
             visible: true,
@@ -289,6 +292,11 @@ impl Document {
         self.light.validate()?;
         self.environment.validate()?;
         for node in &self.nodes {
+            if let Some(material) = &node.material {
+                material
+                    .validate()
+                    .with_context(|| format!("material on node {}", node.id))?;
+            }
             if let Some(light) = node.light {
                 light.validate()?;
             }
@@ -428,6 +436,9 @@ impl Document {
             *map = path.into();
         }
         for node in &mut self.nodes {
+            if let Some(material) = &mut node.material {
+                material.edit_references(bind);
+            }
             let Some(mesh) = &mut node.mesh else {
                 continue;
             };
@@ -463,7 +474,9 @@ impl Document {
             else {
                 continue;
             };
-            let material = assets.scene_material(node.color);
+            let material = assets
+                .node_material(root, node, mesh, None)
+                .with_context(|| format!("material on {}", node.name))?;
             objects.push(Object {
                 mesh,
                 material,

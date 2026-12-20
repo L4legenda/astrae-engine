@@ -269,6 +269,7 @@ impl Display {
                     if tests.is_some() {
                         mcp::inspect::pass()
                     }
+                    self.preview.begin_material(&self.context);
                     shell.show(
                         ui,
                         editor,
@@ -537,6 +538,17 @@ impl Display {
                             &mut encoder,
                             &mut self.scene,
                             view,
+                        )?;
+                        if self.scene.animated_materials() {
+                            self.context
+                                .request_repaint_after(std::time::Duration::from_millis(16));
+                        }
+                        self.preview.encode_material(
+                            &self.surface.gpu,
+                            &mut encoder,
+                            &self.scene,
+                            &editor.root,
+                            &self.context,
                         )?;
                         if view.camera_card_visible
                             && let Some(tab) = editor.active_scene()

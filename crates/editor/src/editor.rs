@@ -426,6 +426,25 @@ impl Editor {
         Ok(())
     }
 
+    /// Keep the preview tab and source model intact. The new scene owns all overrides.
+    pub(crate) fn scene_from_model_preview(&mut self) -> Result<()> {
+        ensure!(
+            crate::mcp::inspect::allow_tab_change(),
+            "Используйте tab_open"
+        );
+        let tab = self
+            .active_tab()
+            .filter(|t| t.is_model)
+            .context("Откройте модель")?;
+        let model = tab.document.nodes.first().context("Модель недоступна")?;
+        let target = crate::selection::Target::Node(model.id);
+        let scene = tab.document.clone();
+        self.push(scene, None, None);
+        self.tab().selection.replace(Some(target));
+        self.status = "Материалы будут сохранены в новой сцене".into();
+        Ok(())
+    }
+
     pub fn tab_index(&self, id: u64) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.id == id)
     }
@@ -548,6 +567,18 @@ impl Editor {
         let _lock = transfer::Lock::idle(&self.root)?;
         let copy = operations::duplicate(&self.root, path)?;
         self.refresh_after_change("Копия файла создана");
+        self.browser.focus_file(copy);
+        Ok(())
+    }
+
+    pub(crate) fn save_material_preset(
+        &mut self,
+        material: astrae_assets::materials::MaterialStack,
+    ) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
+        let _lock = transfer::Lock::idle(&self.root)?;
+        let copy = files::material::save(&self.root, &self.browser.folder, material)?;
+        self.refresh_after_change(&format!("Сохранён материал «{}»", copy.display()));
         self.browser.focus_file(copy);
         Ok(())
     }

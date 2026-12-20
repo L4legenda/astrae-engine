@@ -48,6 +48,7 @@ pub fn supported(path: &str) -> bool {
                 | "ktx2"
                 | "dialog"
                 | "dcharacter"
+                | "material3d"
                 | "scene"
                 | "sceneb"
         )

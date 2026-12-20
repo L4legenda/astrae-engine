@@ -6,7 +6,7 @@ impl PbrRenderer {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("PBR forward shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../pbr.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(program::SOURCE.into()),
         });
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PBR frame layout"),
@@ -23,7 +23,7 @@ impl PbrRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -124,6 +124,16 @@ impl PbrRenderer {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
                     binding: 12,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
@@ -157,7 +167,7 @@ impl PbrRenderer {
             }),
             primitive: Default::default(),
             depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
+                format: FORWARD_DEPTH,
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::Always),
                 stencil: Default::default(),
@@ -230,6 +240,14 @@ impl PbrRenderer {
                 texture_entry(4),
                 texture_entry(5),
                 texture_entry(6),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    ..texture_entry(8)
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -257,7 +275,7 @@ impl PbrRenderer {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
+                    format: FORWARD_DEPTH,
                     depth_write_enabled: Some(depth_write),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
@@ -349,7 +367,7 @@ impl PbrRenderer {
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
-                        visibility: wgpu::ShaderStages::VERTEX,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                         ty: wgpu::BindingType::Buffer {
                             ty: wgpu::BufferBindingType::Uniform,
                             has_dynamic_offset: false,
@@ -448,6 +466,41 @@ impl PbrRenderer {
             targets: &[],
         });
         let reveal_shadow_pipeline = device.create_render_pipeline(&shadow_desc);
+        let authored_shadow_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Authored material shadow layout"),
+                bind_group_layouts: &[
+                    Some(&contact_frame_layout),
+                    Some(&material_layout),
+                    Some(&shadow_layout),
+                ],
+                immediate_size: 0,
+            });
+        shadow_desc.label = Some("Authored surface shadow map");
+        shadow_desc.layout = Some(&authored_shadow_layout);
+        shadow_desc.vertex.entry_point = Some("vs_surface_shadow");
+        shadow_desc.fragment.as_mut().unwrap().entry_point = Some("fs_surface_cast");
+        let map_size = [("shadow_map_size", f64::from(SHADOW_MAP_SIZE))];
+        shadow_desc.vertex.compilation_options.constants = &map_size;
+        let surface_shadow = [&MODEL_BUFFERS, &POINT_BUFFERS].map(|buffers| {
+            shadow_desc.vertex.buffers = buffers;
+            device.create_render_pipeline(&shadow_desc)
+        });
+        shadow_desc.vertex.compilation_options.constants = &[];
+        shadow_desc.label = Some("Authored surface contact depth");
+        shadow_desc.layout = Some(&contact_pipeline_layout);
+        shadow_desc.vertex.entry_point = Some("vs_surface_contact");
+        let surface_contact = [
+            (Some(wgpu::Face::Back), &MODEL_BUFFERS),
+            (None, &MODEL_BUFFERS),
+            (Some(wgpu::Face::Front), &MODEL_BUFFERS),
+            (None, &POINT_BUFFERS),
+        ]
+        .map(|(face, buffers)| {
+            shadow_desc.primitive.cull_mode = face;
+            shadow_desc.vertex.buffers = buffers;
+            device.create_render_pipeline(&shadow_desc)
+        });
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("PBR point shadow maps"),
             size: wgpu::Extent3d {
@@ -629,13 +682,19 @@ impl PbrRenderer {
             &geometry.joints,
         );
         Self {
+            surface_layout: layout,
+            surface_pipelines: HashMap::new(),
+            fallback_array: surface::array_view(reflection_fallback.texture()),
             pipelines,
             motion: None,
             motion_shader: shader,
             reflection_pipelines,
             outline,
             contact_prepass,
+            surface_shadow,
+            surface_contact,
             contact_depth: None,
+            opaque_color: None,
             contact_fallback: crate::buffers::depth_view(device, 1, 1),
             contact_prepass_group,
             cached_shadows: None,
@@ -679,7 +738,7 @@ impl PbrRenderer {
             environment_sampler,
             post: PostProcessor::new(gpu, format),
             detail: None,
-            depth: crate::buffers::depth_view(device, width, height),
+            depth: ForwardDepth::new(device, width, height),
             size: [width, height],
             meshes: HashMap::new(),
             mesh_versions: HashMap::new(),

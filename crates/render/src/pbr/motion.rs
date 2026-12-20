@@ -105,7 +105,7 @@ impl MotionPass {
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
-                    format: DEPTH_FORMAT,
+                    format: FORWARD_DEPTH,
                     depth_write_enabled: Some(false),
                     depth_compare: Some(wgpu::CompareFunction::Equal),
                     stencil: Default::default(),
@@ -212,6 +212,7 @@ impl MotionPass {
                 && !object.mirror
                 && let (Some(material), Some(mesh)) =
                     (materials.get(&object.material), meshes.get(&object.mesh))
+                && material.surface.as_ref().is_none_or(|s| !s.key.points)
                 && matches!(
                     material.alpha_mode_at(object.opacity),
                     AlphaMode::Opaque | AlphaMode::Mask

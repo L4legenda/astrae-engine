@@ -56,6 +56,7 @@ fn instance_runs_preserve_culling_material_boundaries_and_blend_order() {
 fn a_shadow_face_is_reused_only_while_its_projection_and_casters_are_unchanged() {
     let mut layer = ShadowLayer::default();
     let mut caster = ShadowCaster {
+        material: None,
         mesh: ModelMeshId(2),
         version: 1,
         transform: Mat4::IDENTITY,
@@ -114,4 +115,229 @@ fn a_point_shadow_face_can_include_casters_outside_the_camera() {
     assert!(!camera.contains_sphere(caster, 0.25));
     assert!(face.contains_sphere(caster, 0.25));
     assert!(!face.contains_sphere(-caster, 0.25));
+}
+
+#[test]
+#[ignore = "requires a headless GPU adapter"]
+fn surface_material_gpu_edits_update_pixels_without_replacing_handles() {
+    use astrae_assets::{
+        materials::*,
+        model::{ModelMesh, ModelVertex},
+    };
+    let instance = crate::platform_instance();
+    let gpu = pollster::block_on(Gpu::new(&instance, None, false)).unwrap();
+    let capture = crate::Capture::new(&gpu, 32, 32);
+    let mut renderer = PbrRenderer::new(&gpu, crate::Capture::FORMAT, 32, 32);
+    let mut assets = Assets::default();
+    let mesh = assets.add_model_mesh(ModelMesh {
+        vertices: [
+            [-0.75, -0.75, 0.5],
+            [0.75, -0.75, 0.5],
+            [0.75, 0.75, 0.5],
+            [-0.75, 0.75, 0.5],
+        ]
+        .map(|position| ModelVertex {
+            position,
+            normal: [0., 0., 1.],
+            uv: [position[0] + 0.5, position[1] + 0.5],
+            color: [1.; 4],
+            ..Default::default()
+        })
+        .into(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        radius: 2.,
+        morph_targets: vec![],
+        default_weights: vec![],
+    });
+    assets.set_secondary_uvs(mesh, vec![[0.9, 0.6]; 4]);
+    let directory = std::env::temp_dir().join(format!(
+        "astrae-material-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    image::RgbaImage::from_fn(8, 4, |x, _| {
+        image::Rgba(if x >= 6 {
+            [12, 0, 255, 255]
+        } else {
+            [255, 0, 0, 255]
+        })
+    })
+    .save(directory.join("detail.png"))
+    .unwrap();
+    let mut prepared = PreparedMaterials::default();
+    let mut previous = None;
+    let mut render = |base: Material3d| {
+        let fog = astrae_assets::lighting::DistanceFog {
+            enabled: base.name == "Fog",
+            color: [0., 1., 0.],
+            density: 50.,
+            ..Default::default()
+        };
+        let check_shadow = base.transparency == Transparency::Scissor || base.point_size.is_some();
+        let casts = base.cast_shadows;
+        let lights = [Light::directional(-Vec3::Z, Vec3::ONE, 1.).with_shadows()];
+        let slots = MaterialSlots {
+            all: Some(MaterialStack {
+                file: None,
+                base,
+                passes: vec![],
+            }),
+            ..Default::default()
+        };
+        assets
+            .prepare_surfaces(&directory, &slots, None, &mut prepared)
+            .unwrap();
+        let id = prepared.surface(0)[0];
+        assert_eq!(*previous.get_or_insert(id), id);
+        let objects = [PbrObject::new(mesh, id, Mat4::IDENTITY)];
+        let frame = PbrFrame {
+            view_projection: Mat4::IDENTITY,
+            camera_position: Vec3::Z * 2.,
+            ambient: [1.; 3],
+            clear: wgpu::Color::BLACK,
+            lights: if check_shadow { &lights } else { &[] },
+            objects: &objects,
+            viewport: [32., 32.],
+            clip_plane: [0., 0., 0., 1.],
+            time: 0.,
+            post: PostProcess {
+                tonemap: Tonemap::Linear,
+                fog,
+                ..Default::default()
+            },
+            environment: [0.; 2],
+        };
+        let mut encoder = gpu.encoder();
+        renderer
+            .render_into(&gpu, &assets, &mut encoder, &capture.view, &frame)
+            .unwrap();
+        if check_shadow {
+            assert_eq!(
+                renderer.shadow_faces[DIRECTIONAL_SHADOW_LAYER]
+                    .casters
+                    .len(),
+                usize::from(casts)
+            );
+        }
+        capture.copy(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        let bytes = capture.rgba(&gpu).unwrap();
+        let at = 4 * (16 * 32 + 16);
+        <[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap()
+    };
+    let mut mat = Material3d {
+        albedo: [1., 0., 0.],
+        shading: Shading::Unshaded,
+        cull: Cull::Disabled,
+        ..Default::default()
+    };
+    let red = render(mat.clone());
+    assert!(red[0] > 240 && red[1] < 4, "{red:?}");
+    let mut fogged = mat.clone();
+    fogged.name = "Fog".into();
+    assert!(render(fogged.clone())[1] > 240);
+    fogged.fog = false;
+    assert_eq!(render(fogged), red);
+    let mut points = mat.clone();
+    points.point_size = Some(2.);
+    assert!(render(points.clone())[0] < 4);
+    points.point_size = Some(32.);
+    assert_eq!(render(points), red);
+    let mut program = mat.clone();
+    program.shader.enabled = true;
+    program.shader.code = "m.color = tint * k.x;".into();
+    program.shader.tint = [0., 0., 1.];
+    let custom = render(program.clone());
+    assert!(custom[2] > 245 && custom[0] < 5, "shader {custom:?}");
+    program.shader.parameters[0] = 0.15;
+    let scaled = render(program.clone());
+    assert!((95..=119).contains(&scaled[2]), "shader values {scaled:?}");
+    program.shader.code = "m.color = mask.bgr;".into();
+    program.maps.insert(
+        Map::ShaderMask,
+        TextureSource::File {
+            path: "detail.png".into(),
+            uid: None,
+        },
+    );
+    let masked_custom = render(program.clone());
+    assert!(
+        masked_custom[2] > 230 && masked_custom[0] < 12,
+        "shader mask {masked_custom:?}"
+    );
+    program.shader.code = "bad WGSL!".into();
+    assert_eq!(render(program), red);
+    let mut stencil = mat.clone();
+    stencil.stencil = StencilMode::Custom;
+    stencil.stencil_read = true;
+    stencil.stencil_compare = StencilCompare::Equal;
+    assert!(render(stencil.clone())[0] < 4);
+    stencil.stencil_reference = 0;
+    assert_eq!(render(stencil.clone()), red);
+    stencil.stencil = StencilMode::Outline;
+    stencil.stencil_reference = 1;
+    assert_eq!(render(stencil.clone()), red);
+    stencil.stencil = StencilMode::Xray;
+    assert_eq!(render(stencil), red);
+    mat.albedo = [0., 1., 0.];
+    let green = render(mat.clone());
+    assert!(green[1] > 240 && green[0] < 4, "{green:?}");
+    let mut detail = mat.clone();
+    detail.detail_enabled = true;
+    detail.maps.insert(
+        Map::DetailAlbedo,
+        TextureSource::File {
+            path: "detail.png".into(),
+            uid: None,
+        },
+    );
+    detail.maps.insert(
+        Map::Roughness,
+        TextureSource::File {
+            path: "detail.png".into(),
+            uid: None,
+        },
+    );
+    let blue = render(detail.clone());
+    assert!(blue[2] > 220 && blue[0] < 20, "UV2 + array {blue:?}");
+    detail.detail_uv2 = false;
+    let main_uv = render(detail);
+    assert!(
+        main_uv[0] > 220 && main_uv[2] < 20,
+        "UV1 + array {main_uv:?}"
+    );
+    mat.transparency = Transparency::Scissor;
+    mat.opacity = 0.1;
+    let masked = render(mat.clone());
+    assert!(masked[1] < 4, "{masked:?}");
+    mat.cast_shadows = false;
+    assert_eq!(render(mat.clone()), masked);
+    mat.cast_shadows = true;
+    mat.transparency = Transparency::DepthPrepass;
+    mat.opacity = 0.5;
+    let glass = render(mat.clone());
+    assert!((175..=195).contains(&glass[1]), "{glass:?}");
+    mat.shading = Shading::PerPixel;
+    mat.emission_enabled = true;
+    mat.emission = [0., 0., 1.];
+    let glow = render(mat.clone());
+    assert!(glow[2] > 160, "{glow:?}");
+    mat.transparency = Transparency::Alpha;
+    mat.refraction_enabled = true;
+    mat.proximity_fade = Some(0.1);
+    mat.emission_enabled = false;
+    let refracted = render(mat.clone());
+    assert!(refracted[1] > 0 && refracted[1] < green[1], "{refracted:?}");
+    mat.refraction_enabled = false;
+    mat.proximity_fade = None;
+    mat.transparency = Transparency::Opaque;
+    mat.ambient_light = false;
+    let dark = render(mat);
+    std::fs::remove_file(directory.join("detail.png")).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+    assert!(dark[1] < 4, "{dark:?}");
 }

@@ -105,6 +105,13 @@ fn merge_node(
         display.insert("visible".into(), node.visible.into());
         entity.components.insert(DISPLAY.into(), display.into());
     }
+    if let Some(material) = &node.material {
+        entity
+            .components
+            .insert(MATERIAL.into(), serde_json::to_value(material)?);
+    } else {
+        entity.components.remove(MATERIAL);
+    }
     let imported = entity.components.get("light").and_then(import_light);
     if entity.components.contains_key(SCENE_LIGHT) || node.light != imported {
         entity
@@ -206,6 +213,12 @@ fn sync_inherited(
             display.insert("visible".into(), node.visible.into());
             display.insert("color".into(), serde_json::to_value(node.color)?);
             patch.components.insert(DISPLAY.into(), display.into());
+        }
+        if node.material != old.material {
+            patch.remove_components.retain(|kind| kind != MATERIAL);
+            patch
+                .components
+                .insert(MATERIAL.into(), serde_json::to_value(&node.material)?);
         }
         if node.light != old.light {
             patch.components.insert(

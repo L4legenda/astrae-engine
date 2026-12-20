@@ -188,6 +188,7 @@ impl Shell {
             && editor.stories.active.is_none()
             && !editor.active_tab().is_some_and(|tab| tab.is_preview())
         {
+            self.sidebar.sync_materials(editor, preview.scene);
             self.sidebar.show(ui, editor, view);
         }
         if !showing_image {

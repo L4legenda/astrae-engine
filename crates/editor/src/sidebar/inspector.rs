@@ -1,22 +1,26 @@
-use astrae_assets::authoring::{Document, Node};
-use astrae_assets::lighting::LightKind;
-use egui::{Frame, Rect, RichText, Sense, Stroke, Ui, vec2};
-use glam::Vec3;
-
 use crate::{
-    components::{
-        color::edit_color,
-        fields::{NumberField, Vector3Field},
-        icon,
-        text::{self, TextWrap},
-    },
+    components::menu,
     editor::Tab,
     files::Entry,
     selection::Target,
-    theme::{AMBER, EDGE, Icon, MUTED, PANEL, TEXT},
+    theme::{AMBER, Icon},
+    transform,
 };
+use astrae_assets::{
+    authoring::{CameraLens, Document, Node},
+    lighting::{Environment, LightKind, SceneLight},
+    materials::{Material3d, TextureSource},
+};
+#[cfg(test)]
+use egui::{Rect, vec2};
+use egui::{RichText, Ui};
+use glam::Vec3;
 
-use super::outliner::{button_info, row_surface};
+pub(super) mod controls;
+mod material;
+use controls::{
+    choice, color, dropdown, image_field, note, number, overview, section, string, toggle, vector,
+};
 
 #[cfg(test)]
 #[path = "../../../../ai-tests/editor/inspector.rs"]
@@ -85,144 +89,6 @@ pub(super) fn inspector_identity(tab: Option<&Tab>) -> (Icon, String, String, bo
     }
 }
 
-pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str, entries: &[Entry]) {
-    if tab.selection.active().is_none() {
-        return;
-    }
-    let mut found = false;
-    if let Some(index) = tab
-        .document
-        .nodes
-        .iter()
-        .position(|node| tab.selected_node() == Some(node.id))
-    {
-        let mut node = tab.document.nodes[index].clone();
-        found = node_properties(ui, &tab.document, &mut node, query);
-        if node != tab.document.nodes[index] {
-            let before = tab.document.clone();
-            let parent_changed = node.parent != before.nodes[index].parent;
-            tab.document.nodes[index] = node;
-            if parent_changed && tab.document.world_poses().is_err() {
-                tab.document.nodes[index].parent = before.nodes[index].parent;
-                ui.label(RichText::new("Группа уже находится внутри объекта").color(AMBER));
-            }
-            checkpoint(ui, tab, before);
-        }
-    } else if tab.selection.active() == Some(Target::Camera) {
-        let mut camera = tab.document.camera;
-        found |= section(
-            ui,
-            "Преобразование",
-            "положение поворот наклон",
-            query,
-            |ui| {
-                row3(ui, "Положение", &mut camera.position, 0.05);
-                number(ui, "Поворот", &mut camera.yaw_degrees, 0.2, -360.0..=360.);
-                number(ui, "Наклон", &mut camera.pitch_degrees, 0.2, -89.0..=89.);
-            },
-        );
-        found |= section(
-            ui,
-            "Объектив",
-            "fov обзор проекция",
-            query,
-            |ui| {
-                number(ui, "Обзор, °", &mut camera.fov_degrees, 0.2, 2.0..=178.);
-            },
-        );
-        if camera != tab.document.camera {
-            let before = tab.document.clone();
-            tab.document.camera = camera;
-            checkpoint(ui, tab, before);
-        }
-    } else if tab.selection.active() == Some(Target::Environment) {
-        let mut light = tab.document.light;
-        found = section(
-            ui,
-            "Свет сцены",
-            "направление цвет",
-            query,
-            |ui| {
-                row3(ui, "Направление", &mut light.direction, 0.01);
-                if Vec3::from_array(light.direction).length_squared() < 1e-8 {
-                    light.direction = tab.document.light.direction;
-                }
-                ui.horizontal(|ui| {
-                    ui.label("Цвет");
-                    edit_color(ui, &mut light.color);
-                });
-            },
-        );
-        let before = tab.document.clone();
-        tab.document.light = light;
-        found |= section(
-            ui,
-            "Окружение",
-            "hdri экспозиция окружение hdr ktx2 фон",
-            query,
-            |ui| {
-                let environment = &mut tab.document.environment;
-                let before_map = environment.map.clone();
-                let label = before_map
-                    .as_deref()
-                    .and_then(|path| path.file_name())
-                    .map_or_else(|| "Без карты".into(), |name| name.to_string_lossy());
-                egui::ComboBox::from_id_salt("environment_map")
-                    .selected_text(label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut environment.map, None, "Без карты");
-                        for entry in entries.iter().filter(|entry| {
-                            !entry.directory
-                                && entry.path.extension().is_some_and(|ext| {
-                                    ext.eq_ignore_ascii_case("hdr")
-                                        || ext.eq_ignore_ascii_case("exr")
-                                        || ext.eq_ignore_ascii_case("ktx2")
-                                })
-                        }) {
-                            ui.selectable_value(
-                                &mut environment.map,
-                                Some(entry.path.clone()),
-                                entry.path.display().to_string(),
-                            );
-                        }
-                    });
-                if environment.map != before_map {
-                    environment.map_uid = None;
-                }
-                number(
-                    ui,
-                    "Экспозиция, EV",
-                    &mut environment.exposure,
-                    0.05,
-                    -12. ..=12.,
-                );
-                number(ui, "Фоновый свет", &mut environment.ambient, 0.01, 0. ..=8.);
-                ui.horizontal(|ui| {
-                    ui.label("Цвет фонового света");
-                    edit_color(ui, &mut environment.ambient_color);
-                });
-                if environment.map.is_some() {
-                    ui.checkbox(&mut environment.background, "Показать HDRI на фоне");
-                    number(ui, "Сила HDRI", &mut environment.intensity, 0.05, 0. ..=32.);
-                    number(
-                        ui,
-                        "Поворот HDRI, °",
-                        &mut environment.rotation_degrees,
-                        1.,
-                        -360. ..=360.,
-                    );
-                }
-            },
-        );
-        if tab.document.light != before.light || tab.document.environment != before.environment {
-            checkpoint(ui, tab, before);
-        }
-    }
-    if !found && !query.is_empty() {
-        ui.label(RichText::new("Свойства не найдены").size(12.).color(MUTED));
-    }
-}
-
 /// Keep the first snapshot of a drag. Further pointer moves still invalidate
 /// the preview, but only continue the edit if no other command intervened.
 fn checkpoint(ui: &Ui, tab: &mut Tab, before: Document) {
@@ -256,207 +122,551 @@ pub(super) fn light_label(kind: LightKind) -> &'static str {
     }
 }
 
+pub(super) fn has_materials(tab: &Tab) -> bool {
+    !tab.is_model
+        && tab.selected_node().is_some_and(|id| {
+            tab.document.nodes.iter().any(|n| {
+                n.id == id
+                    && n.mesh
+                        .as_deref()
+                        .is_some_and(|p| !astrae_assets::files::is_image_reference(p))
+            })
+        })
+}
+
+pub(super) struct InspectorAssets<'a> {
+    pub root: &'a std::path::Path,
+    pub textures: &'a mut crate::thumbnails::Thumbnails,
+    pub library: &'a mut astrae_assets::materials::MaterialLibrary,
+    pub published: bool,
+    pub entries: &'a [Entry],
+    pub save: Option<astrae_assets::materials::MaterialStack>,
+}
+
+#[cfg(test)]
+fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str, entries: &[Entry]) {
+    show_properties(
+        ui,
+        tab,
+        query,
+        &mut InspectorAssets {
+            root: std::path::Path::new(""),
+            textures: &mut Default::default(),
+            library: &mut Default::default(),
+            published: false,
+            entries,
+            save: None,
+        },
+        false,
+        &[],
+    );
+}
+
+pub(super) fn show_properties(
+    ui: &mut Ui,
+    tab: &mut Tab,
+    query: &str,
+    assets: &mut InspectorAssets<'_>,
+    material_page: bool,
+    sources: &[Material3d],
+) {
+    let Some(target) = tab.selection.active() else {
+        return;
+    };
+    controls::style(ui);
+    let mut found = false;
+    let id = tab.id;
+    ui.push_id(("properties", id, target), |ui| {
+        match target {
+            Target::Node(node_id) => {
+                let Some(index) = tab
+                    .document
+                    .nodes
+                    .iter()
+                    .position(|node| node.id == node_id)
+                else {
+                    return;
+                };
+                let mut node = tab.document.nodes[index].clone();
+                let supports = has_materials(tab);
+                if !material_page || !supports || !query.is_empty() {
+                    found |= node_properties(ui, &tab.document, &mut node, query);
+                }
+                if supports && (material_page || !query.is_empty()) {
+                    found |= material::show(ui, &tab.document, &mut node, assets, sources, query);
+                }
+                if node != tab.document.nodes[index] {
+                    let before = tab.document.clone();
+                    let parent_changed = node.parent != before.nodes[index].parent;
+                    material::update_links(&mut tab.document, index, &mut node);
+                    tab.document.nodes[index] = node;
+                    if parent_changed && tab.document.world_poses().is_err() {
+                        tab.document.nodes[index].parent = before.nodes[index].parent;
+                        ui.label(RichText::new("Группа уже находится внутри объекта").color(AMBER));
+                    }
+                    checkpoint(ui, tab, before);
+                }
+            }
+            Target::Camera => found |= camera_properties(ui, tab, query),
+            Target::Environment => found |= environment_properties(ui, tab, assets, query),
+        }
+        if !found && !query.is_empty() {
+            note(ui, "Свойства не найдены. Попробуйте другое название.");
+        }
+    });
+}
+
+fn objective(ui: &mut Ui, lens: &mut CameraLens, query: &str) -> bool {
+    section(
+        ui,
+        "Объектив",
+        "fov обзор проекция отсечение граница ближняя дальняя near far камера camera",
+        query,
+        true,
+        |ui| {
+            number(ui, "Обзор, °", &mut lens.fov_degrees, 55., 0.2, 2. ..=178.);
+            let near_max = (lens.far - 0.001).max(0.001);
+            number(
+                ui,
+                "Ближняя, м",
+                &mut lens.near,
+                0.1,
+                0.01,
+                0.001..=near_max,
+            );
+            let far_min = (lens.near + 0.001).min(100_000.);
+            number(
+                ui,
+                "Дальняя, м",
+                &mut lens.far,
+                500.,
+                1.,
+                far_min..=100_000.,
+            );
+        },
+    )
+}
+
 fn node_properties(ui: &mut Ui, document: &Document, node: &mut Node, query: &str) -> bool {
-    let id = node.id;
     let mut found = section(
         ui,
         "Объект",
-        "имя видимость родитель",
+        "имя виден видимость родитель группа name visibility parent",
         query,
+        true,
         |ui| {
-            ui.add(egui::TextEdit::singleline(&mut node.name).desired_width(f32::INFINITY));
-            ui.checkbox(&mut node.visible, "Виден");
-            let label = node
-                .parent
-                .and_then(|parent| {
-                    document
+            string(ui, "Имя", &mut node.name, "Без имени");
+            toggle(ui, "Виден в сцене", &mut node.visible, true);
+            controls::field(
+                ui,
+                "Родитель",
+                &mut node.parent,
+                Some(None),
+                |ui, value| {
+                    let label = document
                         .nodes
                         .iter()
-                        .find(|entry| entry.id == parent && entry.mesh.is_none())
-                })
-                .map(|entry| entry.name.as_str())
-                .unwrap_or("Корень");
-            egui::ComboBox::from_id_salt(("parent", id))
-                .selected_text(label)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut node.parent, None, "Корень");
-                    for parent in document
-                        .nodes
-                        .iter()
-                        .filter(|entry| entry.id != id && entry.mesh.is_none())
-                    {
-                        ui.selectable_value(&mut node.parent, Some(parent.id), &parent.name);
-                    }
-                });
+                        .find(|n| Some(n.id) == *value)
+                        .map_or("Корень", |n| n.name.as_str());
+                    let response = dropdown(ui, "Родитель", label, None).on_hover_text(label);
+                    menu::popup(&response).show(|ui| {
+                        ui.set_width(220.);
+                        if ui.selectable_label(value.is_none(), "Корень").clicked() {
+                            *value = None;
+                            ui.close();
+                        }
+                        let children = crate::selection_outline::children(&document.nodes);
+                        let mut descendants = std::collections::HashSet::new();
+                        let mut pending = vec![node.id];
+                        while let Some(id) = pending.pop() {
+                            if descendants.insert(id)
+                                && let Some(ids) = children.get(&id)
+                            {
+                                pending.extend(ids.iter().copied());
+                            }
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(240.)
+                            .show(ui, |ui| {
+                                for parent in document
+                                    .nodes
+                                    .iter()
+                                    .filter(|n| n.mesh.is_none() && !descendants.contains(&n.id))
+                                {
+                                    if ui
+                                        .selectable_label(*value == Some(parent.id), &parent.name)
+                                        .clicked()
+                                    {
+                                        *value = Some(parent.id);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
+                },
+            );
         },
     );
     found |= section(
         ui,
         "Преобразование",
-        "положение вращение масштаб",
+        "положение позиция вращение поворот масштаб оси transform position rotation scale xyz",
         query,
+        true,
         |ui| {
-            row3(ui, "Положение", &mut node.transform.translation, 0.05);
-            row3(ui, "Вращение, °", &mut node.transform.rotation_degrees, 0.5);
-            number(
+            vector(
                 ui,
-                "Масштаб",
-                &mut node.transform.scale,
-                0.01,
-                0.001..=1000.,
+                "Положение, м",
+                &mut node.transform.translation,
+                [0.; 3],
+                0.05,
             );
+            vector(
+                ui,
+                "Вращение, °",
+                &mut node.transform.rotation_degrees,
+                [0.; 3],
+                0.5,
+            );
+            let old = transform::scale(node).to_array();
+            let mut scale = old;
+            let key = ui.scope_id().with("scale-lock");
+            let mut linked = ui
+                .data(|d| d.get_temp::<bool>(key))
+                .unwrap_or(node.axis_scale.is_none());
+            vector(ui, "Масштаб", &mut scale, [1.; 3], 0.01);
+            if scale != old {
+                if linked
+                    && scale != [1.; 3]
+                    && let Some(axis) = (0..3).find(|&i| scale[i] != old[i])
+                {
+                    let ratio = scale[axis] / old[axis];
+                    scale = old.map(|v| v * ratio);
+                }
+                transform::write_scale(node, scale.into());
+            }
+            toggle(ui, "Сохранять пропорции", &mut linked, true);
+            ui.data_mut(|d| d.insert_temp(key, linked));
         },
     );
-    if let Some(path) = node.mesh.as_ref() {
-        found |= section(ui, "Модель", "ресурс цвет", query, |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(path.display().to_string())
-                        .size(11.)
-                        .color(MUTED),
-                )
-                .truncate(),
-            );
-            ui.horizontal(|ui| {
-                ui.label("Цвет");
-                edit_color(ui, &mut node.color);
-            });
-        });
+    if let Some(path) = &node.mesh {
+        found |= section(
+            ui,
+            "Модель",
+            "путь файл ресурс mesh asset цвет сплошной solid",
+            query,
+            true,
+            |ui| {
+                overview(ui, "Файл", &path.display().to_string());
+                color(ui, "Цвет объекта", &mut node.color, Node::DEFAULT_COLOR);
+            },
+        );
     }
     if let Some(light) = &mut node.light {
         found |= section(
             ui,
             "Источник света",
-            "цвет яркость дальность тени тип",
+            "цвет яркость интенсивность дальность тени тип прожектор точечный панель направленный угол ширина высота light range energy shadow",
             query,
+            true,
             |ui| {
-                egui::ComboBox::from_id_salt(("light_kind", id))
-                    .selected_text(light_label(light.kind))
-                    .show_ui(ui, |ui| {
-                        for kind in LIGHT_KINDS {
-                            ui.selectable_value(&mut light.kind, kind, light_label(kind));
-                        }
-                    });
-                ui.horizontal(|ui| {
-                    ui.label("Цвет");
-                    edit_color(ui, &mut light.color);
-                });
-                number(ui, "Яркость", &mut light.intensity, 0.1, 0. ..=100_000.);
+                let defaults = SceneLight::default();
+                choice(
+                    ui,
+                    "Тип",
+                    &mut light.kind,
+                    defaults.kind,
+                    &LIGHT_KINDS.map(|k| (k, light_label(k))),
+                );
+                color(ui, "Цвет", &mut light.color, defaults.color);
+                number(
+                    ui,
+                    "Яркость",
+                    &mut light.intensity,
+                    defaults.intensity,
+                    0.1,
+                    0. ..=100_000.,
+                );
                 if light.kind != LightKind::Directional {
-                    number(ui, "Дальность, м", &mut light.range, 0.1, 0.01..=10_000.);
+                    number(
+                        ui,
+                        "Дальность, м",
+                        &mut light.range,
+                        defaults.range,
+                        0.1,
+                        0.01..=10_000.,
+                    );
                 }
                 if light.kind == LightKind::Spot {
                     number(
                         ui,
-                        "Внутренний угол, °",
+                        "Внутр. угол, °",
                         &mut light.inner_angle_degrees,
+                        defaults.inner_angle_degrees,
                         0.5,
                         0. ..=light.outer_angle_degrees,
                     );
                     number(
                         ui,
-                        "Внешний угол, °",
+                        "Внеш. угол, °",
                         &mut light.outer_angle_degrees,
+                        defaults.outer_angle_degrees,
                         0.5,
                         light.inner_angle_degrees.max(0.1)..=89.,
                     );
                 }
                 if light.kind == LightKind::Rect {
-                    number(ui, "Ширина, м", &mut light.width, 0.02, 0.01..=1000.);
-                    number(ui, "Высота, м", &mut light.height, 0.02, 0.01..=1000.);
+                    number(
+                        ui,
+                        "Ширина, м",
+                        &mut light.width,
+                        defaults.width,
+                        0.02,
+                        0.01..=1000.,
+                    );
+                    number(
+                        ui,
+                        "Высота, м",
+                        &mut light.height,
+                        defaults.height,
+                        0.02,
+                        0.01..=1000.,
+                    );
                 } else {
-                    ui.checkbox(&mut light.shadows, "Отбрасывает тени");
+                    toggle(ui, "Отбрасывает тени", &mut light.shadows, false);
                 }
             },
         );
     }
     if let Some(lens) = &mut node.camera {
-        found |= section(
-            ui,
-            "Объектив",
-            "fov обзор проекция отсечение",
-            query,
-            |ui| {
-                number(ui, "Обзор, °", &mut lens.fov_degrees, 0.2, 2. ..=178.);
-                let near_max = (lens.far - 0.001).max(0.001);
-                number(
-                    ui,
-                    "Ближняя граница",
-                    &mut lens.near,
-                    0.01,
-                    0.001..=near_max,
-                );
-                let far_min = (lens.near + 0.001).min(100_000.);
-                number(ui, "Дальняя граница", &mut lens.far, 1., far_min..=100_000.);
-            },
-        );
+        found |= objective(ui, lens, query);
     }
     found
 }
 
-fn section(
-    ui: &mut Ui,
-    name: &str,
-    keywords: &str,
-    query: &str,
-    fields: impl FnOnce(&mut Ui),
-) -> bool {
-    if !query.is_empty() && !name.to_lowercase().contains(query) && !keywords.contains(query) {
-        return false;
-    }
-    Frame::new()
-        .fill(PANEL)
-        .inner_margin(7)
-        .corner_radius(6.)
-        .stroke(Stroke::new(1.0_f32, EDGE))
-        .show(ui, |ui| {
-            let id = ui.scope_id().with(name);
-            let mut open = ui
-                .ctx()
-                .data(|data| data.get_temp::<bool>(id))
-                .unwrap_or(true);
-            let (rect, response) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 23.), Sense::click());
-            if response.clicked() {
-                open = !open;
-                ui.ctx().data_mut(|data| data.insert_temp(id, open));
-            }
-            let reveal = open || !query.is_empty();
-            row_surface(ui, &response, 4., None, false);
-            icon::paint(
+pub(super) fn model_preview(ui: &mut Ui, tab: &Tab, sources: &[Material3d]) -> bool {
+    controls::style(ui);
+    let open = controls::action(ui, "Настроить материалы", Icon::Material).clicked();
+    note(
+        ui,
+        "Откроется новая сцена с текущим масштабом модели. Исходный файл останется без изменений.",
+    );
+    section(ui, "Модель", "", "", true, |ui| {
+        if let Some(path) = &tab.path {
+            overview(ui, "Файл", &path.display().to_string());
+        }
+        overview(ui, "Поверхности", &sources.len().to_string());
+    });
+    if let (Some(model), Some(material)) = (tab.document.nodes.first(), sources.first()) {
+        section(ui, "Материалы модели", "", "", true, |ui| {
+            let (row, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 70.), egui::Sense::hover());
+            crate::preview::sample::show(
                 ui,
-                if reveal { Icon::Down } else { Icon::Forward },
-                MUTED,
-                rect.left_center() + vec2(8., 0.),
-                11.,
+                row.with_max_x(row.left() + 70.),
+                model.id,
+                0,
+                material,
             );
-            text::paint(
+            let mut properties = crate::components::region::top_down(
                 ui,
-                Rect::from_min_max(rect.min + vec2(19., 0.), rect.max),
-                name,
-                13.,
-                TEXT,
-                TextWrap::SingleLine,
+                "source_material",
+                row.with_min_x(row.left() + 78.),
             );
-            button_info(&response, name);
-            if reveal {
-                fields(ui);
+            overview(
+                &mut properties,
+                "Металл",
+                &format!("{:.2}", material.metallic),
+            );
+            overview(
+                &mut properties,
+                "Шероховатость",
+                &format!("{:.2}", material.roughness),
+            );
+            for (index, material) in sources.iter().enumerate() {
+                let name = if material.name.is_empty() || material.name == "default" {
+                    "Стандартный"
+                } else {
+                    &material.name
+                };
+                overview(ui, &format!("Слот {}", index + 1), name);
             }
         });
-    true
+    }
+    open
+}
+fn camera_properties(ui: &mut Ui, tab: &mut Tab, query: &str) -> bool {
+    let mut found = false;
+
+    let mut camera = tab.document.camera;
+    let initial = Document::new(String::new()).camera;
+    found |= section(
+        ui,
+        "Преобразование",
+        "положение поворот наклон transform position rotation",
+        query,
+        true,
+        |ui| {
+            vector(
+                ui,
+                "Положение, м",
+                &mut camera.position,
+                initial.position,
+                0.05,
+            );
+            number(
+                ui,
+                "Поворот, °",
+                &mut camera.yaw_degrees,
+                initial.yaw_degrees,
+                0.2,
+                -360. ..=360.,
+            );
+            number(
+                ui,
+                "Наклон, °",
+                &mut camera.pitch_degrees,
+                initial.pitch_degrees,
+                0.2,
+                -89. ..=89.,
+            );
+        },
+    );
+    let mut lens = CameraLens::from(camera);
+    found |= objective(ui, &mut lens, query);
+    camera.fov_degrees = lens.fov_degrees;
+    camera.near = lens.near;
+    camera.far = lens.far;
+    if camera != tab.document.camera {
+        let before = tab.document.clone();
+        tab.document.camera = camera;
+        checkpoint(ui, tab, before);
+    }
+
+    found
 }
 
-fn number(
+fn environment_properties(
     ui: &mut Ui,
-    name: &str,
-    value: &mut f32,
-    speed: f32,
-    range: std::ops::RangeInclusive<f32>,
-) {
-    NumberField::new(name, value, speed).range(range).show(ui);
-}
+    tab: &mut Tab,
+    assets: &mut InspectorAssets<'_>,
+    query: &str,
+) -> bool {
+    let mut found = false;
 
-fn row3(ui: &mut Ui, label: &str, values: &mut [f32; 3], step: f32) {
-    let edit = Vector3Field::new(label, std::slice::from_ref(values), step).show(ui);
-    edit.apply(values);
+    let mut light = tab.document.light;
+    let mut env = tab.document.environment.clone();
+    let initial = Document::new(String::new()).light;
+    found |= section(
+        ui,
+        "Свет сцены",
+        "направление цвет солнце light sun",
+        query,
+        true,
+        |ui| {
+            vector(
+                ui,
+                "Направление",
+                &mut light.direction,
+                initial.direction,
+                0.01,
+            );
+            if Vec3::from_array(light.direction).length_squared() < 1e-8 {
+                light.direction = tab.document.light.direction;
+            }
+            color(ui, "Цвет", &mut light.color, initial.color);
+        },
+    );
+    found |= section(
+        ui,
+        "Окружение",
+        "hdri экспозиция окружение hdr ktx2 карта фон фоновый свет поворот exposure цвет сила environment",
+        query,
+        true,
+        |ui| {
+            let mut source = env.map.as_ref().map(|path| TextureSource::File {
+                path: path.to_string_lossy().replace('\\', "/"),
+                uid: env.map_uid.clone(),
+            });
+            image_field(ui, "Карта HDRI", &mut source, assets, false, |p| {
+                p.extension().is_some_and(|v| {
+                    ["hdr", "exr", "ktx2"]
+                        .iter()
+                        .any(|ext| v.eq_ignore_ascii_case(ext))
+                })
+            });
+            if let Some(TextureSource::File { path, uid }) = source {
+                env.map = Some(path.into());
+                env.map_uid = uid;
+            } else {
+                env.map = None;
+                env.map_uid = None;
+            }
+            let init = Environment::default();
+            number(
+                ui,
+                "Экспозиция, EV",
+                &mut env.exposure,
+                init.exposure,
+                0.05,
+                -12. ..=12.,
+            );
+            number(
+                ui,
+                "Фоновый свет",
+                &mut env.ambient,
+                init.ambient,
+                0.01,
+                0. ..=8.,
+            );
+            color(ui, "Цвет фона", &mut env.ambient_color, init.ambient_color);
+            if env.map.is_some() {
+                toggle(ui, "Показать HDRI на фоне", &mut env.background, false);
+                number(
+                    ui,
+                    "Сила HDRI",
+                    &mut env.intensity,
+                    init.intensity,
+                    0.05,
+                    0. ..=32.,
+                );
+                number(
+                    ui,
+                    "Поворот HDRI, °",
+                    &mut env.rotation_degrees,
+                    0.,
+                    1.,
+                    -360. ..=360.,
+                );
+            }
+        },
+    );
+    found |= controls::feature(
+        ui,
+        "Туман",
+        "fog цвет плотность дальность начало расстояние",
+        query,
+        &mut env.fog.enabled,
+        |ui| {
+            let defaults = astrae_assets::lighting::DistanceFog::default();
+            color(ui, "Цвет", &mut env.fog.color, defaults.color);
+            number(ui, "Начало, м", &mut env.fog.start, 0., 0.1, 0. ..=100_000.);
+            number(
+                ui,
+                "Плотность",
+                &mut env.fog.density,
+                defaults.density,
+                0.001,
+                0. ..=100.,
+            );
+        },
+    );
+    if tab.document.light != light || tab.document.environment != env {
+        let before = tab.document.clone();
+        tab.document.light = light;
+        tab.document.environment = env;
+        checkpoint(ui, tab, before);
+    }
+
+    found
 }

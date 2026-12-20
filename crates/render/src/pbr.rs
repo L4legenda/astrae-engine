@@ -14,16 +14,21 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
+mod depth;
+use depth::{FORWARD_DEPTH, ForwardDepth};
 pub(crate) mod detail;
 mod frame;
 mod instances;
 mod mipmap;
 mod motion;
 mod outline;
+mod program;
+pub use program::validate_material_shader;
 mod reflection;
 mod resources;
 mod setup;
 mod shadows;
+mod surface;
 
 pub use frame::*;
 use instances::InstanceBuffers;
@@ -60,6 +65,8 @@ struct CameraUniform {
     // Scale and offset from the local viewport to full-frame UVs.
     screen_uv: [f32; 4],
     focus: [u32; 4],
+    fog: [f32; 4],
+    fog_start: [f32; 4],
 }
 
 impl CameraUniform {
@@ -94,6 +101,8 @@ impl CameraUniform {
             .to_cols_array_2d(),
             contact_shadows: contact_shadows.map_or([0.0; 4], ContactShadows::uniform),
             screen_uv: [1.0, 1.0, 0.0, 0.0],
+            fog: frame.post.fog.uniform(),
+            fog_start: [frame.post.fog.start, 0., 0., 0.],
             focus: frame
                 .reveal()
                 .map_or([0; 4], |wave| [wave.subject[0], wave.subject[1], 0, 0]),
@@ -124,6 +133,7 @@ struct MaterialUniform {
     grout_color: [f32; 4],
     tile_grid: [f32; 4],
     surface_options: [f32; 4],
+    surface: surface::Uniform,
 }
 
 fn indent_slots(indent: Option<Indent>) -> ([f32; 4], [f32; 4]) {
@@ -160,7 +170,7 @@ struct InstanceData {
 }
 
 const MODEL_VERTEX_ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
-    0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Uint16x4, 4 => Float32x4,
+    0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Uint16x4, 4 => Float32x4,
     5 => Float32x4
 ];
 const INSTANCE_ATTRS: [wgpu::VertexAttribute; 10] = wgpu::vertex_attr_array![
@@ -170,7 +180,7 @@ const INSTANCE_ATTRS: [wgpu::VertexAttribute; 10] = wgpu::vertex_attr_array![
 
 const MODEL_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
     Some(wgpu::VertexBufferLayout {
-        array_stride: size_of::<astrae_assets::model::ModelVertex>() as u64,
+        array_stride: size_of::<surface::Vertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &MODEL_VERTEX_ATTRS,
     }),
@@ -181,12 +191,29 @@ const MODEL_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
     }),
 ];
 
+// In point mode every source vertex instantiates a quad. A zero stride
+// reuses the one object transform for all six corners without duplicating data.
+const POINT_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
+    Some(wgpu::VertexBufferLayout {
+        array_stride: size_of::<surface::Vertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &MODEL_VERTEX_ATTRS,
+    }),
+    Some(wgpu::VertexBufferLayout {
+        array_stride: 0,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &INSTANCE_ATTRS,
+    }),
+];
+
 struct GpuTexture {
     view: wgpu::TextureView,
     version: u64,
 }
 
 struct GpuMaterial {
+    buffer: wgpu::Buffer,
+    surface: Option<surface::Authored>,
     bind_group: wgpu::BindGroup,
     alpha_mode: AlphaMode,
     double_sided: bool,
@@ -317,6 +344,7 @@ fn shadow_maps_dirty(previous: Option<&ShadowKey>, next: Option<&ShadowKey>) -> 
 /// reaches this particular face, even if the camera cannot see the caster.
 #[derive(Clone, Copy, PartialEq)]
 struct ShadowCaster {
+    material: Option<(PbrMaterialId, u64)>,
     mesh: ModelMeshId,
     version: u64,
     transform: Mat4,
@@ -357,9 +385,23 @@ fn object_bounds(
     if object.billboards || object.outline_only || object.outline || object.paper_motion.is_some() {
         return None;
     }
+    let surface = assets.surface_data(object.material).map(|d| &d.params);
+    if surface.is_some_and(|m| {
+        m.billboard != astrae_assets::materials::Billboard::Disabled
+            || m.fixed_size
+            || m.point_size.is_some()
+            || m.fov_override.is_some()
+    }) {
+        return None;
+    }
     let mut bounds = assets
         .model_mesh_bounds(object.mesh, joints)?
         .transformed(object.transform);
+    if let Some(surface) = surface {
+        let padding = Vec3::splat(surface.grow.abs());
+        bounds.min -= padding;
+        bounds.max += padding;
+    }
     if let Some(indent) = object.indent {
         let padding = Vec3::splat(indent.depth.abs());
         bounds.min -= padding;
@@ -376,11 +418,17 @@ struct AuthoredEnvironment {
 }
 
 pub struct PbrRenderer {
+    surface_layout: wgpu::PipelineLayout,
+    surface_pipelines: HashMap<(surface::PipelineKey, Option<Arc<str>>), wgpu::RenderPipeline>,
+    fallback_array: wgpu::TextureView,
     pipelines: Pipelines,
     reflection_pipelines: Pipelines,
     outline: outline::OutlinePass,
     contact_prepass: [wgpu::RenderPipeline; 2],
+    surface_contact: [wgpu::RenderPipeline; 4],
+    surface_shadow: [wgpu::RenderPipeline; 2],
     contact_depth: Option<wgpu::TextureView>,
+    opaque_color: Option<wgpu::TextureView>,
     contact_fallback: wgpu::TextureView,
     contact_prepass_group: wgpu::BindGroup,
     cached_shadows: Option<ShadowKey>,
@@ -420,7 +468,7 @@ pub struct PbrRenderer {
     detail: Option<detail::DetailPass>,
     motion: Option<motion::MotionPass>,
     motion_shader: wgpu::ShaderModule,
-    depth: wgpu::TextureView,
+    depth: ForwardDepth,
     size: [u32; 2],
     meshes: HashMap<ModelMeshId, GpuMesh>,
     mesh_versions: HashMap<ModelMeshId, u64>,
@@ -463,8 +511,9 @@ impl PbrRenderer {
             return;
         }
         self.size = [width, height];
-        self.depth = super::buffers::depth_view(&gpu.device, width, height);
+        self.depth = ForwardDepth::new(&gpu.device, width, height);
         self.contact_depth = None;
+        self.opaque_color = None;
         self.outline.reset_targets();
         self.detail = None;
         self.forward_group = None;
@@ -575,6 +624,14 @@ impl PbrRenderer {
                     resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(
+                        self.opaque_color
+                            .as_ref()
+                            .unwrap_or(&self.reflection_fallback),
+                    ),
+                },
+                wgpu::BindGroupEntry {
                     binding: 9,
                     resource: wgpu::BindingResource::TextureView(contact_depth),
                 },
@@ -592,37 +649,81 @@ impl PbrRenderer {
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         lit: bool,
+        opaque_copy: Option<&wgpu::TextureView>,
     ) {
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("PBR forward pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(frame.clear),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Store,
+        let first = if opaque_copy.is_some() {
+            instances::Phase::Opaque
+        } else {
+            instances::Phase::All
+        };
+        for phase in
+            std::iter::once(first).chain(opaque_copy.map(|_| instances::Phase::Transparent))
+        {
+            let resume = phase == instances::Phase::Transparent;
+            if resume && let Some(copy) = opaque_copy {
+                encoder.copy_texture_to_texture(
+                    color.texture().as_image_copy(),
+                    copy.texture().as_image_copy(),
+                    copy.texture().size(),
+                );
+            }
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("PBR forward pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: if resume {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(frame.clear)
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: if resume {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(1.0)
+                        },
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: Some(wgpu::Operations {
+                        load: if resume {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(0)
+                        },
+                        store: if phase == instances::Phase::Opaque {
+                            wgpu::StoreOp::Store
+                        } else {
+                            wgpu::StoreOp::Discard
+                        },
+                    }),
                 }),
-                stencil_ops: None,
-            }),
-            timestamp_writes: None,
-            ..Default::default()
-        });
-        pass.set_viewport(0.0, 0.0, frame.viewport[0], frame.viewport[1], 0.0, 1.0);
-        pass.set_vertex_buffer(1, self.geometry.instances.slice(..));
-        pass.set_bind_group(0, frame_group, &[]);
-        if frame.post.skybox && lit {
-            pass.set_pipeline(&self.skybox_pipeline);
-            pass.draw(0..3, 0..1);
+                timestamp_writes: None,
+                ..Default::default()
+            });
+            pass.set_viewport(0.0, 0.0, frame.viewport[0], frame.viewport[1], 0.0, 1.0);
+            pass.set_vertex_buffer(1, self.geometry.instances.slice(..));
+            pass.set_bind_group(0, frame_group, &[]);
+            if frame.post.skybox && lit && !resume {
+                pass.set_pipeline(&self.skybox_pipeline);
+                pass.draw(0..3, 0..1);
+            }
+            self.draw_objects(
+                &mut pass,
+                frame,
+                &self.geometry,
+                visible,
+                &self.pipelines,
+                phase,
+            );
         }
-        self.draw_objects(&mut pass, frame, &self.geometry, visible, &self.pipelines);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -638,6 +739,7 @@ impl PbrRenderer {
         reflected: Option<&PbrFrame<'_>>,
     ) -> Result<()> {
         self.sync_assets(gpu, assets);
+        self.prepare_surface_pipelines(&gpu.device, frame, false);
         let render_size = [
             frame.viewport[0].round().max(1.0) as u32,
             frame.viewport[1].round().max(1.0) as u32,
@@ -668,7 +770,38 @@ impl PbrRenderer {
             .map(|bounds| bounds.is_none_or(|b| frustum.intersects_bounds(b.min, b.max)))
             .collect();
         let contact_shadows = frame.active_contacts(lit);
-        if contact_shadows.is_some() && self.contact_depth.is_none() {
+        let mut proximity = false;
+        let mut refract = false;
+        for (obj, &visible) in frame.objects.iter().zip(&visible) {
+            if visible
+                && let Some(surface) = self
+                    .materials
+                    .get(&obj.material)
+                    .and_then(|m| m.surface.as_ref())
+            {
+                proximity |= surface.proximity;
+                refract |= surface.refraction;
+            }
+        }
+        if refract && self.opaque_color.is_none() {
+            self.opaque_color = Some(
+                gpu.device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("Opaque colour for refraction"),
+                        size: self.post.scene_view().texture().size(),
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: HDR_FORMAT,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default()),
+            );
+            self.forward_group = None;
+        }
+        let need_depth = contact_shadows.is_some() || proximity;
+        if need_depth && self.contact_depth.is_none() {
             self.contact_depth = Some(super::buffers::depth_view(
                 &gpu.device,
                 render_size[0],
@@ -676,12 +809,16 @@ impl PbrRenderer {
             ));
             self.forward_group = None;
         }
-        let camera = CameraUniform::forward(
+        let mut camera = CameraUniform::forward(
             frame,
             lit,
             self.authored_environment.is_some(),
             contact_shadows,
         );
+        camera.environment[3] = f32::from(refract);
+        if proximity {
+            camera.inverse_view_projection = frame.view_projection.inverse().to_cols_array_2d();
+        }
         gpu.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera));
         let mut shadow_lights: Vec<(usize, Light)> = Vec::new();
@@ -772,11 +909,21 @@ impl PbrRenderer {
             );
         }
         // Camera motion affects the forward pass, not the world-space shadow maps.
-        let shadow_key = geometry.as_ref().map(|geometry| ShadowKey {
-            revision: geometry.revision,
-            point: shadow_lights.clone(),
-            directional: directional_shadow_light,
-        });
+        let shadow_key = geometry
+            .as_ref()
+            .filter(|_| {
+                !frame.objects.iter().any(|o| {
+                    self.materials
+                        .get(&o.material)
+                        .and_then(|m| m.surface.as_ref())
+                        .is_some_and(|s| s.camera_dependent && s.casts_shadows)
+                })
+            })
+            .map(|geometry| ShadowKey {
+                revision: geometry.revision,
+                point: shadow_lights.clone(),
+                directional: directional_shadow_light,
+            });
         if lit && shadow_maps_dirty(self.cached_shadows.as_ref(), shadow_key.as_ref()) {
             for (index, (_, light)) in shadow_lights.iter().enumerate() {
                 for face in 0..SHADOW_FACES {
@@ -820,7 +967,7 @@ impl PbrRenderer {
             }
         }
         let frame_group = self.forward_group.as_ref().unwrap();
-        if contact_shadows.is_some() {
+        if need_depth {
             self.render_contact_prepass(
                 encoder,
                 frame,
@@ -837,8 +984,9 @@ impl PbrRenderer {
             &visible,
             frame_group,
             self.post.scene_view(),
-            &self.depth,
+            &self.depth.target,
             lit,
+            self.opaque_color.as_ref().filter(|_| refract),
         );
         self.outline.encode(
             gpu,
@@ -850,7 +998,7 @@ impl PbrRenderer {
             &self.geometry.instances,
             &self.meshes,
             self.post.scene_view(),
-            &self.depth,
+            &self.depth.sampled,
             render_size,
             render_size[1],
         );
@@ -870,7 +1018,7 @@ impl PbrRenderer {
                 encoder,
                 assets,
                 render_size,
-                &self.depth,
+                &self.depth.target,
                 frame_group,
                 &self.geometry.instances,
                 frame.objects,
@@ -885,7 +1033,7 @@ impl PbrRenderer {
             None
         };
         self.post
-            .composite(gpu, encoder, &self.depth, target, frame, motion);
+            .composite(gpu, encoder, &self.depth.sampled, target, frame, motion);
         Ok(())
     }
 }

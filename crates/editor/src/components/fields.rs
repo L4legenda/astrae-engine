@@ -25,17 +25,6 @@ pub struct Vector3Response {
     pub dragging: bool,
 }
 
-impl Vector3Response {
-    /// Apply edited axes to a single value array.
-    pub fn apply(&self, values: &mut [f32; 3]) {
-        for (target, value) in values.iter_mut().zip(self.values) {
-            if let Some(value) = value {
-                *target = value;
-            }
-        }
-    }
-}
-
 impl<'a> Vector3Field<'a> {
     pub fn new(label: &'a str, rows: &'a [[f32; 3]], speed: f32) -> Self {
         Self {

@@ -123,6 +123,8 @@ pub(super) fn card(
             "Персонаж".to_owned(),
             portrait.map(|_| Kind::Image),
         )
+    } else if astrae_assets::files::is_material(&entry.path) {
+        (Icon::Material, AMBER, "Материал 3D".to_owned(), None)
     } else if extension == "FOG" {
         (Icon::Fog, BLUE, "Пресет тумана".to_owned(), None)
     } else if entry.path.to_string_lossy().ends_with(".env.json") {

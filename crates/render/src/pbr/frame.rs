@@ -184,6 +184,7 @@ pub struct PostProcess {
     pub temporal_view: u32,
     /// Draw the installed HDRI behind the geometry.
     pub skybox: bool,
+    pub fog: astrae_assets::lighting::DistanceFog,
     /// Apply a one-code-value dither before 8-bit sRGB output.
     pub deband_dither: bool,
     pub contact_shadows: Option<ContactShadows>,
@@ -211,6 +212,7 @@ impl Default for PostProcess {
             anti_aliasing: AntiAliasing::Off,
             temporal_view: 0,
             skybox: false,
+            fog: Default::default(),
             deband_dither: false,
             contact_shadows: None,
             transparent_background: false,

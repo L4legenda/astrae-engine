@@ -71,6 +71,7 @@ pub struct Environment {
     pub hdri_brightness: f32,
     pub hdri_rotation: f32,
     pub hdri_background: bool,
+    pub fog: astrae_assets::lighting::DistanceFog,
 }
 
 impl Default for Environment {
@@ -86,6 +87,7 @@ impl Default for Environment {
             hdri_brightness: 1000.0,
             hdri_rotation: 0.0,
             hdri_background: true,
+            fog: Default::default(),
         }
     }
 }
@@ -198,6 +200,11 @@ pub fn load_with_pivots(
             let model_id = assets
                 .load_model(&model_path)
                 .with_context(|| format!("{}: loading {}", path.display(), relative.display()))?;
+            let mut prepared = astrae_assets::materials::PreparedMaterials::default();
+            if let Some(slots) = &node.material {
+                assets.prepare_surfaces(root, slots, Some(model_id), &mut prepared)?;
+            }
+            let mut surface = 0;
             let model = assets.model(model_id);
             let poses = model.rest_pose();
             let node_matrices = model.world_matrices(&poses);
@@ -209,29 +216,33 @@ pub fn load_with_pivots(
                 if node.primitives.is_empty() {
                     continue;
                 }
-                if let Some(skin) = node.skin {
+                let skin = node.skin.map(|skin| {
                     let slot = joint_sets.len();
                     joint_sets.push(model.joint_matrices(skin, &node_matrices));
-                    for primitive in &node.primitives {
-                        objects.push(SceneObject {
-                            motion_id: None,
-                            mesh: primitive.mesh,
-                            material: primitive.material,
-                            transform: matrix,
-                            skin: Some(slot),
-                        });
-                    }
+                    slot
+                });
+                let transform = if skin.is_some() {
+                    matrix
                 } else {
-                    let transform = matrix * node_matrix * node.mesh_transform;
-                    for primitive in &node.primitives {
+                    matrix * node_matrix * node.mesh_transform
+                };
+                for primitive in &node.primitives {
+                    let ids = prepared.surface(surface);
+                    let ids = if ids.is_empty() {
+                        std::slice::from_ref(&primitive.material)
+                    } else {
+                        ids
+                    };
+                    for &material in ids {
                         objects.push(SceneObject {
                             motion_id: None,
                             mesh: primitive.mesh,
-                            material: primitive.material,
+                            material,
                             transform,
-                            skin: None,
+                            skin,
                         });
                     }
+                    surface += 1;
                 }
             }
             if !pivot_parts.is_empty() {
@@ -299,6 +310,7 @@ pub fn load_with_pivots(
         environment.ambient_brightness = env.ambient / 0.004;
         environment.exposure_ev100 = astrae_assets::lighting::BEVY_NEUTRAL_EV100 - env.exposure;
         environment.hdri_background = env.background;
+        environment.fog = env.fog;
         environment.hdri_rotation = env.rotation_degrees;
         environment.hdri_brightness = env.intensity * 1000.;
         environment.hdri = None;

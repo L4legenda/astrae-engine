@@ -30,6 +30,7 @@ impl PbrRenderer {
         let Some([x, y, width, height]) = mirror_rect(assets, frame, size) else {
             return Ok(());
         };
+        self.prepare_surface_pipelines(&gpu.device, frame, true);
         let recreate = self
             .reflection
             .as_ref()
@@ -58,7 +59,7 @@ impl PbrRenderer {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
+                format: FORWARD_DEPTH,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats: &[],
             });
@@ -115,6 +116,8 @@ impl PbrRenderer {
             contact_shadows: [0.0; 4],
             screen_uv: [1.0, 1.0, 0.0, 0.0],
             focus: [0; 4],
+            fog: frame.post.fog.uniform(),
+            fog_start: [frame.post.fog.start, 0., 0., 0.],
         };
         gpu.queue.write_buffer(
             &self.reflection_camera_buffer,
@@ -174,6 +177,10 @@ impl PbrRenderer {
                     resource: wgpu::BindingResource::Sampler(&self.shadow_sampler),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 13,
+                    resource: wgpu::BindingResource::TextureView(&self.reflection_fallback),
+                },
+                wgpu::BindGroupEntry {
                     binding: 9,
                     resource: wgpu::BindingResource::TextureView(&self.contact_fallback),
                 },
@@ -202,7 +209,10 @@ impl PbrRenderer {
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Discard,
                 }),
-                stencil_ops: None,
+                stencil_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0),
+                    store: wgpu::StoreOp::Discard,
+                }),
             }),
             timestamp_writes: None,
             ..Default::default()
@@ -220,6 +230,7 @@ impl PbrRenderer {
             buffers,
             &visible,
             &self.reflection_pipelines,
+            instances::Phase::All,
         );
         Ok(())
     }

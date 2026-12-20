@@ -68,3 +68,76 @@ fn bevy_photometric_units_match_the_level_renderer() {
     assert!((exposure - 0.35_f32.exp2()).abs() < 0.0001);
     assert!((imported_exposure(6.65).exp2() - exposure * 0.5).abs() < 0.0001);
 }
+
+#[test]
+fn material_overrides_and_fog_reach_the_game_in_pass_order() {
+    use astrae_assets::materials::{
+        Material3d, MaterialFile, MaterialSlots, MaterialStack, ProjectMaterial, Transparency,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("orb.glb"), include_bytes!("../assets/orb.glb")).unwrap();
+    let mut document = Document::new("Материалы".into());
+    document.environment.fog.enabled = true;
+    document.environment.fog.density = 0.8;
+    let mut node = Node::new(1, "Орбита".into(), Some("orb.glb".into()));
+    let base = Material3d {
+        name: "Каркас".into(),
+        metallic: 0.91,
+        roughness: 0.17,
+        ..Default::default()
+    };
+    let detail = Material3d {
+        name: "Линии".into(),
+        transparency: Transparency::Scissor,
+        cast_shadows: false,
+        ..Default::default()
+    };
+    let overlay = Material3d {
+        name: "Напыление".into(),
+        transparency: Transparency::Alpha,
+        opacity: 0.15,
+        ..Default::default()
+    };
+    let file = MaterialFile::new(std::path::Path::new("finish.material3d")).unwrap();
+    std::fs::write(
+        root.join(&file.path),
+        ProjectMaterial::encode(MaterialStack {
+            base: overlay.clone(),
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    node.material = Some(Box::new(MaterialSlots {
+        all: Some(MaterialStack {
+            file: None,
+            base: base.clone(),
+            passes: vec![detail.clone()],
+        }),
+        overlay: Some(MaterialStack::follow(file)),
+        ..Default::default()
+    }));
+    document.nodes.push(node);
+    let scene = root.join("test.scene");
+    let packed = root.join("test.sceneb");
+    std::fs::write(&scene, native::save(&document, true).unwrap().0).unwrap();
+    std::fs::write(&packed, native::cook(&scene, root).unwrap()).unwrap();
+    for file in [scene, packed] {
+        let mut assets = Assets::default();
+        let level = load(&file, root, &mut assets).unwrap();
+        assert_eq!(level.environment.fog, document.environment.fog);
+        assert!(!level.objects.is_empty());
+        assert!(level.objects.len().is_multiple_of(3));
+        for passes in level.objects.chunks_exact(3) {
+            for (draw, material) in passes.iter().zip([&base, &detail, &overlay]) {
+                assert_eq!(draw.mesh, passes[0].mesh);
+                assert_eq!(
+                    &assets.surface_data(draw.material).unwrap().params,
+                    material
+                );
+            }
+        }
+    }
+}

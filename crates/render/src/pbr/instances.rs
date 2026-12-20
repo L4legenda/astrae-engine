@@ -111,6 +111,13 @@ fn back_to_front<K>(draws: &mut [(K, u32)], depth: impl Fn(usize) -> f32) {
     draws.sort_by(|a, b| depth(b.1 as usize).total_cmp(&depth(a.1 as usize)));
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Phase {
+    All,
+    Opaque,
+    Transparent,
+}
+
 impl PbrRenderer {
     pub(super) fn draw_objects(
         &self,
@@ -119,7 +126,9 @@ impl PbrRenderer {
         buffers: &InstanceBuffers,
         visible: &[bool],
         pipelines: &Pipelines,
+        phase: Phase,
     ) {
+        let reflected = std::ptr::eq(pipelines, &self.reflection_pipelines);
         let mut bound_mesh = None;
         let mut bound_material = None;
         // Keep discard out of the ordinary opaque pass. On tile-based GPUs this
@@ -129,7 +138,7 @@ impl PbrRenderer {
         } else {
             &pipelines.mask
         };
-        let mut stages = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut stages: [Vec<_>; 6] = std::array::from_fn(|_| Vec::new());
         for (index, object) in frame.objects.iter().enumerate() {
             if !visible[index] || object.outline_only {
                 continue;
@@ -138,13 +147,36 @@ impl PbrRenderer {
                 continue;
             };
             let stage = match material.alpha_mode_at(object.opacity) {
-                AlphaMode::Opaque if object.assembly_progress.is_some() => 1,
+                AlphaMode::Opaque
+                    if object.assembly_progress.is_some()
+                        || material
+                            .surface
+                            .as_ref()
+                            .is_some_and(|s| s.silhouette.is_some()) =>
+                {
+                    1
+                }
                 AlphaMode::Opaque => 0,
                 AlphaMode::Mask => 1,
                 AlphaMode::Blend => 2,
                 AlphaMode::Add => 3,
             };
-            stages[stage].push(((object.mesh, object.material), index as u32));
+            if (phase == Phase::Opaque && stage >= 2) || (phase == Phase::Transparent && stage < 2)
+            {
+                continue;
+            }
+            let draw = ((object.mesh, object.material), index as u32);
+            if material.surface.as_ref().is_some_and(|s| s.prepass) {
+                stages[4].push(draw);
+            }
+            if material
+                .surface
+                .as_ref()
+                .is_some_and(|s| s.silhouette.is_some())
+            {
+                stages[5].push(draw);
+            }
+            stages[stage].push(draw);
         }
         // Stable ordering preserves authored layers on coplanar surfaces.
         // Use each camera's depth, including orthographic and reflected views.
@@ -155,12 +187,30 @@ impl PbrRenderer {
             );
             frame.view_projection.project_point3(center).z
         });
-        for (draws, (pipelines, merge)) in stages.into_iter().zip([
-            (opaque, true),
-            (&pipelines.mask, true),
-            (&pipelines.blend, false),
-            (&pipelines.additive, false),
-        ]) {
+        let [opaque_draws, masks, blends, adds, prepass, effects] = stages;
+        #[derive(Clone, Copy)]
+        enum DrawPhase {
+            Surface,
+            Depth,
+            Silhouette,
+        }
+        for (mut draws, pipelines, merge, phase) in [
+            (opaque_draws, opaque, true, DrawPhase::Surface),
+            (masks, &pipelines.mask, true, DrawPhase::Surface),
+            (prepass, &pipelines.mask, true, DrawPhase::Depth),
+            (blends, &pipelines.blend, false, DrawPhase::Surface),
+            (adds, &pipelines.additive, false, DrawPhase::Surface),
+            (effects, &pipelines.blend, false, DrawPhase::Silhouette),
+        ] {
+            let priority = |((_, id), _): &((ModelMeshId, PbrMaterialId), u32)| {
+                self.materials[id]
+                    .surface
+                    .as_ref()
+                    .map_or(0, |s| s.priority)
+            };
+            if draws.iter().any(|d| priority(d) != 0) {
+                draws.sort_by_key(priority);
+            }
             let mut bound_variant = None;
             let mut draws = draws.into_iter().peekable();
             while let Some(((mesh_id, material_id), instances)) =
@@ -171,7 +221,25 @@ impl PbrRenderer {
                 };
                 let material = &self.materials[&material_id];
                 let variant = usize::from(material.double_sided);
-                if bound_variant != Some(variant) {
+                if let Some(surface) = &material.surface {
+                    let mut key = surface.key;
+                    if frame.objects[instances.start as usize].opacity < 1. {
+                        key = key.faded();
+                    }
+                    if reflected {
+                        key = key.reflected();
+                    }
+                    key = match phase {
+                        DrawPhase::Depth => key.prepass(),
+                        DrawPhase::Silhouette => {
+                            key.silhouette(surface.silhouette.unwrap_or_default())
+                        }
+                        DrawPhase::Surface => key,
+                    };
+                    pass.set_stencil_reference(surface.reference);
+                    pass.set_pipeline(&self.surface_pipelines[&(key, surface.program_for(key))]);
+                    bound_variant = None;
+                } else if bound_variant != Some(variant) {
                     pass.set_pipeline(&pipelines[variant]);
                     bound_variant = Some(variant);
                 }
@@ -184,10 +252,29 @@ impl PbrRenderer {
                     pass.set_bind_group(1, &material.bind_group, &[]);
                     bound_material = Some(material_id);
                 }
-                pass.draw_indexed(0..mesh.index_count, 0, instances);
+                if material.surface.as_ref().is_some_and(|s| s.key.points) {
+                    draw_points(pass, mesh, buffers, instances);
+                } else {
+                    pass.draw_indexed(0..mesh.index_count, 0, instances);
+                }
             }
         }
     }
+}
+
+pub(super) fn draw_points(
+    pass: &mut wgpu::RenderPass<'_>,
+    mesh: &GpuMesh,
+    buffers: &InstanceBuffers,
+    instances: std::ops::Range<u32>,
+) {
+    let vertices = (mesh.vertices.size() / size_of::<surface::Vertex>() as u64) as u32;
+    for object in instances {
+        let offset = u64::from(object) * size_of::<InstanceData>() as u64;
+        pass.set_vertex_buffer(1, buffers.instances.slice(offset..));
+        pass.draw(0..6, 0..vertices);
+    }
+    pass.set_vertex_buffer(1, buffers.instances.slice(..));
 }
 
 #[cfg(test)]

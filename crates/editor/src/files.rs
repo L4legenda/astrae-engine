@@ -11,6 +11,7 @@ use astrae_assets::{
 use bevy_scene_format::Revision;
 
 pub mod images;
+pub mod material;
 pub mod model;
 pub mod operations;
 pub mod pair;
@@ -124,6 +125,16 @@ pub fn remap(doc: &mut Document, old: &Path, new: &Path) -> bool {
         .native
         .as_mut()
         .is_some_and(|source| source.remap(|path| mapped(path, old, new)));
+    for slots in doc.nodes.iter_mut().filter_map(|n| n.material.as_mut()) {
+        slots.edit_references(|path, _| {
+            if Path::new(path).starts_with(old) {
+                *path = mapped(Path::new(path), old, new)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                changed = true;
+            }
+        });
+    }
     for path in doc
         .environment
         .map
@@ -271,7 +282,10 @@ fn reference_writes(root: &Path, old: &Path, new: &Path) -> Result<Vec<PendingWr
     for entry in entries.into_iter().filter(|entry| !entry.directory) {
         let path = root.join(&entry.path);
         let previous;
-        let change = if project_files::is_narrative(&entry.path) {
+        let change = if project_files::is_material(&entry.path) {
+            previous = bevy_scene_format::read_limited(&path, material::LIMIT)?;
+            material::rewrite(&previous, old, new)
+        } else if project_files::is_narrative(&entry.path) {
             previous = bevy_scene_format::read_limited(&path, 8 * 1024 * 1024)?;
             rewrite_narrative(&previous, &entry.path, old, new)
         } else if native::is_source(&entry.path) {

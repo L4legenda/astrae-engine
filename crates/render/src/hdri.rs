@@ -169,7 +169,7 @@ struct Panorama {
 }
 
 /// A self-contained studio for material inspection, even in projects without HDRIs.
-pub(crate) fn preview_studio() -> Result<EnvironmentMaps> {
+pub fn preview_studio() -> Result<EnvironmentMaps> {
     let (width, height) = (256, 128);
     let mut pixels = Vec::with_capacity((width * height * 3) as usize);
     let key = Vec3::new(-0.65, 0.72, 0.50).normalize();

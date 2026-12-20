@@ -1,3 +1,4 @@
+pub(crate) mod sample;
 mod scene;
 
 use anyhow::Result;
@@ -24,6 +25,7 @@ pub struct ViewportContent<'a> {
 }
 
 pub struct Preview {
+    material_image: sample::MaterialImage,
     viewport: PreviewTarget,
     last_viewport: Option<ViewportFrame>,
     camera_image: Option<CameraImage>,
@@ -41,6 +43,7 @@ impl Preview {
     }
     pub fn new(gpu: &Gpu, ui: &mut egui_wgpu::Renderer) -> Self {
         Self {
+            material_image: sample::MaterialImage::new(gpu, ui),
             viewport: PreviewTarget::new(gpu, ui, [1, 1]),
             last_viewport: None,
             camera_image: None,
@@ -112,7 +115,7 @@ impl Preview {
                 grid: view.grid && !view.piloting(),
             },
         };
-        if self.last_viewport != Some(frame) {
+        if self.last_viewport != Some(frame) || scene.materials_main.material_time().is_some() {
             self.viewport.encode(
                 gpu,
                 encoder,
@@ -177,7 +180,7 @@ impl Preview {
             return Ok(());
         };
         let state = (camera, light, scene.revision);
-        if image.last == Some(state) {
+        if image.last == Some(state) && scene.materials_camera.material_time().is_none() {
             return Ok(());
         }
         image.target.encode(

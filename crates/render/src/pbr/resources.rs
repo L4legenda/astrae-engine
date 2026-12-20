@@ -155,6 +155,7 @@ impl PbrRenderer {
                 self.textures.insert(id, GpuTexture { view, version });
             }
             self.cached_shadows = None;
+            self.shadow_faces.fill_with(ShadowLayer::default);
             if levels > 1 {
                 self.mipmaps.generate(
                     &gpu.device,
@@ -169,8 +170,18 @@ impl PbrRenderer {
         }
         for index in assets.pbr_material_ids() {
             let id = PbrMaterialId(index);
-            if self.materials.contains_key(&id) {
-                continue;
+            let data = assets.surface_data(id);
+            let authored = data.map(|data| surface::Authored::new(assets, id, data));
+            if let Some(existing) = self.materials.get(&id) {
+                match (&existing.surface, &authored) {
+                    (None, None) => continue,
+                    (Some(old), Some(next))
+                        if old.version == next.version && old.bindings == next.bindings =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let material = assets.pbr_material(id);
             let (metallic, roughness, unlit) = (
@@ -189,6 +200,7 @@ impl PbrRenderer {
                 .base_color_texture
                 .is_some_and(|id| assets.texture_mip_levels(id) > 1);
             let uniform = MaterialUniform {
+                surface: data.map_or_else(surface::Uniform::zeroed, surface::Uniform::new),
                 base_color: material.base_color,
                 emissive: [
                     material.emissive[0],
@@ -207,7 +219,7 @@ impl PbrRenderer {
                 ],
                 flags: [
                     f32::from(material.alpha_mode == AlphaMode::Mask),
-                    0.5,
+                    data.map_or(0.5, |d| d.params.alpha_scissor),
                     f32::from(material.woven_pattern),
                     0.0,
                 ],
@@ -230,12 +242,32 @@ impl PbrRenderer {
                     material.hover_border_width.max(0.0),
                 ],
             };
+            if let Some(existing) = self.materials.get_mut(&id)
+                && let (Some(old), Some(new)) = (&existing.surface, &authored)
+                && old.bindings == new.bindings
+            {
+                gpu.queue
+                    .write_buffer(&existing.buffer, 0, bytemuck::bytes_of(&uniform));
+                existing.surface = authored;
+                existing.alpha_mode = material.alpha_mode;
+                existing.double_sided = material.double_sided;
+                self.cached_shadows = None;
+                continue;
+            }
+            let array = authored.as_ref().and_then(|value| {
+                value
+                    .bindings
+                    .array(gpu, assets, &mut self.mipmaps, &self.sampler)
+            });
+            let sampler = authored
+                .as_ref()
+                .map(|value| value.bindings.sampler(&gpu.device));
             let buffer = gpu
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("PBR material uniform"),
                     contents: bytemuck::bytes_of(&uniform),
-                    usage: wgpu::BufferUsages::UNIFORM,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 });
             let base = material
                 .base_color_texture
@@ -272,11 +304,13 @@ impl PbrRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Sampler(if filtered {
-                            &self.mip_sampler
-                        } else {
-                            &self.sampler
-                        }),
+                        resource: wgpu::BindingResource::Sampler(sampler.as_ref().unwrap_or(
+                            if filtered {
+                                &self.mip_sampler
+                            } else {
+                                &self.sampler
+                            },
+                        )),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -298,12 +332,20 @@ impl PbrRenderer {
                         binding: 6,
                         resource: wgpu::BindingResource::TextureView(back_face),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(
+                            array.as_ref().unwrap_or(&self.fallback_array),
+                        ),
+                    },
                 ],
             });
             self.cached_shadows = None;
             self.materials.insert(
                 id,
                 GpuMaterial {
+                    buffer,
+                    surface: authored,
                     bind_group,
                     alpha_mode: material.alpha_mode,
                     double_sided: material.double_sided,
@@ -317,14 +359,14 @@ impl PbrRenderer {
                 continue;
             }
             let mesh = assets.model_mesh(id);
+            let packed = surface::vertices(assets, id);
             if let Some(existing) = self.meshes.get_mut(&id)
-                && existing.vertices.size()
-                    == std::mem::size_of_val(mesh.vertices.as_slice()) as u64
+                && existing.vertices.size() == std::mem::size_of_val(packed.as_slice()) as u64
                 && existing.indices.size() == std::mem::size_of_val(mesh.indices.as_slice()) as u64
             {
                 // Morph animation changes the positions but not the buffer capacity.
                 gpu.queue
-                    .write_buffer(&existing.vertices, 0, bytemuck::cast_slice(&mesh.vertices));
+                    .write_buffer(&existing.vertices, 0, bytemuck::cast_slice(&packed));
                 gpu.queue
                     .write_buffer(&existing.indices, 0, bytemuck::cast_slice(&mesh.indices));
                 existing.radius = mesh.radius;
@@ -336,7 +378,7 @@ impl PbrRenderer {
                 .device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("PBR mesh vertices"),
-                    contents: bytemuck::cast_slice(&mesh.vertices),
+                    contents: bytemuck::cast_slice(&packed),
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 });
             let indices = gpu
@@ -358,6 +400,13 @@ impl PbrRenderer {
             self.mesh_versions.insert(id, version);
             self.cached_shadows = None;
         }
+        self.surface_pipelines.retain(|(_, program), _| {
+            program.as_ref().is_none_or(|code| {
+                self.materials
+                    .values()
+                    .any(|m| m.surface.as_ref().and_then(|s| s.program.as_ref()) == Some(code))
+            })
+        });
         self.synced_assets = Some(key);
     }
 }

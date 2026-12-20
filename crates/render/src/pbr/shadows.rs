@@ -26,19 +26,24 @@ impl PbrRenderer {
             let Some(material) = self.materials.get(&object.material) else {
                 continue;
             };
-            if matches!(
-                material.alpha_mode_at(object.opacity),
-                AlphaMode::Blend | AlphaMode::Add
-            ) {
+            let authored = material.surface.as_ref();
+            if authored.is_some_and(|m| !m.casts_shadows)
+                || (matches!(
+                    material.alpha_mode_at(object.opacity),
+                    AlphaMode::Blend | AlphaMode::Add
+                ) && authored.is_none_or(|m| !m.prepass))
+            {
                 continue;
             }
             let Some(&version) = self.mesh_versions.get(&object.mesh) else {
                 continue;
             };
-            dynamic |= object.joints.is_some()
+            dynamic |= authored.is_some_and(|s| s.camera_dependent)
+                || object.joints.is_some()
                 || object.paper_motion.is_some()
                 || object.assembly_progress.is_some();
             self.shadow_draws.push(ShadowCaster {
+                material: authored.map(|m| (object.material, m.version)),
                 mesh: object.mesh,
                 version,
                 transform: object.transform,
@@ -77,33 +82,48 @@ impl PbrRenderer {
         pass.set_bind_group(0, &self.shadow_frame_group, &[]);
         pass.set_bind_group(2, &self.shadow_groups[layer], &[]);
         pass.set_vertex_buffer(1, self.geometry.instances.slice(..));
+        let mut variant = (false, None);
+        let mut points = false;
         let mut draws = cache
             .casters
             .iter()
             .map(|draw| {
-                (
-                    (
-                        draw.mesh,
-                        objects[draw.instance as usize].assembly_progress.is_some(),
-                    ),
-                    draw.instance,
-                )
+                let cut = objects[draw.instance as usize].assembly_progress.is_some();
+                ((draw.mesh, cut, draw.material.map(|v| v.0)), draw.instance)
             })
             .peekable();
-        let mut revealing = false;
-        while let Some(((mesh_id, cut), instances)) = next_instance_run(&mut draws, true) {
-            if revealing != cut {
-                pass.set_pipeline(if cut {
-                    &self.reveal_shadow_pipeline
-                } else {
-                    &self.shadow_pipeline
+        while let Some(((mesh_id, cut, material), instances)) = next_instance_run(&mut draws, true)
+        {
+            if variant != (cut, material) {
+                points = material.is_some_and(|id| {
+                    self.materials[&id]
+                        .surface
+                        .as_ref()
+                        .is_some_and(|s| s.key.points)
                 });
-                revealing = cut;
+                if let Some(id) = material {
+                    pass.set_pipeline(&self.surface_shadow[usize::from(points)]);
+                    pass.set_bind_group(0, &self.contact_prepass_group, &[]);
+                    pass.set_bind_group(1, &self.materials[&id].bind_group, &[]);
+                } else {
+                    pass.set_pipeline(if cut {
+                        &self.reveal_shadow_pipeline
+                    } else {
+                        &self.shadow_pipeline
+                    });
+                    pass.set_bind_group(0, &self.shadow_frame_group, &[]);
+                }
+                pass.set_bind_group(2, &self.shadow_groups[layer], &[]);
+                variant = (cut, material);
             }
             let mesh = &self.meshes[&mesh_id];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, instances);
+            if points {
+                instances::draw_points(&mut pass, mesh, &self.geometry, instances);
+            } else {
+                pass.draw_indexed(0..mesh.index_count, 0, instances);
+            }
         }
     }
 
@@ -164,7 +184,11 @@ impl PbrRenderer {
                     material.alpha_mode_at(object.opacity),
                     AlphaMode::Opaque | AlphaMode::Mask
                 );
-                (visible[index] && !object.outline_only && casts_depth)
+                let writes_depth = material
+                    .surface
+                    .as_ref()
+                    .map_or(casts_depth, |s| s.prepass || casts_depth && s.key.write);
+                (visible[index] && !object.outline_only && writes_depth)
                     .then_some(((object.mesh, object.material), index as u32))
             })
             .peekable();
@@ -176,9 +200,16 @@ impl PbrRenderer {
                 continue;
             };
             let material = &self.materials[&material_id];
-            let variant = usize::from(material.double_sided);
+            let variant = material.surface.as_ref().map_or_else(
+                || usize::from(material.double_sided),
+                |s| 2 + s.depth_variant,
+            );
             if last_variant != Some(variant) {
-                pass.set_pipeline(&self.contact_prepass[variant]);
+                pass.set_pipeline(if variant < 2 {
+                    &self.contact_prepass[variant]
+                } else {
+                    &self.surface_contact[variant - 2]
+                });
                 last_variant = Some(variant);
             }
             if last_mesh != Some(mesh_id) {
@@ -190,7 +221,11 @@ impl PbrRenderer {
                 pass.set_bind_group(1, &material.bind_group, &[]);
                 last_material = Some(material_id);
             }
-            pass.draw_indexed(0..mesh.index_count, 0, instances);
+            if material.surface.as_ref().is_some_and(|s| s.key.points) {
+                instances::draw_points(&mut pass, mesh, &self.geometry, instances);
+            } else {
+                pass.draw_indexed(0..mesh.index_count, 0, instances);
+            }
         }
     }
 }

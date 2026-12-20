@@ -111,6 +111,10 @@ impl Assets {
                     let uvs: Option<Vec<[f32; 2]>> = reader
                         .read_tex_coords(0)
                         .map(|uvs| uvs.into_f32().collect());
+                    let uv2: Option<Vec<[f32; 2]>> =
+                        reader.read_tex_coords(1).map(|v| v.into_f32().collect());
+                    let colors: Option<Vec<[f32; 4]>> =
+                        reader.read_colors(0).map(|v| v.into_rgba_f32().collect());
                     let joints: Option<Vec<[u16; 4]>> = reader
                         .read_joints(0)
                         .map(|joints| joints.into_u16().collect());
@@ -170,7 +174,11 @@ impl Assets {
                             uv,
                             joints: joint,
                             weights: weight,
-                            color: [1.0, 1.0, 1.0, 1.0],
+                            color: colors
+                                .as_ref()
+                                .and_then(|v| v.get(index))
+                                .copied()
+                                .unwrap_or([1.; 4]),
                         });
                     }
                     if normals.is_none() {
@@ -208,6 +216,9 @@ impl Assets {
                         morph_targets,
                         default_weights,
                     });
+                    if let Some(uv2) = uv2 {
+                        self.set_secondary_uvs(mesh, uv2);
+                    }
                     let material = primitive
                         .material()
                         .index()

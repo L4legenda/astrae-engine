@@ -96,6 +96,34 @@ impl Default for SceneLight {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DistanceFog {
+    pub enabled: bool,
+    pub color: [f32; 3],
+    pub start: f32,
+    pub density: f32,
+}
+impl Default for DistanceFog {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            color: [0.65, 0.72, 0.8],
+            start: 0.,
+            density: 0.04,
+        }
+    }
+}
+impl DistanceFog {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn uniform(self) -> [f32; 4] {
+        let [r, g, b] = self.color;
+        [r, g, b, if self.enabled { self.density } else { 0. }]
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Environment {
@@ -108,6 +136,8 @@ pub struct Environment {
     pub intensity: f32,
     pub rotation_degrees: f32,
     pub background: bool,
+    #[serde(skip_serializing_if = "DistanceFog::is_default")]
+    pub fog: DistanceFog,
 }
 
 impl Default for Environment {
@@ -121,6 +151,7 @@ impl Default for Environment {
             intensity: 1.,
             rotation_degrees: 0.,
             background: false,
+            fog: DistanceFog::default(),
         }
     }
 }
@@ -136,7 +167,10 @@ impl Environment {
                     .all(|value| (0. ..=1.).contains(value))
                 && (-12. ..=12.).contains(&self.exposure)
                 && (0. ..=32.).contains(&self.intensity)
-                && self.rotation_degrees.is_finite(),
+                && self.rotation_degrees.is_finite()
+                && self.fog.color.iter().all(|v| (0. ..=1.).contains(v))
+                && (0. ..=100_000.).contains(&self.fog.start)
+                && (0. ..=100.).contains(&self.fog.density),
             "invalid scene environment"
         );
         Ok(())
@@ -163,6 +197,7 @@ impl Lighting {
     pub fn needs_pbr(&self) -> bool {
         let env = &self.environment;
         env.map.is_some()
+            || env.fog.enabled
             || env.ambient != Environment::default().ambient
             || env.ambient_color != [1.; 3]
             || env.exposure != 0.

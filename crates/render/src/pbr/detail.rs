@@ -69,17 +69,14 @@ pub(super) struct DetailPass {
     pub(super) group: Option<wgpu::BindGroup>,
     outline: outline::OutlinePass,
     color: wgpu::TextureView,
-    depth: wgpu::TextureView,
+    depth: ForwardDepth,
     contact: Option<(wgpu::TextureView, wgpu::BindGroup)>,
     visible: Vec<bool>,
     scale: u32,
 }
 
 impl DetailPass {
-    fn attachments(
-        device: &wgpu::Device,
-        size: [u32; 2],
-    ) -> (wgpu::TextureView, wgpu::TextureView) {
+    fn attachments(device: &wgpu::Device, size: [u32; 2]) -> (wgpu::TextureView, ForwardDepth) {
         let limit = device.limits().max_texture_dimension_2d;
         let [width, height] = size.map(|n| n.next_multiple_of(64).min(limit));
         let color = device.create_texture(&wgpu::TextureDescriptor {
@@ -98,7 +95,7 @@ impl DetailPass {
         });
         (
             color.create_view(&Default::default()),
-            crate::buffers::depth_view(device, width, height),
+            ForwardDepth::new(device, width, height),
         )
     }
 
@@ -218,7 +215,7 @@ impl PbrRenderer {
         // receiver. Sampling the jittered base depth leaves a grid on fabric.
         if contacts.is_some() {
             if detail.contact.is_none() {
-                let allocation = detail.depth.texture().size();
+                let allocation = detail.depth.target.texture().size();
                 let depth =
                     crate::buffers::depth_view(&gpu.device, allocation.width, allocation.height);
                 let layout = self.contact_prepass[0].get_bind_group_layout(0);
@@ -247,8 +244,9 @@ impl PbrRenderer {
             &detail.visible,
             group,
             &detail.color,
-            &detail.depth,
+            &detail.depth.target,
             true,
+            None,
         );
         detail.outline.encode(
             gpu,
@@ -260,12 +258,18 @@ impl PbrRenderer {
             &self.geometry.instances,
             &self.meshes,
             &detail.color,
-            &detail.depth,
+            &detail.depth.sampled,
             size,
             native[1] * region.scale,
         );
-        self.post
-            .composite_detail(gpu, encoder, &detail.color, &detail.depth, output, region);
+        self.post.composite_detail(
+            gpu,
+            encoder,
+            &detail.color,
+            &detail.depth.sampled,
+            output,
+            region,
+        );
         self.detail = Some(detail);
         Some(rect)
     }

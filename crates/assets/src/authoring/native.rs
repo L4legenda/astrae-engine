@@ -38,6 +38,7 @@ const CAMERA: &str = "astrae.camera.v1";
 const CAMERA_LENS: &str = "astrae.camera_lens.v1";
 const PLAY_CAMERA: &str = "astrae.play_camera.v1";
 const LIGHT: &str = "astrae.directional_light.v1";
+const MATERIAL: &str = "astrae.material.v1";
 const DISPLAY: &str = "astrae.display.v1";
 const SCENE_LIGHT: &str = "astrae.light.v1";
 pub const ENVIRONMENT: &str = "astrae.environment.v1";
@@ -131,15 +132,15 @@ fn strip_editor_planes(entities: &mut [Entity], resources: &mut BTreeMap<String,
 }
 
 pub fn external_references(path: &Path) -> Result<Vec<(String, Option<String>)>> {
-    let (resources, settings) = if is_packed(path) {
+    let (resources, settings, mut entities) = if is_packed(path) {
         let bytes = format::read_limited(path, 512 << 20)?;
         let bytes = format::decompress(&bytes)?;
         let resolved = format::PackedScene::open(&bytes, None)?.unpack()?;
-        (resolved.resources, resolved.settings)
+        (resolved.resources, resolved.settings, resolved.entities)
     } else {
         let bytes = format::read_limited(path, format::MAX_SOURCE_BYTES)?;
         match Scene::from_slice(&bytes) {
-            Ok(scene) => (scene.resources, scene.settings),
+            Ok(scene) => (scene.resources, scene.settings, scene.entities),
             Err(error) => {
                 let Some(legacy) = legacy_json_from_slice(&bytes).ok().flatten() else {
                     return Err(error.into());
@@ -157,6 +158,9 @@ pub fn external_references(path: &Path) -> Result<Vec<(String, Option<String>)>>
         .into_values()
         .filter_map(|resource| Some((resource.path?, resource.uid)))
         .collect();
+    visit_material_refs(&mut entities, |path, uid| {
+        result.push((path.clone(), uid.clone()));
+    });
     let environment = if let Some(environment) = settings.get(ENVIRONMENT) {
         Some(serde_json::from_value::<Environment>(environment.clone())?)
     } else {
@@ -308,7 +312,68 @@ fn source_snapshot(scene: Scene, ids: HashMap<u64, String>, document: &Document)
     }
 }
 
+// Source components and per-instance overrides have the same texture schema.
+// Rewrite just the references. Do not expand default fields or alter unrelated
+// game components during an asset rename.
+fn visit_material_refs(
+    entities: &mut [Entity],
+    mut visit: impl FnMut(&mut String, &mut Option<String>),
+) {
+    fn walk(
+        value: &mut serde_json::Value,
+        visit: &mut impl FnMut(&mut String, &mut Option<String>),
+    ) {
+        match value {
+            serde_json::Value::Object(obj) => {
+                if let Some(file) = obj
+                    .get_mut("file")
+                    .and_then(serde_json::Value::as_object_mut)
+                    && let Some(path) = file.get("path").and_then(serde_json::Value::as_str)
+                {
+                    let mut path = path.to_owned();
+                    let mut uid = file
+                        .get("uid")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    visit(&mut path, &mut uid);
+                    file.insert("path".into(), path.into());
+                    if let Some(uid) = uid {
+                        file.insert("uid".into(), uid.into());
+                    } else {
+                        file.remove("uid");
+                    }
+                }
+                // A project file and a local draft can both contain references.
+                for (name, child) in obj.iter_mut() {
+                    if name != "file" {
+                        walk(child, visit);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    walk(child, visit);
+                }
+            }
+            _ => {}
+        }
+    }
+    for entity in entities {
+        if let Some(value) = entity.components.get_mut(MATERIAL) {
+            walk(value, &mut visit);
+        }
+        if let Some(instance) = &mut entity.instance {
+            for patch in instance.overrides.values_mut() {
+                if let Some(value) = patch.components.get_mut(MATERIAL) {
+                    walk(value, &mut visit);
+                }
+            }
+        }
+    }
+}
+
 fn bind_scene_refs(scene: &mut Scene, index: &registry::Index) {
+    visit_material_refs(&mut scene.entities, |path, uid| index.read_ref(path, uid));
     for resource in scene.resources.values_mut() {
         if let Some(path) = &mut resource.path {
             let original = path.clone();
@@ -385,6 +450,10 @@ pub fn project_level(scene: &ResolvedScene, root: &Path) -> Result<Document> {
             && let Ok(color) = serde_json::from_value(display["color"].clone())
         {
             node.color = color;
+        }
+        if let Some(value) = entity.components.get(MATERIAL) {
+            node.material = serde_json::from_value(value.clone())
+                .with_context(|| format!("material on {}", entity.id))?;
         }
         node.light = entity_light(entity)?;
         node.visible = entity_visible(entity);

@@ -16,6 +16,8 @@ struct Camera {
     screen_uv: vec4<f32>,
     // Half-open instance range of the detail or reveal subject, empty for normal views.
     focus: vec4<u32>,
+    fog: vec4<f32>,
+    fog_start: vec4<f32>,
 };
 
 struct Light {
@@ -47,6 +49,7 @@ struct Material {
     tile_grid: vec4<f32>,
     // x = print area filter, y = back face texture, z = dielectric reflectance, w = hover border width
     surface_options: vec4<f32>,
+    surface: Surface,
 };
 
 @group(0) @binding(0) var<uniform> camera: Camera;
@@ -144,7 +147,7 @@ fn paper_lift(position: vec3<f32>, time: f32, strength: f32) -> f32 {
 struct PbrVertex {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
+    @location(2) uv: vec4<f32>,
     @location(3) joints: vec4<u32>,
     @location(4) weights: vec4<f32>,
     @location(5) color: vec4<f32>,
@@ -170,7 +173,7 @@ fn vs_main(input: PbrVertex, @builtin(instance_index) instance: u32) -> VertexOu
 fn pbr_vertex(input: PbrVertex) -> VertexOutput {
     let position = input.position;
     let normal = input.normal;
-    let uv = input.uv;
+    let uv = input.uv.xy;
     let joints = input.joints;
     let weights = input.weights;
     var color = input.color;
@@ -302,7 +305,7 @@ fn pbr_vertex(input: PbrVertex) -> VertexOutput {
 fn vs_shadow(
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
+    @location(2) uv: vec4<f32>,
     @location(3) joints: vec4<u32>,
     @location(4) weights: vec4<f32>,
     @location(5) _color: vec4<f32>,
@@ -566,6 +569,12 @@ fn hover_border(uv: vec2<f32>, height: f32, width: f32, amount: f32) -> vec4<f32
     return vec4<f32>(interaction_gradient(height), amount * opacity);
 }
 
+fn distance_fog(color: vec4<f32>,world:vec3<f32>) -> vec4<f32> {
+    if (camera.fog.a <= 0. || camera.ambient.w > 0.5) { return color; }
+    let depth = max(0.,distance(world,camera.camera_position.xyz) - camera.fog_start.x);
+    return vec4<f32>(mix(camera.fog.rgb,color.rgb,exp(-depth * camera.fog.a)),color.a);
+}
+
 @fragment
 fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (dot(camera.clip_plane.xyz, input.world_position) + camera.clip_plane.w < 0.0) {
@@ -577,12 +586,12 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
     if (unassembled(input.assembly)) {
         discard;
     }
-    return shade(input, front);
+    return distance_fog(shade(input, front),input.world_position);
 }
 
 @fragment
 fn fs_opaque(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    return shade(input, front);
+    return distance_fog(shade(input, front),input.world_position);
 }
 
 fn shade(input: VertexOutput, front: bool) -> vec4<f32> {

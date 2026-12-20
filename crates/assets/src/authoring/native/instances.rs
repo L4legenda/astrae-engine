@@ -3,6 +3,11 @@ use super::*;
 
 pub fn remap_source(source: &mut Scene, remap: impl Fn(&Path) -> PathBuf) -> bool {
     let mut changed = false;
+    visit_material_refs(&mut source.entities, |path, _| {
+        let replacement = path_string(&remap(Path::new(path)));
+        changed |= *path != replacement;
+        *path = replacement;
+    });
     for resource in source.resources.values_mut() {
         if let Some(path) = &mut resource.path {
             let replacement = path_string(&remap(Path::new(path)));
@@ -43,6 +48,7 @@ impl Source {
         let scene = Arc::make_mut(&mut self.scene);
         bind_scene_refs(scene, index);
         if saving {
+            visit_material_refs(&mut scene.entities, |path, uid| index.save_ref(path, uid));
             for resource in scene.resources.values_mut() {
                 if let Some(path) = &mut resource.path {
                     index.save_ref(path, &mut resource.uid);
@@ -105,6 +111,15 @@ impl Source {
 
     pub fn remap(&mut self, remap: impl Fn(&Path) -> PathBuf) -> bool {
         let mut changed = remap_source(Arc::make_mut(&mut self.scene), &remap);
+        for node in Arc::make_mut(&mut self.inherited).values_mut() {
+            if let Some(slots) = &mut node.material {
+                slots.edit_references(|path, _| {
+                    let replacement = path_string(&remap(Path::new(path)));
+                    changed |= *path != replacement;
+                    *path = replacement;
+                });
+            }
+        }
         for path in Arc::make_mut(&mut self.links).values_mut().chain(
             Arc::make_mut(&mut self.inherited)
                 .values_mut()

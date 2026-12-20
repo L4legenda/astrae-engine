@@ -39,8 +39,10 @@ pub struct PreviewScene {
     pub cameras: Vec<(u64, Camera)>,
     pub(super) materials_main: SceneMaterials,
     pub(super) materials_camera: SceneMaterials,
-    pub(super) revision: u64,
+    pub(crate) revision: u64,
     materials: HashMap<[u32; 3], MaterialId>,
+    authored: HashMap<u64, MaterialId>,
+    material_paths: HashSet<PathBuf>,
     nodes: Vec<RenderNode>,
     node_meshes: HashMap<u64, MeshId>,
     model_paths: HashSet<PathBuf>,
@@ -74,6 +76,8 @@ impl Default for PreviewScene {
             materials_main: SceneMaterials::default(),
             materials_camera: SceneMaterials::default(),
             materials: HashMap::new(),
+            authored: HashMap::new(),
+            material_paths: HashSet::new(),
             nodes: Vec::new(),
             node_meshes: HashMap::new(),
             model_paths: HashSet::new(),
@@ -133,7 +137,8 @@ impl PreviewScene {
         if restored_model {
             self.resolved_models.clear();
         }
-        if cached_model_changed || restored_model || probe_changed {
+        let surface_changed = files.iter().any(|path| self.material_paths.contains(path));
+        if cached_model_changed || restored_model || probe_changed || surface_changed {
             self.last_tab = None;
             #[cfg(test)]
             {
@@ -191,6 +196,7 @@ impl PreviewScene {
             self.materials_main = SceneMaterials::default();
             self.materials_camera = SceneMaterials::default();
             self.materials.clear();
+            self.authored.clear();
             self.bounds.clear();
             self.resolved_models.clear();
         }
@@ -198,6 +204,7 @@ impl PreviewScene {
         self.cameras.clear();
         self.node_meshes.clear();
         self.model_paths.clear();
+        self.material_paths.clear();
         self.model_refs.clear();
         self.frame.objects.clear();
         self.legacy_lighting = doc.scene_lighting_with_poses(root, &poses);
@@ -269,15 +276,51 @@ impl PreviewScene {
                     },
                 )
             });
-            let material = *self
-                .materials
-                .entry(node.color.map(f32::to_bits))
-                .or_insert_with(|| {
-                    self.assets.add_material(Material {
-                        version: 1,
-                        base_color: node.color,
+            let custom = node.material.as_ref().and_then(|slots| {
+                let mut track = |path: &str, uid: Option<&str>| {
+                    self.material_paths.insert(root.join(path));
+                    if uid.is_some()
+                        && let Ok(resolved) =
+                            astrae_assets::authoring::resolve_asset_ref(root, Path::new(path), uid)
+                    {
+                        self.material_paths.insert(resolved);
+                    }
+                };
+                for (path, uid) in slots.references() {
+                    track(path, uid);
+                }
+                match self.assets.node_material(
+                    root,
+                    node,
+                    mesh,
+                    self.authored.get(&node.id).copied(),
+                ) {
+                    Ok(id) => {
+                        if let Some(prepared) = self.assets.prepared_materials(id) {
+                            for (path, uid) in prepared.linked_maps() {
+                                track(path, uid);
+                            }
+                        }
+                        self.authored.insert(node.id, id);
+                        Some(id)
+                    }
+                    Err(err) => {
+                        errors.push(format!("Материал «{}» · {err:#}", node.name));
+                        None
+                    }
+                }
+            });
+            let material = custom.unwrap_or_else(|| {
+                *self
+                    .materials
+                    .entry(node.color.map(f32::to_bits))
+                    .or_insert_with(|| {
+                        self.assets.add_material(Material {
+                            version: 1,
+                            base_color: node.color,
+                        })
                     })
-                });
+            });
             let radius = self.assets.mesh(mesh).radius
                 * model
                     .x_axis
@@ -326,6 +369,56 @@ impl PreviewScene {
         self.nodes
             .iter()
             .filter_map(|node| self.assets.scene_model(node.mesh))
+    }
+
+    pub(super) fn sample_sources(
+        &self,
+        node: u64,
+        surface: usize,
+    ) -> (
+        Option<astrae_assets::model::PbrMaterialId>,
+        &[astrae_assets::model::PbrMaterialId],
+    ) {
+        let source = self
+            .node_meshes
+            .get(&node)
+            .and_then(|&mesh| self.assets.surface_model(mesh))
+            .and_then(|id| self.assets.surface_sources(id).nth(surface));
+        let active = self
+            .authored
+            .get(&node)
+            .and_then(|&id| self.assets.prepared_materials(id))
+            .map_or(&[][..], |slots| slots.surface(surface));
+        (source, active)
+    }
+
+    pub(crate) fn animated_materials(&self) -> bool {
+        self.materials_main.material_time().is_some()
+    }
+
+    pub fn material_sources(
+        &self,
+        node: u64,
+        color: [f32; 3],
+    ) -> Vec<astrae_assets::materials::Material3d> {
+        let Some(&mesh) = self.node_meshes.get(&node) else {
+            return vec![];
+        };
+        let Some(model) = self.assets.surface_model(mesh) else {
+            return vec![];
+        };
+        let colored = self.assets.scene_model(mesh).is_none();
+        self.assets
+            .surface_sources(model)
+            .map(|id| {
+                let mut source =
+                    astrae_assets::materials::Material3d::from_pbr(self.assets.pbr_material(id));
+                if colored {
+                    source.albedo = color;
+                }
+                source
+            })
+            .collect()
     }
 
     pub fn pick(&self, origin: Vec3, ray: Vec3) -> Option<u64> {

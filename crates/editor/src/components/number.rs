@@ -105,6 +105,7 @@ fn adjust<T: Copy + Send + Sync + 'static>(
     value: T,
     points_per_step: f32,
     keys: i64,
+    allow_wheel: bool,
     add: impl FnOnce(T, i64) -> T,
 ) -> Option<T> {
     if response.dragged_by(egui::PointerButton::Primary) && !response.has_focus() {
@@ -132,7 +133,11 @@ fn adjust<T: Copy + Send + Sync + 'static>(
             add(start, steps as i64)
         });
     }
-    let steps = wheel(ui, response).saturating_add(keys);
+    let steps = if allow_wheel {
+        wheel(ui, response).saturating_add(keys)
+    } else {
+        keys
+    };
     (steps != 0).then(|| add(value, steps))
 }
 
@@ -161,6 +166,28 @@ pub fn value_with_mode<N: Numeric>(
     range: RangeInclusive<N>,
     speed: f64,
     deferred: bool,
+    configure: impl for<'a> FnOnce(DragValue<'a>) -> DragValue<'a>,
+) -> impl Widget {
+    value_control(value, range, speed, deferred, true, configure)
+}
+
+/// The inspector is a scrolling form. A wheel gesture here must not silently
+/// change the value under the pointer.
+pub fn inspector<N: Numeric>(
+    value: &mut N,
+    range: RangeInclusive<N>,
+    speed: f64,
+    configure: impl for<'a> FnOnce(DragValue<'a>) -> DragValue<'a>,
+) -> impl Widget {
+    value_control(value, range, speed, true, false, configure)
+}
+
+fn value_control<N: Numeric>(
+    value: &mut N,
+    range: RangeInclusive<N>,
+    speed: f64,
+    deferred: bool,
+    allow_wheel: bool,
     configure: impl for<'a> FnOnce(DragValue<'a>) -> DragValue<'a>,
 ) -> impl Widget {
     move |ui: &mut Ui| {
@@ -214,7 +241,12 @@ pub fn value_with_mode<N: Numeric>(
         } else {
             widget
         };
-        let mut response = ui.add(configure(widget)).on_hover_text(HINT);
+        let hint = if allow_wheel {
+            HINT
+        } else {
+            "Потяните влево или вправо. Shift для точной настройки.\nНажмите для ввода числа, Enter для подтверждения."
+        };
+        let mut response = ui.add(configure(widget)).on_hover_text(hint);
         let points = (step / speed) as f32;
         let next = adjust(
             ui,
@@ -222,6 +254,7 @@ pub fn value_with_mode<N: Numeric>(
             value.to_f64(),
             points,
             keys,
+            allow_wheel,
             |start, steps| {
                 // Step from the pending keyboard input, then retire the draft
                 // even if we hit a bound.
@@ -286,7 +319,7 @@ pub fn draft(
     let keys = arrow_steps(ui, edit.id);
     let next = match kind {
         DraftNumber::Integer => text.trim().parse::<i64>().ok().and_then(|n| {
-            adjust(ui, &drag, n, 6., keys, i64::saturating_add)
+            adjust(ui, &drag, n, 6., keys, true, i64::saturating_add)
                 .filter(|v| *v != n)
                 .map(|v| v.to_string())
         }),
@@ -297,7 +330,7 @@ pub fn draft(
                 text.trim().replace(',', ".").parse::<f32>().ok()
             };
             current.filter(|n| n.is_finite()).and_then(|n| {
-                adjust(ui, &drag, n, 6., keys, |start, steps| {
+                adjust(ui, &drag, n, 6., keys, true, |start, steps| {
                     (start + steps as f32).clamp(*range.start(), *range.end())
                 })
                 .filter(|v| *v != n)

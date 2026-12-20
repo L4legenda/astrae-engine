@@ -11,6 +11,7 @@ pub mod authoring;
 pub mod files;
 pub mod images;
 pub mod lighting;
+pub mod materials;
 pub mod model;
 pub mod outline;
 pub mod project;
@@ -63,6 +64,11 @@ pub struct Assets {
     mesh_paths: HashMap<PathBuf, (MeshId, Option<Vec3>)>,
     material_paths: HashMap<PathBuf, MaterialId>,
     scene_colors: HashMap<[u32; 3], MaterialId>,
+    scene_geometry: HashMap<MeshId, model::ModelId>,
+    secondary_uvs: HashMap<model::ModelMeshId, Vec<[f32; 2]>>,
+    prepared_materials: HashMap<MaterialId, materials::PreparedMaterials>,
+    material_library: materials::MaterialLibrary,
+    surface_data: HashMap<model::PbrMaterialId, materials::SurfaceData>,
     scene_models: HashMap<MeshId, Option<model::ModelId>>,
     model_meshes: Vec<model::StoredMesh>,
     pbr_id: std::sync::OnceLock<u64>,
@@ -138,6 +144,28 @@ impl Assets {
                 .entry(path)
                 .or_insert((MeshId(id.0 + offsets.mesh), color));
         }
+        for (mesh, model) in other.scene_geometry {
+            self.scene_geometry.insert(
+                MeshId(mesh.0 + offsets.mesh),
+                ModelId(model.0 + offsets.model),
+            );
+        }
+        for (mesh, uv) in other.secondary_uvs {
+            self.secondary_uvs
+                .insert(model::ModelMeshId(mesh.0 + offsets.model_mesh), uv);
+        }
+        for (id, mut value) in other.prepared_materials {
+            value.offset(offsets.pbr_material);
+            self.prepared_materials
+                .insert(MaterialId(id.0 + offsets.material), value);
+        }
+        for (id, mut data) in other.surface_data {
+            for texture in data.textures.values_mut() {
+                texture.0 += offsets.texture;
+            }
+            self.surface_data
+                .insert(model::PbrMaterialId(id.0 + offsets.pbr_material), data);
+        }
         for (mesh, model) in other.scene_models {
             self.scene_models.insert(
                 MeshId(mesh.0 + offsets.mesh),
@@ -191,6 +219,9 @@ impl Assets {
             .retain(|(path, _, _), _| !models.contains(path));
         self.mesh_paths.retain(|path, _| !models.contains(path));
         self.material_paths.retain(|path, _| !files.contains(path));
+        if files.iter().any(|path| crate::files::is_material(path)) {
+            self.material_library.clear();
+        }
         self.texture_paths
             .retain(|(path, _), _| !files.contains(path));
         self.palettes.retain(|(path, _), palette| {
@@ -290,6 +321,7 @@ impl Assets {
             } else {
                 None
             };
+            self.scene_geometry.insert(mesh, geometry);
             self.scene_models.insert(mesh, model);
         }
         Ok(mesh)

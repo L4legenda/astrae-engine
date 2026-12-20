@@ -64,7 +64,7 @@ pub(crate) fn import_file(root: &Path, folder: &Path, source: &Path) -> Result<P
     persist_copy(root, &relative, Some(temporary), 0)
 }
 
-fn persist_copy(
+pub(super) fn persist_copy(
     root: &Path,
     relative: &Path,
     mut temporary: Option<tempfile::NamedTempFile>,
@@ -138,7 +138,11 @@ fn stage_copy(
 
 pub fn document_references(document: &Document, index: &Index, root: &Path, target: &Path) -> bool {
     document.nodes.iter().any(|node| {
-        node.mesh.as_deref().is_some_and(|path| {
+        node.material.as_ref().is_some_and(|slots| {
+            slots
+                .references()
+                .any(|(path, uid)| same_asset(index, root, target, path, uid.map(str::to_owned)))
+        }) || node.mesh.as_deref().is_some_and(|path| {
             same_asset(
                 index,
                 root,
@@ -214,6 +218,14 @@ pub(crate) fn references_many(
                 SceneFormat::Legacy => {
                     let doc = Document::read(&absolute)?;
                     collect(&mut |target| Ok(document_references(&doc, index, root, target)))?;
+                }
+                SceneFormat::Flat if project_files::is_material(&entry.path) => {
+                    let material = super::material::read(root, &entry.path)?;
+                    collect(&mut |target| {
+                        Ok(material.references().any(|(path, uid)| {
+                            same_asset(index, root, target, path, uid.map(str::to_owned))
+                        }))
+                    })?;
                 }
                 SceneFormat::Flat if project_files::is_json(&entry.path) => {
                     let bytes = fs::read(&absolute)?;

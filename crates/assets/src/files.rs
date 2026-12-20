@@ -118,6 +118,10 @@ pub fn is_json(path: &Path) -> bool {
     has_extension(path, "json")
 }
 
+pub fn is_material(path: &Path) -> bool {
+    has_extension(path, "material3d")
+}
+
 pub fn is_glb(path: &Path) -> bool {
     has_extension(path, "glb")
 }

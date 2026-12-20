@@ -27,6 +27,8 @@ impl Canvas {
             .unwrap()
             .add(NodeKind::Line, None);
         let ctx = Context::default();
+        // Canvas::key simulates winit on Windows, including Ctrl+End.
+        ctx.set_os(egui::os::OperatingSystem::Windows);
         crate::theme::style(&ctx);
         Self {
             editor,

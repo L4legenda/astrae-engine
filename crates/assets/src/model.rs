@@ -541,6 +541,20 @@ impl Assets {
         true
     }
 
+    pub fn secondary_uvs(&self, mesh: ModelMeshId) -> Option<&[[f32; 2]]> {
+        self.secondary_uvs.get(&mesh).map(Vec::as_slice)
+    }
+
+    pub fn set_secondary_uvs(&mut self, mesh: ModelMeshId, coords: Vec<[f32; 2]>) {
+        if coords.len() == self.model_mesh(mesh).vertices.len()
+            && coords.iter().flatten().all(|x| x.is_finite())
+        {
+            self.secondary_uvs.insert(mesh, coords);
+            self.pbr_revision = self.pbr_revision.wrapping_add(1);
+            self.model_meshes[mesh.0].version = self.pbr_revision;
+        }
+    }
+
     pub fn model_mesh_version(&self, id: ModelMeshId) -> u64 {
         self.model_meshes.get(id.0).map_or(0, |mesh| mesh.version)
     }

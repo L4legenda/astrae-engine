@@ -42,6 +42,7 @@ pub struct SceneMaterials {
     reversed_meshes: HashMap<ModelMeshId, ModelMeshId>,
     materials: HashMap<MaterialId, PbrMaterialId>,
     geometry: Arc<PreparedGeometry>,
+    animated_since: Option<std::time::Instant>,
     revision: u64,
 }
 
@@ -57,12 +58,13 @@ impl SceneMaterials {
             lighting.environment.background && lighting.environment.map.is_some();
         if !lighting.needs_pbr()
             && !has_legacy_lighting
-            && !frame
-                .objects
-                .iter()
-                .any(|object| assets.scene_model(object.key().mesh).is_some())
+            && !frame.objects.iter().any(|object| {
+                assets.scene_model(object.key().mesh).is_some()
+                    || assets.prepared_materials(object.key().material).is_some()
+            })
         {
             self.geometry = Arc::default();
+            self.animated_since = None;
             return;
         }
 
@@ -74,7 +76,14 @@ impl SceneMaterials {
         let mut geometry = PreparedGeometry::default();
         for object in &frame.objects {
             let key = object.key();
-            if let Some(id) = assets.scene_model(key.mesh) {
+            let overrides = assets.prepared_materials(key.material);
+            let model_id = if overrides.is_some() {
+                assets.surface_model(key.mesh)
+            } else {
+                assets.scene_model(key.mesh)
+            };
+            if let Some(id) = model_id {
+                let mut surface = 0;
                 let model = assets.model(id);
                 let world = model.world_matrices(&model.rest_pose());
                 for (node, matrix) in model.nodes.iter().zip(&world) {
@@ -90,9 +99,19 @@ impl SceneMaterials {
                         object.model * *matrix * node.mesh_transform
                     };
                     for part in &node.primitives {
-                        let mut primitive = PbrObject::new(part.mesh, part.material, transform);
-                        primitive.casts_shadows = object.casts_shadows;
-                        geometry.push(primitive, joints.clone());
+                        let materials = overrides
+                            .map(|slots| slots.surface(surface))
+                            .filter(|ids| !ids.is_empty())
+                            .unwrap_or(std::slice::from_ref(&part.material));
+                        for &id in materials {
+                            let mut primitive = PbrObject::new(part.mesh, id, transform);
+                            primitive.casts_shadows = object.casts_shadows
+                                && assets
+                                    .surface_data(id)
+                                    .is_none_or(|data| data.params.cast_shadows);
+                            geometry.push(primitive, joints.clone());
+                        }
+                        surface += 1;
                     }
                 }
             } else {
@@ -137,9 +156,23 @@ impl SceneMaterials {
                     for triangle in mesh.indices.chunks_exact_mut(3) {
                         triangle.swap(1, 2);
                     }
-                    assets.add_model_mesh(mesh)
+                    let reversed = assets.add_model_mesh(mesh);
+                    if let Some(uvs) = assets.secondary_uvs(object.mesh) {
+                        assets.set_secondary_uvs(reversed, uvs.to_vec());
+                    }
+                    reversed
                 });
             }
+        }
+        if geometry.objects.iter().any(|object| {
+            assets
+                .surface_data(object.material)
+                .is_some_and(|m| m.params.animated())
+        }) {
+            self.animated_since
+                .get_or_insert_with(std::time::Instant::now);
+        } else {
+            self.animated_since = None;
         }
         self.geometry = Arc::new(geometry);
     }
@@ -147,10 +180,16 @@ impl SceneMaterials {
     /// Reuse CPU scene geometry while keeping an independent set of GPU targets and uniforms.
     pub fn share_geometry(&mut self, prepared: &Self) {
         self.background_requested = prepared.background_requested;
+        self.animated_since = prepared.animated_since;
         if !Arc::ptr_eq(&self.geometry, &prepared.geometry) {
             self.geometry = Arc::clone(&prepared.geometry);
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+
+    pub fn material_time(&self) -> Option<f32> {
+        self.animated_since
+            .map(|start| start.elapsed().as_secs_f32())
     }
 
     pub fn active(&self) -> bool {
@@ -200,6 +239,7 @@ impl SceneMaterials {
         let authored_probe = environment.map.as_deref();
         let probe =
             authored_probe.or_else(|| legacy_lighting.and_then(|light| light.probe.as_deref()));
+        let time = self.material_time().unwrap_or_default();
         let renderer = self
             .renderer
             .get_or_insert_with(|| PbrRenderer::new(gpu, format, size[0], size[1]));
@@ -230,6 +270,7 @@ impl SceneMaterials {
                     .map(|channel| channel * environment.ambient),
                 PostProcess {
                     exposure: environment.exposure.exp2(),
+                    fog: environment.fog,
                     skybox: show_background
                         && environment.background
                         && authored_probe.is_some()
@@ -270,7 +311,7 @@ impl SceneMaterials {
                 objects: &self.geometry.objects,
                 viewport: size.map(|value| value as f32),
                 clip_plane: [0., 0., 0., 1.],
-                time: 0.,
+                time,
                 post,
                 environment: if preview {
                     [1., 0.]
@@ -417,6 +458,7 @@ fn lighting_settings(
         anti_aliasing: crate::AntiAliasing::Fxaa,
         temporal_view: 0,
         skybox: false,
+        fog: Default::default(),
         deband_dither: false,
         contact_shadows: None,
         transparent_background: false,
