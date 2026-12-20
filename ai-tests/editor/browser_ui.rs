@@ -131,6 +131,31 @@ impl Rig {
 }
 
 #[test]
+fn browser_missing_files_only_appear_in_the_relink_submenu() {
+    let mut rig = Rig::new();
+    rig.editor.browser.missing = vec![("id".into(), "lost.glb".into())];
+    let drawer = rig.settle();
+    assert!(label(&drawer, "Не найдено · 1").is_none());
+    assert!(label(&drawer, "lost.glb").is_none());
+    let row = label(&drawer, "заметки.txt").unwrap();
+    let background = pos2(rig.size.x - 64., row.y);
+    rig.click(background, egui::PointerButton::Secondary);
+    let menu = rig.settle();
+    assert!(label(&menu, "lost.glb").is_none());
+    let trigger = label(&menu, "Восстановить связь").unwrap();
+    rig.frame(RawInput {
+        events: vec![Event::PointerMoved(trigger)],
+        ..Default::default()
+    });
+    let item = label(&rig.settle(), "lost.glb").unwrap();
+    rig.click(item, egui::PointerButton::Primary);
+    assert!(matches!(
+        &rig.editor.dialog,
+        Some(Dialog::Relink { uid, old, .. }) if uid == "id" && old == Path::new("lost.glb")
+    ));
+}
+
+#[test]
 fn browser_delete_and_f2_over_tree_never_target_the_old_card_or_scene() {
     let mut rig = Rig::new();
     rig.editor

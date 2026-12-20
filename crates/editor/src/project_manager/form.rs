@@ -1,4 +1,4 @@
-use super::{Action, Form, FormKind, Project, controls::row_surface, screen::compact_path};
+use super::{Action, Form, FormKind, Project, controls::row_surface, picker, screen::compact_path};
 use crate::{
     components::{
         button::Button,
@@ -14,6 +14,18 @@ use std::path::Path;
 
 impl Form {
     pub(super) fn show(&mut self, ctx: &egui::Context, logo: egui::TextureId) -> Option<Action> {
+        if let Some(picker) = &mut self.picker {
+            match picker.show(ctx) {
+                picker::Outcome::Pending => {}
+                picker::Outcome::Cancel => self.picker = None,
+                picker::Outcome::Choose(path) => {
+                    self.path = path.to_string_lossy().into_owned();
+                    self.error = None;
+                    self.picker = None;
+                }
+            }
+            return None;
+        }
         let mut action = None;
         let creating = self.kind == FormKind::Create;
         let title = if creating {
@@ -60,14 +72,14 @@ impl Form {
                     action = Some(Action::Dismiss);
                 }
                 ui.add_space(8.);
-                let editing = self.picker.is_none();
+
                 let focused = ui.memory(|memory| memory.focused());
                 let mut default_submit = focused.is_none();
                 ScrollArea::vertical()
                     .max_height((ctx.content_rect().height() * 0.94 - 146.).max(100.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.add_enabled_ui(editing, |ui| {
+                        ui.scope(|ui| {
                             ui.set_width(ui.available_width() - 8.);
                             if creating {
                                 ui.label(RichText::new("Название").size(13.).color(TEXT));
@@ -96,10 +108,7 @@ impl Form {
                             );
                             ui.horizontal(|ui| {
                                 let field = ui.add_sized(
-                                    [
-                                        ui.available_width() - if creating { 116. } else { 200. },
-                                        36.,
-                                    ],
+                                    [(ui.available_width() - 114.).max(68.), 36.],
                                     TextInput::new(
                                         &mut self.path,
                                         if creating {
@@ -120,29 +129,12 @@ impl Form {
                                 }
                                 if ui
                                     .add_sized(
-                                        [if creating { 108. } else { 92. }, 30.],
-                                        Button::new(if creating {
-                                            "Выбрать…"
-                                        } else {
-                                            "Папка…"
-                                        })
-                                        .icon(theme::Icon::Open, true),
+                                        [106., 32.],
+                                        Button::new("Обзор…").icon(theme::Icon::Open, true),
                                     )
                                     .clicked()
                                 {
-                                    action = Some(Action::Browse {
-                                        project_file: false,
-                                    });
-                                }
-                                if !creating
-                                    && ui
-                                        .add_sized(
-                                            [92., 30.],
-                                            Button::new("Файл…").icon(theme::Icon::File, true),
-                                        )
-                                        .clicked()
-                                {
-                                    action = Some(Action::Browse { project_file: true });
+                                    action = Some(Action::Browse);
                                 }
                             });
                             if creating {
@@ -168,33 +160,26 @@ impl Form {
                     });
                 ui.add_space(8.);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let enter = editing
-                        && default_submit
-                        && ctx.input(|input| input.key_pressed(egui::Key::Enter));
-                    let submit = ui
-                        .add_enabled_ui(editing, |ui| {
-                            ui.add_sized(
-                                [if editing { 99. } else { 148. }, 30.],
-                                Button::new(if !editing {
-                                    "Выбор пути…"
-                                } else if creating {
-                                    "Создать"
-                                } else {
-                                    "Открыть"
-                                })
-                                .icon(
-                                    if creating {
-                                        theme::Icon::Plus
-                                    } else {
-                                        theme::Icon::Open
-                                    },
-                                    true,
-                                )
-                                .primary()
-                                .keyboard_activation(enter),
-                            )
+                    let enter =
+                        default_submit && ctx.input(|input| input.key_pressed(egui::Key::Enter));
+                    let submit = ui.add_sized(
+                        [99., 30.],
+                        Button::new(if creating {
+                            "Создать"
+                        } else {
+                            "Открыть"
                         })
-                        .inner;
+                        .icon(
+                            if creating {
+                                theme::Icon::Plus
+                            } else {
+                                theme::Icon::Open
+                            },
+                            true,
+                        )
+                        .primary()
+                        .keyboard_activation(enter),
+                    );
                     if submit.clicked() || enter {
                         action = Some(Action::Submit);
                     }

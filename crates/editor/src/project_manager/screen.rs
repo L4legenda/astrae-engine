@@ -19,11 +19,6 @@ impl Manager {
         window: &winit::window::Window,
         placement: &mut Placement,
     ) -> Option<Action> {
-        self.poll_picker();
-        if self.form.as_ref().is_some_and(|form| form.picker.is_some()) {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(60));
-        }
         theme::track_focus(ui.ctx());
         if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
             return Some(Action::Quit);

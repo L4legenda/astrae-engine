@@ -1,4 +1,3 @@
-use astrae_render::EditorShading;
 use egui::{Align, Color32, Frame, Layout, Rect, RichText, Ui, UiBuilder};
 
 use crate::{
@@ -9,11 +8,17 @@ use crate::{
         toggle::Toggle,
     },
     editor::Editor,
+    project_manifest::settings::Shading,
     theme::{self, EDGE, Icon, MUTED, TEXT},
     view::{Tool, View, shading_rect},
 };
 
-pub(super) fn shading_buttons(ui: &mut Ui, view: &mut View, outer: Rect) {
+pub(super) fn shading_buttons(
+    ui: &mut Ui,
+    view: &mut View,
+    outer: Rect,
+    choice: &mut Option<Shading>,
+) {
     egui::Area::new(egui::Id::unique("shading"))
         .fixed_pos(shading_rect(outer).min)
         .movable(false)
@@ -27,31 +32,29 @@ pub(super) fn shading_buttons(ui: &mut Ui, view: &mut View, outer: Rect) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.;
                         for (mode, icon, hint) in [
-                            (EditorShading::Wire, Icon::Globe, "Каркас — видны все рёбра"),
+                            (Shading::Wire, Icon::Globe, "Каркас — видны все рёбра"),
+                            (Shading::Solid, Icon::Solid, "Сплошной — форма без текстур"),
                             (
-                                EditorShading::Solid,
-                                Icon::Solid,
-                                "Сплошной — форма без текстур",
-                            ),
-                            (
-                                EditorShading::Material,
+                                Shading::Material,
                                 Icon::Material,
                                 "Предпросмотр материалов — студийный свет",
                             ),
                             (
-                                EditorShading::Lit,
+                                Shading::Lit,
                                 Icon::Rendered,
                                 "Рендер — свет и окружение сцены",
                             ),
                         ] {
                             let id = match mode {
-                                EditorShading::Wire => "scene.shading.wire",
-                                EditorShading::Solid => "scene.shading.solid",
-                                EditorShading::Material => "scene.shading.material",
-                                EditorShading::Lit => "scene.shading.rendered",
+                                Shading::Wire => "scene.shading.wire",
+                                Shading::Solid => "scene.shading.solid",
+                                Shading::Material => "scene.shading.material",
+                                Shading::Lit => "scene.shading.rendered",
                             };
-                            if Toggle::shading(icon, view.shading == mode, hint).show(ui, id) {
-                                view.shading = mode;
+                            if Toggle::shading(icon, view.shading == mode.into(), hint).show(ui, id)
+                            {
+                                view.shading = mode.into();
+                                *choice = Some(mode);
                             }
                         }
                     });

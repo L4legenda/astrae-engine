@@ -50,17 +50,20 @@ impl Workspace {
         let mut editor = Editor::for_project(project, player)?;
         // Opening may have reconciled renamed scenes with their UUIDs.
         let manifest = Manifest::read(&project.manifest_path)?;
+        let restored = editor.restore_session(scene.is_none() && manifest.settings.restore_tabs);
         if let Some(scene) = scene {
             editor.open(scene)?;
-        } else if (!manifest.settings.restore_tabs || !editor.restore_tabs())
-            && let Some(scene) = manifest.startup_scene(&project.asset_root)
-        {
+        } else if !restored && let Some(scene) = manifest.startup_scene(&project.asset_root) {
             editor.open(scene)?;
         }
+        let mut viewport = manifest.settings.viewport;
+        if let Some(shading) = editor.shading.scene {
+            viewport.shading = shading;
+        }
         Ok(Self {
+            shell: ui::Shell::for_project(&editor),
+            view: View::for_project(viewport),
             editor,
-            shell: ui::Shell::default(),
-            view: View::for_project(manifest.settings.viewport),
         })
     }
 }

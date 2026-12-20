@@ -17,10 +17,29 @@ fn asset_menu_item(ui: &mut Ui, id: &str, icon: Icon, label: &str, shortcut: &st
     action.clicked()
 }
 
+fn submenu(ui: &mut Ui, id: &str, icon: Icon, label: &str, contents: impl FnOnce(&mut Ui)) {
+    let rect = menu_row(ui);
+    let trigger = crate::components::button::Button::submenu(icon, label).show_at(ui, rect, id);
+    crate::components::icon::paint(
+        ui,
+        Icon::Forward,
+        MUTED,
+        rect.right_center() - vec2(14., 0.),
+        12.,
+    );
+    crate::mcp::inspect::response(ui, format_args!("browser.menu.{id}"), "button", &trigger);
+    egui::containers::menu::SubMenu::new().show(ui, &trigger, |ui| {
+        ui.set_width(242.);
+        ui.spacing_mut().item_spacing.y = 2.;
+        contents(ui);
+    });
+}
+
 pub(super) fn menu(
     response: &egui::Response,
     folder: &Path,
     entry: Option<(&Path, bool)>,
+    missing: &[(String, PathBuf)],
     action: &mut Option<Action>,
 ) {
     use crate::editor::creation::Kind;
@@ -126,20 +145,7 @@ pub(super) fn menu(
                 if asset_menu_item(ui, "scene", Icon::Layer, "Создать сцену", "") {
                     *action = Some(Action::Create(folder.to_owned(), Kind::Scene));
                 }
-                let rect = menu_row(ui);
-                let trigger = crate::components::button::Button::submenu(Icon::Dialogue, "Диалоги")
-                    .show_at(ui, rect, "dialogues");
-                crate::components::icon::paint(
-                    ui,
-                    Icon::Forward,
-                    MUTED,
-                    rect.right_center() - vec2(14., 0.),
-                    12.,
-                );
-                crate::mcp::inspect::response(ui, "browser.menu.dialogues", "button", &trigger);
-                egui::containers::menu::SubMenu::new().show(ui, &trigger, |ui| {
-                    ui.set_width(242.);
-                    ui.spacing_mut().item_spacing.y = 2.;
+                submenu(ui, "dialogues", Icon::Dialogue, "Диалоги", |ui| {
                     for (id, icon, label, character) in [
                         ("dialogue", Icon::Dialogue, "Диалог · .dialog", false),
                         ("character", Icon::Character, "Персонаж · .dcharacter", true),
@@ -170,6 +176,35 @@ pub(super) fn menu(
                 if asset_menu_item(ui, "build", Icon::Box, "Собрать ресурсы", "") {
                     *action = Some(Action::Build);
                 }
+                if !missing.is_empty() {
+                    submenu(
+                        ui,
+                        "relink",
+                        Icon::Refresh,
+                        "Восстановить связь",
+                        |ui| {
+                            relink_files(ui, missing, action);
+                        },
+                    );
+                }
             });
     });
+}
+
+fn relink_files(ui: &mut Ui, missing: &[(String, PathBuf)], action: &mut Option<Action>) {
+    egui::ScrollArea::vertical()
+        .max_height(240.)
+        .show(ui, |ui| {
+            for (uid, path) in missing {
+                let name = path.display().to_string();
+                if ui
+                    .add(egui::Button::new(&name).truncate().frame(false))
+                    .on_hover_text(&name)
+                    .clicked()
+                {
+                    *action = Some(Action::Relink(uid.clone(), path.clone()));
+                    ui.close();
+                }
+            }
+        });
 }

@@ -142,6 +142,9 @@ impl Editor {
             }
             manifest
         };
+        if draft.original.settings.viewport.shading != manifest.settings.viewport.shading {
+            self.shading.scene = None;
+        }
         let renamed = self.project != manifest.title;
         self.project = manifest.title;
         self.status = "Настройки проекта сохранены".to_owned();

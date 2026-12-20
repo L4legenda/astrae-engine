@@ -1,6 +1,7 @@
 mod controls;
 mod form;
 mod native;
+mod picker;
 mod projects;
 mod screen;
 mod starter;
@@ -9,7 +10,6 @@ pub mod window;
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver},
 };
 
 use anyhow::{Result, ensure};
@@ -29,7 +29,7 @@ pub(crate) fn reveal_asset(root: &Path, relative: &Path) -> Result<()> {
 pub enum Action {
     CreateForm,
     OpenForm,
-    Browse { project_file: bool },
+    Browse,
     Submit,
     Dismiss,
     Open(PathBuf),
@@ -55,7 +55,7 @@ struct Form {
     opened_at: Option<f64>,
     starter: bool,
     subfolder: bool,
-    picker: Option<Receiver<Result<Option<PathBuf>>>>,
+    picker: Option<picker::Picker>,
     error: Option<String>,
 }
 
@@ -147,22 +147,16 @@ impl Manager {
                 });
             }
             Action::Dismiss => self.form = None,
-            Action::Browse { project_file } => {
+            Action::Browse => {
                 if let Some(form) = &mut self.form
                     && form.picker.is_none()
                 {
-                    let (send, receive) = mpsc::channel();
-                    let title = if form.kind == FormKind::Create {
-                        "Astrae Editor — родительская папка"
-                    } else if project_file {
-                        "Astrae Editor — файл проекта"
-                    } else {
-                        "Astrae Editor — папка проекта"
-                    };
-                    std::thread::spawn(move || {
-                        let _ = send.send(native::choose_path(title, project_file));
-                    });
-                    form.picker = Some(receive);
+                    form.picker = Some(picker::Picker::new(
+                        form.kind,
+                        &form.path,
+                        &self.initial_parent,
+                        &self.recents,
+                    ));
                 }
             }
             Action::Submit => {
@@ -247,27 +241,6 @@ impl Manager {
             form.error = Some(message);
         } else {
             self.error = Some(message);
-        }
-    }
-
-    fn poll_picker(&mut self) {
-        let Some(form) = &mut self.form else { return };
-        let Some(picker) = &form.picker else { return };
-        let result = match picker.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err(anyhow::anyhow!("Не удалось получить выбранную папку"))
-            }
-        };
-        form.picker = None;
-        match result {
-            Ok(Some(path)) => {
-                form.path = path.to_string_lossy().into_owned();
-                form.error = None;
-            }
-            Ok(None) => {}
-            Err(error) => form.error = Some(format!("{error:#}")),
         }
     }
 }

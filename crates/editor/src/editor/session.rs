@@ -9,7 +9,14 @@ use astrae_assets::{files::portable_asset_path, registry};
 use serde::{Deserialize, Serialize};
 
 use super::Editor;
-use crate::{files, project_manager::Store};
+use crate::{files, project_manager::Store, project_manifest::settings::Shading};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ShadingChoices {
+    pub scene: Option<Shading>,
+    pub model: Option<Shading>,
+}
 
 #[derive(Serialize, Deserialize)]
 struct Document {
@@ -21,6 +28,8 @@ struct Document {
 pub(super) struct Tabs {
     open: Vec<Document>,
     active: Option<usize>,
+    #[serde(default)]
+    shading: ShadingChoices,
 }
 
 impl Tabs {
@@ -37,7 +46,11 @@ impl Tabs {
         files::atomic_write(path, &serde_json::to_vec(self)?)
     }
 
-    fn restore(self, editor: &mut Editor) {
+    fn restore(self, editor: &mut Editor, restore_tabs: bool) {
+        editor.shading = self.shading;
+        if !restore_tabs {
+            return;
+        }
         let index = registry::index(&editor.root).ok();
         let mut active = None;
         let mut skipped = 0;
@@ -71,12 +84,13 @@ impl Tabs {
 }
 
 impl Editor {
-    /// An empty list is an explicit choice. Only a missing session uses the startup scene.
-    pub(crate) fn restore_tabs(&mut self) -> bool {
+    /// View choices also apply to explicit opens. An empty restored tab list
+    /// is intentional and must suppress the startup scene.
+    pub(crate) fn restore_session(&mut self, restore_tabs: bool) -> bool {
         match Store::local().and_then(|store| Tabs::read(&store.tabs_path(&self.manifest_path))) {
             Ok(Some(tabs)) => {
-                tabs.restore(self);
-                true
+                tabs.restore(self, restore_tabs);
+                restore_tabs
             }
             Ok(None) => false,
             Err(error) => {
@@ -107,6 +121,7 @@ impl Editor {
             .open_documents()
             .position(|(id, _)| Some(id) == selected);
         if let Some(saved) = &self.saved_tabs
+            && saved.shading == self.shading
             && saved.active == active
             && saved
                 .open
@@ -130,7 +145,11 @@ impl Editor {
                 }
             })
             .collect();
-        Some(Tabs { open, active })
+        Some(Tabs {
+            open,
+            active,
+            shading: self.shading,
+        })
     }
 
     pub(crate) fn save_tabs(&mut self) {
@@ -152,6 +171,47 @@ mod tests {
     use crate::project_manager::Project;
 
     #[test]
+    fn shading_survives_reopening_without_restoring_documents() {
+        let (dir, _) = crate::checks::project();
+        let path = dir.path().join("tabs.json");
+        let project = Project::open(dir.path()).unwrap();
+        let mut editor = Editor::for_project(&project, None).unwrap();
+        editor.open("models/crate.glb".into()).unwrap();
+        let before = fs::read(&project.manifest_path).unwrap();
+        editor.saved_tabs = editor.changed_tabs();
+        editor.shading.scene = Some(Shading::Lit);
+        editor.shading.model = Some(Shading::Wire);
+        let changed = editor.changed_tabs().unwrap();
+        changed.write(&path).unwrap();
+        editor.saved_tabs = Some(changed);
+        assert!(editor.changed_tabs().is_none());
+        drop(editor);
+
+        let mut reopened = Editor::for_project(&project, None).unwrap();
+        Tabs::read(&path)
+            .unwrap()
+            .unwrap()
+            .restore(&mut reopened, false);
+        assert!(reopened.tabs.is_empty());
+        assert_eq!(reopened.shading.scene, Some(Shading::Lit));
+        assert_eq!(reopened.shading.model, Some(Shading::Wire));
+        assert_eq!(fs::read(&project.manifest_path).unwrap(), before);
+
+        let mut draft = crate::editor::settings::ProjectDialog::load(&reopened).unwrap();
+        draft.settings.viewport.shading = Shading::Material;
+        reopened.save_settings(&draft).unwrap();
+        assert_eq!(reopened.shading.scene, None);
+        assert_eq!(reopened.shading.model, Some(Shading::Wire));
+    }
+
+    #[test]
+    fn older_sessions_use_project_defaults() {
+        let tabs: Tabs = serde_json::from_str(r#"{"open":[],"active":null}"#).unwrap();
+        assert_eq!(tabs.shading.scene, None);
+        assert_eq!(tabs.shading.model, None);
+    }
+
+    #[test]
     fn closing_everything_persists_an_explicit_empty_session() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tabs.json");
@@ -166,7 +226,10 @@ mod tests {
         editor.close(0);
         editor.changed_tabs().unwrap().write(&path).unwrap();
         let mut reopened = Editor::for_project(&project, None).unwrap();
-        Tabs::read(&path).unwrap().unwrap().restore(&mut reopened);
+        Tabs::read(&path)
+            .unwrap()
+            .unwrap()
+            .restore(&mut reopened, true);
         assert!(reopened.tabs.is_empty() && reopened.stories.tabs.is_empty());
     }
 
@@ -182,7 +245,7 @@ mod tests {
         first.open("alpha.png".into()).unwrap();
         let saved = first.changed_tabs().unwrap();
         let mut reopened = Editor::for_project(&project, None).unwrap();
-        saved.restore(&mut reopened);
+        saved.restore(&mut reopened, true);
         assert_eq!(reopened.tabs.len(), 2);
         assert!(reopened.tabs[0].is_model);
         assert!(reopened.active_tab().unwrap().is_image());
@@ -212,7 +275,10 @@ mod tests {
         let path = dir.path().join("tabs.json");
         editor.changed_tabs().unwrap().write(&path).unwrap();
         let mut reopened = Editor::for_project(&project, None).unwrap();
-        Tabs::read(&path).unwrap().unwrap().restore(&mut reopened);
+        Tabs::read(&path)
+            .unwrap()
+            .unwrap()
+            .restore(&mut reopened, true);
         assert!(
             editor
                 .open_documents()
@@ -227,7 +293,10 @@ mod tests {
         fs::rename(assets.join("main.scene"), assets.join("renamed.scene")).unwrap();
         fs::remove_file(assets.join("cube.glb")).unwrap();
         let mut restored = Editor::for_project(&project, None).unwrap();
-        Tabs::read(&path).unwrap().unwrap().restore(&mut restored);
+        Tabs::read(&path)
+            .unwrap()
+            .unwrap()
+            .restore(&mut restored, true);
         assert_eq!(restored.tabs.len(), 1);
         assert_eq!(restored.stories.tabs.len(), 2);
         assert_eq!(

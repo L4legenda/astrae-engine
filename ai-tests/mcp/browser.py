@@ -68,7 +68,7 @@ def browser(c, root, *, compact):
             assert all(not path.exists() for path in originals)
             # The renderer deliberately blocks captures of an incomplete scene.
             before, missing = inspect(c, t)
-            assert model not in missing and "browser.missing" in missing
+            assert model not in missing and "browser.missing" not in missing
             run(c, t, {"op": "hover", "target": "browser.panel"}, key("Ctrl+Z"), wait(45))
             after, restored = inspect(c, t)
             assert model in restored and "browser.missing" not in restored

@@ -78,6 +78,14 @@ impl Default for Shell {
 }
 
 impl Shell {
+    pub(crate) fn for_project(editor: &Editor) -> Self {
+        let mut shell = Self::default();
+        if let Some(shading) = editor.shading.model {
+            shell.model_view.shading = shading.into();
+        }
+        shell
+    }
+
     pub fn window_moved(&mut self) {
         self.music.window_moved();
     }
@@ -220,12 +228,12 @@ impl Shell {
                     crate::mcp::inspect::target(ui, "scene.viewport", "viewport", outer);
                     self.model_view
                         .show(ui, editor, preview, drawer_rect, keys, resizing);
-                    shading_buttons(ui, &mut self.model_view, outer);
+                    shading_buttons(ui, &mut self.model_view, outer, &mut editor.shading.model);
                 } else if editor.active_tab().is_some() {
                     let outer = ui.available_rect_before_wrap();
                     crate::mcp::inspect::target(ui, "scene.viewport", "viewport", outer);
                     view.show(ui, editor, preview, drawer_rect, keys, resizing);
-                    shading_buttons(ui, view, outer);
+                    shading_buttons(ui, view, outer, &mut editor.shading.scene);
                 } else {
                     view.clear_interaction(editor);
                     empty_workspace(ui);

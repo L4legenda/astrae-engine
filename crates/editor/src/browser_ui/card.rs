@@ -367,6 +367,7 @@ pub(super) fn card_action(
             &response,
             entry.path.parent().unwrap_or(Path::new("")),
             Some((&entry.path, entry.directory)),
+            &[],
             action,
         );
     }

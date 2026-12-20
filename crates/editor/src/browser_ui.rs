@@ -27,7 +27,6 @@ use crate::{
     components::{
         empty::EmptyState,
         input::{self, SearchStyle},
-        menu,
         panel::PanelBackground,
         region as region_ui,
     },
@@ -257,53 +256,10 @@ impl Drawer {
             .get_or_insert_with(|| theme::active_gradient_texture(ui.ctx()))
             .id();
         navigation(&mut header, &editor.browser, active_breadcrumb, &mut action);
-        let lost = &editor.browser.missing;
-        let missing_width = if lost.is_empty() {
-            0.
-        } else {
-            168_f32.min(content.width() * 0.48)
-        };
         let filter = Rect::from_min_size(
             content.min + vec2(12., 8.),
-            vec2((content.width() - 24. - missing_width).clamp(0., 480.), 29.),
+            vec2((content.width() - 24.).clamp(0., 480.), 29.),
         );
-        if !lost.is_empty() {
-            let rect = Rect::from_min_size(
-                filter.right_top() + vec2(8., 0.),
-                vec2((missing_width - 8.).max(0.), 29.),
-            );
-            let mut bar = region_ui::region(
-                ui,
-                "missing_assets",
-                rect,
-                Layout::left_to_right(Align::Center),
-            );
-            let label = format!("Не найдено · {}", lost.len());
-            let missing = bar.menu_button(egui::RichText::new(label).color(theme::AMBER), |ui| {
-                ui.set_max_width(380.);
-                menu::header(ui, "Указать файл");
-                egui::ScrollArea::vertical()
-                    .max_height(240.)
-                    .show(ui, |ui| {
-                        for (uid, path) in lost {
-                            let name = path.display().to_string();
-                            if ui
-                                .add(
-                                    egui::Button::new(egui::RichText::new(&name).size(13.))
-                                        .truncate()
-                                        .frame(false),
-                                )
-                                .on_hover_text(&name)
-                                .clicked()
-                            {
-                                action = Some(Action::Relink(uid.clone(), path.clone()));
-                                ui.close();
-                            }
-                        }
-                    });
-            });
-            crate::mcp::inspect::response(&bar, "browser.missing", "button", &missing.response);
-        }
         crate::mcp::inspect::target(ui, "browser.search", "text", filter);
         input::search(
             ui,
@@ -387,7 +343,7 @@ impl Drawer {
                 grid.scope_id().with("empty_area"),
                 Sense::click(),
             );
-            menu(&background, &path, None, &mut action);
+            menu(&background, &path, None, &browser.missing, &mut action);
             let columns = ((grid_rect.width() + GAP) / (CARD + GAP)).floor().max(1.) as usize;
             // A short drawer should still show one complete row and its labels.
             let card_height = (grid_rect.height() - 6.).clamp(90., CARD_HEIGHT);
