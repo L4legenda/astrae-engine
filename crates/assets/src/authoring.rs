@@ -446,7 +446,6 @@ impl Document {
     pub fn load(&self, root: &Path, assets: &mut Assets) -> Result<Scene> {
         self.validate_fields()?;
         let poses = self.world_poses()?;
-        let mut colors = HashMap::new();
         let mut objects = Vec::new();
         for node in &self.nodes {
             let (matrix, visible) = poses[&node.id];
@@ -458,22 +457,21 @@ impl Document {
             {
                 continue;
             }
-            let Some(mesh) = node.load_mesh(root, assets)? else {
+            let Some(mesh) = node
+                .load_mesh(root, assets)
+                .with_context(|| format!("object {}", node.name))?
+            else {
                 continue;
             };
-            let material = *colors
-                .entry(node.color.map(f32::to_bits))
-                .or_insert_with(|| {
-                    assets.add_material(Material {
-                        version: 1,
-                        base_color: node.color,
-                    })
-                });
+            let material = assets.scene_material(node.color);
             objects.push(Object {
                 mesh,
                 material,
                 transform: node.transform,
-                model_override: Some(matrix),
+                // Keep a simple root transform editable by runtime callers. Only
+                // hierarchy and per-axis scale need a separate world matrix.
+                model_override: (node.parent.is_some() || node.axis_scale.is_some())
+                    .then_some(matrix),
             });
         }
         let mut lighting = self.lighting(&poses);

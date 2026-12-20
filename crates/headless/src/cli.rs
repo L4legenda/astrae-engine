@@ -43,7 +43,7 @@ pub struct CameraOverride {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            input: Input::Auto(PathBuf::from("assets/scene.json")),
+            input: Input::Scene(PathBuf::from(crate::scenes::DEFAULT_SCENE)),
             asset_root: None,
             out: None,
             width: 1280,
@@ -285,7 +285,7 @@ mod tests {
         let options = Options::parse(
             [
                 "--scene",
-                "assets/scene.json",
+                "assets/main.scene",
                 "--width",
                 "640",
                 "--height",
@@ -303,10 +303,12 @@ mod tests {
             (640, 360, 2)
         );
         assert!(options.out.is_none());
-        assert!(matches!(Options::default().input, Input::Auto(_)));
+        assert!(
+            matches!(Options::default().input, Input::Scene(path) if path == std::path::Path::new("assets/main.scene"))
+        );
 
         let conflict = Options::parse(
-            ["--scene", "a.json", "--play", "b.json"]
+            ["--scene", "a.scene", "--play", "b.json"]
                 .into_iter()
                 .map(OsString::from),
         )
@@ -315,7 +317,7 @@ mod tests {
         for bad in [
             vec!["--bogus"],
             vec!["--width", "0"],
-            vec!["--scene", "a.json", "--keys", "Q"],
+            vec!["--scene", "a.scene", "--keys", "Q"],
         ] {
             let outcome = Options::parse(bad.clone().into_iter().map(OsString::from));
             assert!(outcome.is_err(), "{bad:?} must be rejected");

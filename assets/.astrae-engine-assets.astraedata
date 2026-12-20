@@ -22,9 +22,9 @@
       "hash": "81d46a5ebe98b974a472c9aed3a76b684b1f8220a55550bfbf892293c1cf756b"
     },
     "fd19a784-5997-408d-83c1-b5bb9ab3e958": {
-      "path": "scene.json",
-      "size": 14732,
-      "hash": "f80682ffad0bc791dd76c2504c8de9c8b1dde043e9a757cc0058033f7daee850"
+      "path": "main.scene",
+      "size": 35893,
+      "hash": "0c0f85686ba58a4a83c09b67f96d25e53a9b96dd783fbc856dff95b934a11859"
     }
   }
 }

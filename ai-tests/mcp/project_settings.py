@@ -191,9 +191,9 @@ def main(bins, root):
             c.call("asset_create", kind="dialogue", path="Story.dialog")
             saved = checksums(project)
             tabs = c.call("editor_state")["tabs"]
-            check(c, root, "scene.json", (1452, 900), 1.0, "scene", True)
+            check(c, root, "main.scene", (1452, 900), 1.0, "scene", True)
             check(c, root, "Story.dialog", (1200, 825), 1.5, "story")
-            check(c, root, "scene.json", (740, 510), 1.0, "compact")
+            check(c, root, "main.scene", (740, 510), 1.0, "compact")
             check(c, root, "Gear.svg", (1152, 756), 1.0, "image")
             assert saved == checksums(project)
             assert tabs == c.call("editor_state")["tabs"]

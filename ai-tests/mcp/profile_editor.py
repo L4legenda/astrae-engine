@@ -170,7 +170,7 @@ def instrumented(samples, c, frames, captures):
     # WM_PAINT load in the visible fixture. Stop the workload after sampling.
     info = c.call(
         "test_start",
-        path="scene.json",
+        path="main.scene",
         width=frame["size"][0],
         height=frame["size"][1],
         scale=frame["scale"],

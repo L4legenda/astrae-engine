@@ -5,7 +5,7 @@ pub fn tools() -> Value {
         {
             "name": "scene_open",
             "description": "Load a scene, room or the embedded triangle into a fresh offscreen \
-                session. Native .scene/.sceneb and flat scene.json files load as scenes; JSON \
+                session. Use .scene/.sceneb for scenes. Import old JSON scenes in the editor. JSON \
                 rooms such as ai-tests/room/room.json are detected automatically. Returns the \
                 session state.",
             "inputSchema": {

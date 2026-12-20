@@ -18,9 +18,9 @@ fn changed_pixels(before: &[u8], after: &[u8]) -> usize {
 }
 
 #[test]
-fn auto_source_detects_flat_scenes_and_rooms() {
+fn auto_source_detects_native_scenes_and_rooms() {
     let mut session = Session::new(320, 180).unwrap();
-    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scene.json");
+    let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/main.scene");
     let asset_root = scene.parent().unwrap().to_owned();
     let input = Input::Auto(scene);
     session.load(&input, None).unwrap();

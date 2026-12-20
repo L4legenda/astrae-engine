@@ -65,7 +65,8 @@ fn preview_snapshots_are_removed_when_released() {
 
     for _ in 0..5 {
         let (temporary, snapshot) = editor.preview_snapshot().unwrap();
-        assert!(snapshot.ends_with("preview.astrae.scene"));
+        assert!(snapshot.ends_with("preview.scene"));
+        astrae_assets::authoring::native::read_source(&snapshot).unwrap();
         assert!(snapshot.is_file());
         let directory = temporary.path().to_owned();
         drop(temporary);

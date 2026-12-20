@@ -25,7 +25,7 @@ def check(client, mode):
     args = (
         {"mode": mode, **address(tab)}
         if mode == "live"
-        else {"path": "scene.json", "width": 1600, "height": 980}
+        else {"path": "main.scene", "width": 1600, "height": 980}
     )
     test = client.call("test_start", **args)["test_id"]
     try:

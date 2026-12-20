@@ -12,13 +12,13 @@
 cd /d "G:\Astrae-engine"
 set "CARGO_TARGET_DIR=G:\Astrae-Editor-Checks\mcp\target"
 cargo astrae build --locked --release -p astrae-editor -p astrae-mcp -p astrae
-"%CARGO_TARGET_DIR%\release\astrae-editor.exe" --mcp --project "G:\Astrae-engine" --open scene.json
+"%CARGO_TARGET_DIR%\release\astrae-editor.exe" --mcp --project "G:\Astrae-engine" --open main.scene
 ```
 
 Если приложения уже собраны, в **PowerShell** достаточно выполнить одну команду.
 
 ```powershell
-& 'G:\Astrae-Editor-Checks\mcp\target\release\astrae-editor.exe' --mcp --project 'G:\Astrae-engine' --open scene.json
+& 'G:\Astrae-Editor-Checks\mcp\target\release\astrae-editor.exe' --mcp --project 'G:\Astrae-engine' --open main.scene
 ```
 
 Для другого проекта замените путь и файл в `--open`. В обоих приложениях укажите один и тот же проект. В `--editor-project` допустим также полный путь к `project.astraengine`. Для F5 нужен собранный `astrae.exe` рядом с редактором или путь к плееру через `--player`.

@@ -11,7 +11,7 @@ Astrae v0.2 — минимальный 3D-движок на Rust с собств
 
 ```powershell
 cargo astrae run --release --locked
-cargo astrae run --release --locked -- --scene assets/scene.json
+cargo astrae run --release --locked -- --scene assets/main.scene
 cargo astrae run --release --locked -- --triangle
 cargo astrae run --release --locked -- --play ai-tests/room/room.json
 cargo astrae run --release --locked -- --headless --play ai-tests/room/room.json --out G:/Astrae-Checks/room
@@ -72,7 +72,7 @@ cargo astrae run --release --locked -p astrae --features nedo --example physics_
 cargo astrae
 $target = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
 & "$target\release\astrae-editor.exe" --manager
-& "$target\release\astrae-editor.exe" --open scene.json
+& "$target\release\astrae-editor.exe" --open main.scene
 ```
 
 `cargo astrae` собирает редактор и плеер в профиле `release` с `--locked`. Из двух последних строк выберите запуск менеджера или открытие сцены. На macOS программа называется `astrae-editor`. Для запуска игры через **F5** редактор использует готовый плеер. Промежуточные файлы Cargo хранятся вне проекта. Редактор сам обслуживает [кэш сборки](docs/cargo-cache.md) при запуске и каждые 15 минут.
@@ -94,7 +94,7 @@ $target = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Js
 
 **Сохранить** или **Ctrl+S** в этом окне меняют только параметры проекта. **Отмена** и **Esc** закрывают черновик без записи. Если файл изменился снаружи, откройте окно заново. Название и идентификатор хранятся в `title` и `game`, выбранная сцена идёт первой в `scenes` с прежним UUID. Поля `settings.restore_tabs`, `settings.window` и `settings.viewport` используют стандартные значения при отсутствии блока `settings`. Старые проекты открываются без миграции. Для чтения проектов с блоком `settings` нужен обновлённый редактор.
 
-Новые сцены сохраняются в родном формате Bevy-редактора `.scene`. Плоские документы версии 1 редактируются напрямую и сохраняют UUID, ключи ресурсов и пользовательские компоненты. Файлы `.astrae.scene` поддерживаются. Прежняя `scene.json` открывается как новая вкладка.
+Новые сцены сохраняются в родном формате Bevy-редактора `.scene`. Плоские документы версии 1 редактируются напрямую и сохраняют UUID, ключи ресурсов и пользовательские компоненты. Файлы `.astrae.scene` поддерживаются. Старую `scene.json` можно открыть командой «Импортировать сцену» в файловом менеджере. Сохраните импорт в новый файл `.scene`. Исходный JSON остаётся без изменений. В списке стартовых сцен и в плеере JSON-сцены не поддерживаются.
 
 Составные `.scene`, бинарные `.sceneb` и старые документы Bevy с полем `models` можно открыть во вьюпорте. Для сохранения правок из такого представления редактор предлагает новый файл с развёрнутой иерархией. Бинарную сцену можно собрать из исходника командой `astrae --cook-scene SOURCE.scene OUTPUT.sceneb`. При запуске бинарной сцены вне папки проекта передайте `astrae --scene OUTPUT.sceneb --asset-root ПУТЬ_К_ASSETS`.
 
@@ -164,10 +164,10 @@ python ai-tests/architecture.py --project "$project" --player "$env:CARGO_TARGET
 
 ## Headless-рендер
 
-`--headless` выполняет симуляцию фиксированными шагами 60 Гц и рисует кадры в PNG без окна — для CI, ИИ-проверок и отладки. Источник выбирается так же, как у оконного игрока: `--scene`, `--play` или `--triangle`; без источника загружается `assets/scene.json`.
+`--headless` выполняет симуляцию фиксированными шагами 60 Гц и рисует кадры в PNG без окна — для CI, ИИ-проверок и отладки. Источник выбирается так же, как у оконного игрока: `--scene`, `--play` или `--triangle`; без источника загружается `assets/main.scene`.
 
 ```powershell
-cargo astrae run --release --locked -- --headless --scene assets/scene.json --out G:/Astrae-Checks/scene
+cargo astrae run --release --locked -- --headless --scene assets/main.scene --out G:/Astrae-Checks/scene
 cargo astrae run --release --locked -- --headless --triangle --width 320 --height 180
 cargo astrae run --release --locked -- --headless --play ai-tests/room/room.json --out G:/Astrae-Checks/room --frames 2 --keys W --ticks 20
 cargo astrae run --release --locked -- --headless --play ai-tests/room/room.json --script ai-tests/room/door.json --out G:/Astrae-Checks/door
@@ -236,11 +236,11 @@ cargo astrae build --release --locked -p astrae-mcp
 
 ## Ресурсы
 
-Примеры лежат в `assets/`. В сцене задаются `version: 1`, `camera`, `light` и список `objects`. Для каждого объекта пути `mesh` и `material` разрешаются относительно JSON-файла сцены или каталога, переданного через `--asset-root`. Трансформация задаёт позицию `translation`, углы Эйлера XYZ `rotation_degrees` и положительный равномерный `scale`. Единица масштаба — значение по умолчанию, углы по умолчанию нулевые. Камера с нулевым поворотом смотрит вдоль −Z, ось +Y направлена вверх.
+Стартовая сцена движка хранится в `assets/main.scene`. Документ `bevy_scene` версии 1 содержит настройки камеры и освещения в `settings`, ссылки на модели в `resources` и объекты в `entities`. Путь модели задаётся относительно корня ресурсов. Трансформация объекта хранит позицию `translation`, кватернион `rotation` и масштаб по трём осям `scale`. Камера с нулевым поворотом смотрит вдоль −Z, ось +Y направлена вверх.
 
 ### Идентификаторы ассетов
 
-Редактор хранит UUID моделей, сцен и других поддерживаемых ресурсов в `.astrae-engine-assets.astraedata` внутри корня `assets`. Файл предназначен для Git: его нужно коммитить вместе со сценами. Сцена хранит и UUID, и относительный путь; при чтении UID имеет приоритет, поэтому перенос файла не ломает ссылку. Прежние пути сохраняются как алиасы, а пропавшие ресурсы помечаются в манифесте. Помимо моделей и текстур в манифест попадают сцены `.scene`, `.sceneb` и плоский `scene.json`; ссылки на вложенные сцены тоже разрешаются через UID. Остальные JSON-файлы (материалы, комнаты) по-прежнему адресуются по пути.
+Редактор хранит UUID моделей, сцен и других поддерживаемых ресурсов в `.astrae-engine-assets.astraedata` внутри корня `assets`. Файл предназначен для Git: его нужно коммитить вместе со сценами. Сцена хранит и UUID, и относительный путь; при чтении UID имеет приоритет, поэтому перенос файла не ломает ссылку. Прежние пути сохраняются как алиасы, а пропавшие ресурсы помечаются в манифесте. Помимо моделей и текстур в манифест попадают сцены `.scene` и `.sceneb`; ссылки на вложенные сцены тоже разрешаются через UID. JSON-файлы (материалы, комнаты) по-прежнему адресуются по пути.
 
 Файл проекта задаёт порядок сцен и подписи каталога. Реестр связывает UUID с текущими путями, запоминает прежние имена и восстанавливает ссылки после переноса. Оба файла хранятся в Git вместе с ресурсами. Локальный кэш `.astrae-engine/asset-stamps.astraedata` можно пересоздать.
 

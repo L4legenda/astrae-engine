@@ -74,11 +74,15 @@ impl Manifest {
 
     pub(crate) fn read_current(path: &Path) -> Result<(Self, Revision)> {
         let bytes = fs::read(path).with_context(|| format!("Чтение {}", path.display()))?;
-        let manifest: Self =
+        let mut manifest: Self =
             serde_json::from_slice(&bytes).with_context(|| format!("Разбор {}", path.display()))?;
         manifest
             .validate()
             .with_context(|| path.display().to_string())?;
+        // Old manifests may list an import. Only saved scenes can be startup targets.
+        manifest
+            .scenes
+            .retain(|scene| asset_files::is_native_scene(&scene.file));
         Ok((manifest, Revision::of(&bytes)))
     }
 
@@ -165,7 +169,7 @@ impl Manifest {
     pub fn collect_scenes(&mut self, entries: &[Entry]) {
         let mut paths: Vec<_> = entries
             .iter()
-            .filter(|entry| !entry.directory && asset_files::is_scene_path(&entry.path))
+            .filter(|entry| !entry.directory && asset_files::is_native_scene(&entry.path))
             .filter_map(|entry| asset_files::portable_asset_path(&entry.path).map(PathBuf::from))
             .collect();
         paths.sort_by(|a, b| {
@@ -213,7 +217,7 @@ impl Manifest {
         let mut scene_paths = HashSet::new();
         manifest.scenes.retain_mut(|scene| {
             update(&mut scene.file, &mut scene.uid);
-            asset_files::is_scene_path(&scene.file) && scene_paths.insert(scene.file.clone())
+            asset_files::is_native_scene(&scene.file) && scene_paths.insert(scene.file.clone())
         });
         let mut catalog_paths = HashSet::new();
         manifest.catalog.retain_mut(|item| {

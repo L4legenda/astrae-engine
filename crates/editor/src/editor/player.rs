@@ -79,16 +79,11 @@ pub(super) fn snapshot(root: &Path, document: &Document) -> Result<(tempfile::Te
     document.load(root, &mut Assets::default())?;
     // An external player may need original entity IDs, named cameras and custom
     // game components. Preserve those when previewing a dirty native document.
-    let (name, bytes) = if let Some(source) = &document.native {
+    if let Some(source) = &document.native {
         source.validate_instances(root)?;
-        (
-            "preview.scene",
-            astrae_assets::authoring::native::save(document, false)?.0,
-        )
-    } else {
-        ("preview.astrae.scene", document.bytes()?)
-    };
-    let path = directory.path().join(name);
+    }
+    let bytes = astrae_assets::authoring::native::save(document, false)?.0;
+    let path = directory.path().join("preview.scene");
     files::atomic_write(&path, &bytes)?;
     Ok((directory, path))
 }

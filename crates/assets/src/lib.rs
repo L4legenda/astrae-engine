@@ -62,6 +62,7 @@ pub struct Assets {
     materials: Vec<Material>,
     mesh_paths: HashMap<PathBuf, (MeshId, Option<Vec3>)>,
     material_paths: HashMap<PathBuf, MaterialId>,
+    scene_colors: HashMap<[u32; 3], MaterialId>,
     scene_models: HashMap<MeshId, Option<model::ModelId>>,
     model_meshes: Vec<model::StoredMesh>,
     pbr_id: std::sync::OnceLock<u64>,
@@ -148,6 +149,11 @@ impl Assets {
                 .entry(path)
                 .or_insert(MaterialId(id.0 + offsets.material));
         }
+        for (color, id) in other.scene_colors {
+            self.scene_colors
+                .entry(color)
+                .or_insert(MaterialId(id.0 + offsets.material));
+        }
         for (path, id) in other.model_paths {
             self.model_paths
                 .entry(path)
@@ -230,6 +236,20 @@ impl Assets {
         id
     }
 
+    /// Native scenes store display colors inline, so they have no file path to cache by.
+    fn scene_material(&mut self, base_color: [f32; 3]) -> MaterialId {
+        let key = base_color.map(f32::to_bits);
+        if let Some(&id) = self.scene_colors.get(&key) {
+            return id;
+        }
+        let id = self.add_material(Material {
+            version: 1,
+            base_color,
+        });
+        self.scene_colors.insert(key, id);
+        id
+    }
+
     pub fn load_mesh(&mut self, path: &Path) -> Result<MeshId> {
         self.load_mesh_preview(path).map(|(mesh, _)| mesh)
     }
@@ -302,71 +322,25 @@ impl Assets {
     }
 
     pub fn load_scene(&mut self, path: &Path) -> Result<Scene> {
-        self.load_scene_from_root(path, path.parent().unwrap_or(Path::new(".")))
+        self.load_scene_from_root(path, authoring::native::asset_root(path)?)
     }
 
-    /// Load a flat scene with mesh and material paths based at `root`.
+    /// Runtime loading never interprets a JSON import as a playable scene.
     pub fn load_scene_from_root(&mut self, path: &Path, root: &Path) -> Result<Scene> {
-        let document: SceneDocument = read_json(path)?;
-        self.resolve_scene(document, root)
-            .with_context(|| format!("loading scene {}", path.display()))
-    }
-
-    fn resolve_scene(&mut self, document: SceneDocument, root: &Path) -> Result<Scene> {
         ensure!(
-            document.version == 1,
-            "unsupported scene version {}",
-            document.version
+            files::is_native_scene(path),
+            "Import {} in the editor and save as .scene before playing",
+            path.display()
         );
-        document.camera.validate()?;
-        document.light.validate()?;
-        let mut objects = Vec::with_capacity(document.objects.len());
-        for (index, object) in document.objects.into_iter().enumerate() {
-            ensure!(
-                object.transform.is_valid(),
-                "object {index}: invalid transform"
-            );
-            let mesh = (|| -> Result<MeshId> {
-                self.load_scene_mesh(&resolve_scene_asset(root, &object.mesh)?)
-            })()
-            .with_context(|| format!("object {index}, mesh {}", object.mesh.display()))?;
-            let material = (|| -> Result<MaterialId> {
-                self.load_material(&resolve_scene_asset(root, &object.material)?)
-            })()
-            .with_context(|| format!("object {index}, material {}", object.material.display()))?;
-            objects.push(Object {
-                model_override: None,
-                mesh,
-                material,
-                transform: object.transform,
-            });
-        }
-        Ok(Scene {
-            camera: document.camera,
-            light: document.light,
-            lighting: Default::default(),
-            objects,
-            legacy_lighting: None,
-        })
+        authoring::Document::open(path, root)?
+            .load(root, self)
+            .with_context(|| format!("loading scene {}", path.display()))
     }
 }
 
 fn canonical_path(path: &Path) -> Result<PathBuf> {
     path.canonicalize()
         .with_context(|| format!("resolving {}", path.display()))
-}
-
-/// Flat scenes usually store asset-root-relative paths, but older documents may
-/// contain `..` components relative to the scene file. Use the manifest for the
-/// portable form and preserve the legacy filesystem join otherwise.
-fn resolve_scene_asset(root: &Path, path: &Path) -> Result<PathBuf> {
-    if authoring::relative_asset(path) {
-        authoring::resolve_asset(root, path)
-    } else {
-        root.join(path)
-            .canonicalize()
-            .with_context(|| format!("resolving {}", path.display()))
-    }
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
@@ -586,32 +560,82 @@ mod tests {
         assert_eq!(original.texture(existing).rgba, [0, 0, 0, 255]);
     }
 
-    fn example() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scene.json")
+    #[test]
+    fn appending_scene_colors_preserves_existing_ids_and_offsets_new_ones() {
+        let red = [1., 0., 0.];
+        let blue = [0., 0., 1.];
+        let mut assets = Assets::default();
+        let original = assets.scene_material(red);
+        let mut other = Assets::default();
+        other.scene_material(red);
+        let incoming = other.scene_material(blue);
+
+        let offsets = assets.append(other);
+        assert_eq!(assets.scene_material(red), original);
+        let added = assets.scene_material(blue);
+        assert_eq!(added.0, incoming.0 + offsets.material);
+        assert_eq!(assets.material(added).base_color, blue);
+        assert_eq!(assets.materials.len(), 3);
     }
 
     #[test]
-    fn scene_loads_with_cached_resources() {
+    fn starter_scene_loads_with_shared_meshes_and_materials() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/main.scene");
         let mut assets = Assets::default();
-        let scene = assets.load_scene(&example()).unwrap();
-        let again = assets.load_scene(&example()).unwrap();
-        assert!(!scene.objects.is_empty());
+        let scene = assets.load_scene(&path).unwrap();
+        assert_eq!(scene.objects.len(), 81);
+        assert_eq!(assets.meshes.len(), 3);
+        assert_eq!(assets.materials.len(), 4);
+        let again = assets.load_scene(&path).unwrap();
+        assert_eq!(again.objects.len(), scene.objects.len());
+        assert_eq!(assets.materials.len(), 4);
         for (object, repeated) in scene.objects.iter().zip(again.objects) {
+            assert!(object.model_override.is_none());
             assert_eq!(object.mesh, repeated.mesh);
             assert_eq!(object.material, repeated.material);
         }
         assert_eq!(assets.meshes.len(), 3);
-        assert_eq!(assets.materials.len(), 4);
+    }
+
+    #[test]
+    fn native_scene_keeps_parent_and_axis_scale_in_world_matrices() {
+        use authoring::{Document, Node};
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets");
+        let mut doc = Document::new("Transforms".into());
+        let mut parent = Node::new(1, "Parent".into(), None);
+        parent.transform.translation = [2., 0., 0.];
+        let mut child = Node::new(2, "Child".into(), Some("crate.glb".into()));
+        child.parent = Some(1);
+        child.transform.translation = [0., 3., 0.];
+        let mut scaled = Node::new(3, "Scaled".into(), Some("crate.glb".into()));
+        scaled.axis_scale = Some([1., 2., 3.]);
+        doc.nodes.extend([parent, child, scaled]);
+
+        let scene = doc.load(&root, &mut Assets::default()).unwrap();
+        assert_eq!(scene.objects.len(), 2);
+        assert_eq!(
+            scene.objects[0].model_override,
+            Some(glam::Mat4::from_translation(Vec3::new(2., 3., 0.)))
+        );
+        assert_eq!(
+            scene.objects[1].model_override,
+            Some(glam::Mat4::from_scale(Vec3::new(1., 2., 3.)))
+        );
     }
 
     #[test]
     fn missing_reference_reports_object_and_path() {
-        let path = example();
-        let mut doc: SceneDocument = read_json(&path).unwrap();
-        doc.objects[0].mesh = "missing.glb".into();
-        let error = Assets::default().resolve_scene(doc, &path).err().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut doc = authoring::Document::new("Broken".into());
+        doc.nodes.push(authoring::Node::new(
+            1,
+            "Missing".into(),
+            Some("missing.glb".into()),
+        ));
+        let error = doc.load(dir.path(), &mut Assets::default()).err().unwrap();
         let message = format!("{error:#}");
-        assert!(message.contains("object 0"));
-        assert!(message.contains("missing.glb"));
+        assert!(message.contains("Missing"), "{message}");
+        assert!(message.contains("missing.glb"), "{message}");
     }
 }

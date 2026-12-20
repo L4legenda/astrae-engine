@@ -115,6 +115,10 @@ impl Tests {
                 .ok_or_else(|| reject("not_saved", "Нужен путь сохранённого документа"))?;
             let document = assets::existing(&ed.root, path).map_err(|e| reject("not_saved", e))?;
             ensure!(ed.root.join(&document).is_file(), "Нужен файл ресурса");
+            ensure!(
+                !astrae_assets::files::is_json(&document),
+                "Сначала импортируйте сцену и сохраните её как .scene"
+            );
             let skipped = tabs::snapshot(ed)
                 .into_iter()
                 .filter(|t| t["dirty"] == true)

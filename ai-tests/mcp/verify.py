@@ -25,7 +25,7 @@ def legacy(binary, root, project, env):
         script.write_text('[{"ticks":2,"keys":["W"]}]', encoding="utf8")
         calls = {
             "scene_list": {"dir": str(project)},
-            "scene_open": {"path": str(project / "assets/scene.json"), "width": 96, "height": 96},
+            "scene_open": {"path": str(project / "assets/main.scene"), "width": 96, "height": 96},
             "scene_state": {},
             "camera_set": {"position": [0, 1, 5], "yaw_degrees": 10},
             "input": {"keys": ["W"], "ticks": 2},
@@ -69,10 +69,9 @@ def sessions(c, exe, project, env):
 
 def scenes(c, assets):
     original = c.call("editor_state")["tab"]
-    assert original["path"] == "scene.json" and original["requires_save_as"]
-    c.fails("tab_save", "save_as_required", **addr(original))
-    c.fails("tab_close", "unsaved_changes", **addr(original))
-    assert c.call("tab_open", path="scene.json") == original
+    assert original["path"] == "main.scene"
+    assert not original["dirty"] and not original["requires_save_as"]
+    assert c.call("tab_open", path="main.scene") == original
     page = c.call("asset_list", limit=2)
     next_page = c.call("asset_list", limit=2, cursor=page["next_cursor"])
     assert page["revision"] == next_page["revision"]
@@ -201,8 +200,8 @@ def scenes(c, assets):
     )
     assert "models/box.glb" in room.read_text(encoding="utf8")
     meshes = {
-        o["mesh"].replace("\\", "/")
-        for o in json.loads((assets / "scene.json").read_bytes())["objects"]
+        o["path"].replace("\\", "/")
+        for o in json.loads((assets / "main.scene").read_bytes())["resources"].values()
     }
     assert "models/box.glb" in meshes and "crate.glb" not in meshes
     nodes = c.call("scene_tree", tab_id=t["tab_id"])["nodes"]
@@ -210,7 +209,7 @@ def scenes(c, assets):
     folder = move(c, "models", "geometry")
     assert folder["references"] and (assets / "geometry/box.glb").is_file()
     assert not (assets / "models").exists()
-    for path in (room, assets / "scene.json"):
+    for path in (room, assets / "main.scene"):
         content = path.read_text(encoding="utf8").replace("\\\\", "/")
         assert "geometry/box.glb" in content and "models/box.glb" not in content
     for which in (original, t):
@@ -506,11 +505,33 @@ def cancel_copy(c, project):
     print("Cancelled snapshot reported and cleaned up", flush=True)
 
 
+def legacy_scene_import(c, assets):
+    settings = json.loads((assets / "main.scene").read_bytes())["settings"]
+    source = assets / "scene.json"
+    original = json.dumps({
+        "version": 1,
+        "camera": settings["astrae.camera.v1"],
+        "light": settings["astrae.directional_light.v1"],
+        "objects": [],
+    }).encode()
+    source.write_bytes(original)
+    imported = c.call("tab_open", path=source.name)
+    assert imported["requires_save_as"] and imported["dirty"]
+    c.fails("tab_save", "save_as_required", **addr(imported))
+    c.fails("tab_close", "unsaved_changes", **addr(imported))
+    saved = c.call("tab_save", path="Imported.scene", **addr(imported))
+    assert not saved["requires_save_as"] and source.read_bytes() == original
+    assert json.loads((assets / "Imported.scene").read_bytes())["format"] == "bevy_scene"
+    c.call("tab_close", **addr(saved))
+
+
 def invalid_scene(c, project):
     assets = project / "assets"
-    source = json.loads((assets / "scene.json").read_bytes())
-    source["objects"][0]["mesh"] = "absent.glb"
-    bad = assets / "Broken.json"
+    source = json.loads((assets / "main.scene").read_bytes())
+    model = source["resources"][source["entities"][0]["model"]]
+    model["path"] = "absent.glb"
+    model.pop("uid", None)
+    bad = assets / "Broken.scene"
     bad.write_text(json.dumps(source), encoding="utf8")
     before = checksums(project)
     failed = c.fails("test_start", path=bad.name)
@@ -556,6 +577,7 @@ def main():
             interruption(c, project)
             loss_of_client(c, server, process, project, env)
             cancel_copy(c, project)
+            legacy_scene_import(c, assets)
             invalid_scene(c, project)
             assert set(c.calls) == c.schemas.keys(), set(c.schemas) - set(c.calls)
             print("All 34 editor tools + 8 standalone tools passed", flush=True)

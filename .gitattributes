@@ -1,0 +1,3 @@
+# Keep scene bytes identical to the hashes in the asset registry on Windows.
+*.scene text eol=lf
+*.sceneb binary

@@ -280,9 +280,6 @@ fn reference_writes(root: &Path, old: &Path, new: &Path) -> Result<Vec<PendingWr
         } else if SceneFormat::of_path(&entry.path) == SceneFormat::Legacy {
             previous = fs::read(&path)?;
             rewrite_document(&previous, old, new)
-        } else if project_files::is_json(&entry.path) {
-            previous = fs::read(&path)?;
-            legacy_references(&previous, &entry.path, old, new)
         } else {
             continue;
         }

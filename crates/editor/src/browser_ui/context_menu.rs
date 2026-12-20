@@ -43,12 +43,17 @@ pub(super) fn menu(
                 ui.set_width(242.);
                 ui.spacing_mut().item_spacing.y = 2.;
                 if let Some((path, directory)) = entry {
+                    let open_label = if !directory && astrae_assets::files::is_scene_json(path) {
+                        "Импортировать сцену"
+                    } else {
+                        "Открыть"
+                    };
                     if (directory
                         || astrae_assets::files::is_narrative(path)
                         || astrae_assets::files::is_scene_path(path)
                         || astrae_assets::files::is_image(path)
                         || astrae_assets::files::is_model(path))
-                        && asset_menu_item(ui, "open", Icon::Open, "Открыть", "")
+                        && asset_menu_item(ui, "open", Icon::Open, open_label, "")
                     {
                         *action = Some(if directory {
                             Action::Enter(path.to_owned())

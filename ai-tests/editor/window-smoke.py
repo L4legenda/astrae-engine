@@ -153,20 +153,35 @@ def setup(output):
     Image.new("RGB", (64, 40), (231, 23, 197)).save(assets / "BrowserCheck.png")
     shutil.copyfile(ROOT / "assets/crate.glb", assets / "Модели/Куб.glb")
     shutil.copyfile(ROOT / "assets/spire.glb", assets / "Модели/Пирамида.glb")
+    angle = math.radians(-16) / 2
     scene = {
-        "version": 1, "name": "Главная сцена",
-        "camera": {"position": [5, 3, 6], "yaw_degrees": -40, "pitch_degrees": -22, "near": .1, "far": 200, "fov_degrees": 54},
-        "light": {"direction": [.4, -.75, -.55], "color": [1., .94, .84]},
-        "nodes": [
-            {"id": 1, "name": "Куб", "parent": None, "mesh": "Модели/Куб.glb", "color": [1.,.34,.08], "visible": True,
-             "transform": {"translation":[0.,.9,0.], "rotation_degrees":[0.,-16.,0.], "scale":1.55}},
-            {"id": 2, "name": "Пирамида", "parent": None, "mesh": "Модели/Пирамида.glb", "color": [.68,.74,.92], "visible": True,
-             "transform": {"translation":[-1.6,.6,0.], "rotation_degrees":[0.,0.,0.], "scale":.8}},
+        "format": "bevy_scene", "version": 1, "name": "Главная сцена",
+        "id": "6d634ab0-c44a-4d9e-9fa5-5e227da6f9db",
+        "settings": {
+            "astrae.camera.v1": {"position": [5, 3, 6], "yaw_degrees": -40, "pitch_degrees": -22, "near": .1, "far": 200, "fov_degrees": 54},
+            "astrae.directional_light.v1": {"direction": [.4, -.75, -.55], "color": [1., .94, .84]},
+        },
+        "resources": {
+            "cube": {"kind": "model", "path": "Модели/Куб.glb"},
+            "spire": {"kind": "model", "path": "Модели/Пирамида.glb"},
+        },
+        "entities": [
+            {"id": "cube", "name": "Куб", "model": "cube",
+             "components": {"astrae.display.v1": {"color": [1.,.34,.08], "visible": True}},
+             "transform": {"translation": [0.,.9,0.], "rotation": [0., math.sin(angle), 0., math.cos(angle)], "scale": [1.55]*3}},
+            {"id": "spire", "name": "Пирамида", "order": 1, "model": "spire",
+             "components": {"astrae.display.v1": {"color": [.68,.74,.92], "visible": True}},
+             "transform": {"translation": [-1.6,.6,0.], "scale": [.8]*3}},
         ],
     }
-    source = assets / "Main.astrae.scene"
+    source = assets / "main.scene"
     source.write_text(json.dumps(scene, ensure_ascii=False), encoding="utf-8")
     return project, source
+
+
+def scene_nodes(path):
+    scene = json.loads(path.read_text(encoding="utf-8"))
+    return sorted(scene["entities"], key=lambda e: e.get("order", 0))
 
 
 def check_top_edge(hwnd):
@@ -346,26 +361,26 @@ def smoke(binary, output, zoom):
                 assert radius > 10
                 drag(hwnd, end, tuple(round(e + 70*(e-c)/radius) for e, c in zip(end, center)))
                 assert source.read_bytes() == original
-                snapshots = set(Path(tempfile.gettempdir()).glob("*/preview.astrae.scene"))
+                snapshots = set(Path(tempfile.gettempdir()).glob("*/preview.scene"))
                 title = "Astrae Engine v0.2"
                 prior = titled(title)
                 key(hwnd, 0x74, 0x3f)  # F5
                 preview = wait_for(lambda: titled(title)-prior, "F5 did not open a preview window")
-                created = set(Path(tempfile.gettempdir()).glob("*/preview.astrae.scene")) - snapshots
+                created = set(Path(tempfile.gettempdir()).glob("*/preview.scene")) - snapshots
                 assert len(created) == 1
-                nodes = json.loads(created.pop().read_text(encoding="utf-8"))["nodes"]
+                nodes = scene_nodes(created.pop())
                 assert len(nodes) == 3, "only the GLB dropped above the drawer should be added"
                 key(hwnd, 0x74, 0x3f)
                 wait_for(lambda: not (titled(title)-prior), "F5 did not close the preview window")
                 preview.clear()
                 assert source.read_bytes() == original
                 chord(hwnd, 0x53, 0x11)  # Ctrl+S
-                assert json.loads(source.read_text(encoding="utf-8"))["nodes"] == nodes
+                assert scene_nodes(source) == nodes
                 assert footer_has(sample(), (121, 205, 172)), "saving should turn the footer indicator green"
                 chord(hwnd, 0x5A, 0x11)  # Ctrl+Z
                 assert footer_has(sample(), (255, 198, 110)), "editing after saving should turn the footer indicator amber"
                 chord(hwnd, 0x53, 0x11)
-                restored = json.loads(source.read_text(encoding="utf-8"))["nodes"]
+                restored = scene_nodes(source)
                 assert len(restored) == 3, "undo must preserve the dropped GLB"
                 moved_x, moved_y, moved_z = nodes[-1]["transform"]["translation"]
                 start_x, start_y, start_z = restored[-1]["transform"]["translation"]
@@ -374,7 +389,7 @@ def smoke(binary, output, zoom):
                 assert math.isclose(steps, round(steps), abs_tol=1e-4), "magnet did not snap movement to a quarter unit"
                 chord(hwnd, 0x59, 0x11)  # Ctrl+Y
                 chord(hwnd, 0x53, 0x11)
-                assert json.loads(source.read_text(encoding="utf-8"))["nodes"] == nodes
+                assert scene_nodes(source) == nodes
                 viewport_right = width-round(min(316*zoom, width-320*zoom))
                 scene_region = (width//4, 170, width*3//4, drawer_top-20)
                 shading_results = set()
@@ -399,7 +414,7 @@ def smoke(binary, output, zoom):
                 end_focus = sample()
                 assert len({before_focus, mid_focus, end_focus.crop(scene_region).tobytes()}) == 3, "camera focus should animate"
                 end_focus.save(output / "focus.png")
-                assert json.loads(source.read_text(encoding="utf-8"))["nodes"] == nodes
+                assert scene_nodes(source) == nodes
             else:
                 assert source.read_bytes() == original
                 toolbar_top = next(y for y in range(drawer_top-12, drawer_top+140)

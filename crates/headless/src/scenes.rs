@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, anyhow, bail};
-use astrae_assets::authoring::{Document, SceneFormat, native};
+use anyhow::{Context, Result, bail};
+use astrae_assets::authoring::native;
 use astrae_assets::{
     Assets, Camera, DirectionalLight, Material, Mesh, Object, Scene, Transform, Vertex,
     files as project_files,
@@ -10,12 +10,14 @@ use astrae_assets::{
 use crate::room;
 use astrae_runtime::Runtime;
 
+pub const DEFAULT_SCENE: &str = "assets/main.scene";
+
 /// Scene, room or embedded demo to load into a session.
 #[derive(Clone, Debug)]
 pub enum Input {
-    /// Pick the loader from the file contents: JSON rooms and flat scenes.
+    /// Load JSON rooms or native scenes according to the extension.
     Auto(PathBuf),
-    /// Force the native/legacy/flat scene loader.
+    /// Force the native scene loader.
     Scene(PathBuf),
     /// Force the JSON room loader.
     Room(PathBuf),
@@ -68,15 +70,9 @@ impl Input {
             Self::Triangle => triangle(assets),
             Self::Room(path) => return room::load(path, assets),
             Self::Auto(path) if project_files::is_json(path) => {
-                match room::load(path, assets) {
-                    Ok(runtime) => return Ok(runtime),
-                    Err(room_error) => load(path, asset_root, assets).map_err(|scene_error| {
-                        anyhow!(
-                            "{} is neither a room nor a scene\nroom: {room_error:#}\nscene: {scene_error:#}",
-                            path.display()
-                        )
-                    })?,
-                }
+                return room::load(path, assets).context(
+                    "Expected a room. Import old JSON scenes in the editor and save as .scene",
+                );
             }
             Self::Scene(path) | Self::Auto(path) => load(path, asset_root, assets)?,
         };
@@ -84,19 +80,11 @@ impl Input {
     }
 }
 
-/// Load any scene form the player understands: native `.scene`, packed
-/// `.sceneb`, legacy `.astrae.scene` or a flat `scene.json`.
+/// Load a scene source or a packed scene with an optional asset root.
 pub fn load(path: &Path, asset_root: Option<&Path>, assets: &mut Assets) -> Result<Scene> {
-    match (SceneFormat::of_path(path), asset_root) {
-        (SceneFormat::Flat, Some(root)) => assets.load_scene_from_root(path, root),
-        (SceneFormat::Flat, None) => assets.load_scene(path),
-        (_, root) => {
-            let root = match root {
-                Some(root) => root,
-                None => native::asset_root(path)?,
-            };
-            Document::open(path, root)?.load(root, assets)
-        }
+    match asset_root {
+        Some(root) => assets.load_scene_from_root(path, root),
+        None => assets.load_scene(path),
     }
 }
 

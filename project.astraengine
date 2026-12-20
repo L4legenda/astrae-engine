@@ -4,7 +4,7 @@
   "asset_root": "assets",
   "scenes": [
     {
-      "file": "scene.json",
+      "file": "main.scene",
       "uid": "fd19a784-5997-408d-83c1-b5bb9ab3e958"
     }
   ],

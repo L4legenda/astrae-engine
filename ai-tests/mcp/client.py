@@ -32,7 +32,7 @@ def sandbox(root: Path):
     for source in (REPO / "assets").iterdir():
         if (
             source.is_file()
-            and source.suffix in {".json", ".glb", ".fbx"}
+            and source.suffix in {".scene", ".glb", ".fbx"}
             and not source.name.startswith(".")
         ):
             shutil.copyfile(source, assets / source.name)
@@ -178,7 +178,7 @@ class Client:
 
 
 @contextlib.contextmanager
-def editor(exe: Path, project: Path, env: dict, *flags, mcp=True, document="scene.json"):
+def editor(exe: Path, project: Path, env: dict, *flags, mcp=True, document="main.scene"):
     args = [exe, "--project", project]
     if document:
         args.extend(["--open", document])
@@ -225,7 +225,7 @@ def editor(exe: Path, project: Path, env: dict, *flags, mcp=True, document="scen
 
 
 @contextlib.contextmanager
-def fixture(bin_dir: Path, root: Path, *flags, document="scene.json"):
+def fixture(bin_dir: Path, root: Path, *flags, document="main.scene"):
     project, env = sandbox(root)
     suffix = ".exe" if os.name == "nt" else ""
     with editor(

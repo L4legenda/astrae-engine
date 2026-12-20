@@ -105,6 +105,8 @@ pub(super) fn card(
             },
             Some(Kind::Model),
         )
+    } else if scene && astrae_assets::files::is_scene_json(&entry.path) {
+        (Icon::Layer, AMBER, "Импорт сцены · JSON".into(), None)
     } else if scene {
         (
             Icon::Layer,

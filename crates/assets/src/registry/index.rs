@@ -27,7 +27,8 @@ impl Index {
             ensure!(
                 uuid::Uuid::parse_str(uid).is_ok()
                     && portable(&record.path)
-                    && supported(&record.path)
+                    // Keep registries from before the switch to .scene readable.
+                    && (supported(&record.path) || crate::files::is_scene_json(Path::new(&record.path)))
                     && record.hash.len() == 64
                     && record.hash.bytes().all(|c| c.is_ascii_hexdigit()),
                 "Invalid asset registry entry"
@@ -93,6 +94,8 @@ impl Index {
             .unwrap_or(uid);
         match self.manifest.assets.get(id) {
             Some(r) if !r.missing => r.path.clone(),
+            // Old registries can list a JSON import that is no longer scanned.
+            Some(r) if crate::files::is_scene_json(Path::new(&r.path)) => path.to_owned(),
             Some(r) => missing_path(id, &r.path),
             None => path.to_owned(), // Foreign/legacy resource UIDs use their path fallback.
         }
@@ -136,7 +139,7 @@ impl Index {
         self.manifest
             .assets
             .iter()
-            .filter(|(_, r)| r.missing)
+            .filter(|(_, r)| r.missing && supported(&r.path))
             .map(|(id, r)| (id.as_str(), r.path.as_str()))
     }
 }

@@ -10,7 +10,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
     let mut assets = Assets::default();
-    let path = Path::new("assets/scene.json");
+    let path = Path::new(scenes::DEFAULT_SCENE);
     match command.as_deref().and_then(std::ffi::OsStr::to_str) {
         None if command.is_none() => {
             window::run(scenes::load(path, None, &mut assets)?, &mut assets)

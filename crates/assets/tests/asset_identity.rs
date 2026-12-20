@@ -163,7 +163,7 @@ fn native_scene_stores_and_reopens_uids_across_a_move() {
 }
 
 #[test]
-fn scenes_are_indexed_while_other_json_keeps_path_identity() {
+fn native_scenes_are_indexed_but_json_imports_are_not() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     write(root, "levels/room.scene", b"scene source");
@@ -177,7 +177,7 @@ fn scenes_are_indexed_while_other_json_keeps_path_identity() {
     let index = registry::index(root).unwrap();
     assert!(index.uid("levels/room.scene").is_some());
     assert!(index.uid("levels/room.sceneb").is_some());
-    assert!(index.uid("scene.json").is_some());
+    assert!(index.uid("scene.json").is_none());
     assert!(index.uid("materials/ivory.json").is_none());
     assert!(index.uid("levels/room.json").is_none());
 }

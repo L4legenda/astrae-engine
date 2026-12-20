@@ -129,7 +129,7 @@ fn fingerprint(
 fn kind(path: &Path, dir: bool) -> &'static str {
     if dir {
         "folder"
-    } else if kinds::is_scene_path(path) {
+    } else if kinds::is_native_scene(path) {
         "scene"
     } else if kinds::is_narrative(path) {
         if kinds::is_dialogue(path) {

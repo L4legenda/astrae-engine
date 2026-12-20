@@ -28,7 +28,7 @@ def screenshot(c, test, folder, label):
 
 def browser(c, root, *, compact):
     size = (1110, 765) if compact else (1860, 1140)
-    info = c.call("test_start", path="scene.json", width=size[0], height=size[1], scale=1.5)
+    info = c.call("test_start", path="main.scene", width=size[0], height=size[1], scale=1.5)
     t = info["test_id"]
     (copy,) = Path(info["directory"]).glob("copy-*/project.astraengine")
     files = copy.parent / "assets"

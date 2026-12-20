@@ -427,6 +427,62 @@ mod tests {
     }
 
     #[test]
+    fn flat_json_is_an_import_only_even_in_an_old_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let doc = Document::new("Legacy".into());
+        let original = serde_json::json!({
+            "version": 1, "camera": doc.camera, "light": doc.light, "objects": []
+        })
+        .to_string();
+        let source = assets.join("scene.json");
+        fs::write(&source, &original).unwrap();
+        let registry = serde_json::json!({
+            "version": 1,
+            "assets": {
+                "fd19a784-5997-408d-83c1-b5bb9ab3e958": {
+                    "path": "scene.json", "size": original.len(), "hash": "0".repeat(64)
+                }
+            }
+        });
+        fs::write(
+            assets.join(astrae_assets::registry::FILE),
+            registry.to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(FILE_NAME),
+            r#"{"version":1,"title":"Old","asset_root":"assets","scenes":[{"file":"scene.json"}]}"#,
+        )
+        .unwrap();
+        let project = Project::open(dir.path()).unwrap();
+        assert!(
+            project
+                .manifest
+                .startup_scene(&project.asset_root)
+                .is_none()
+        );
+        assert!(
+            astrae_assets::Assets::default()
+                .load_scene(&source)
+                .is_err()
+        );
+        let mut workspace =
+            crate::app::Workspace::open(&project, None, Some("scene.json".into())).unwrap();
+        let editor = &mut workspace.editor;
+        assert!(editor.active_scene().unwrap().path.is_none());
+        editor.save(editor.active, "main.scene".into()).unwrap();
+        native::read_source(&assets.join("main.scene")).unwrap();
+        assert_eq!(fs::read_to_string(source).unwrap(), original);
+        let saved = Manifest::read(&project.manifest_path).unwrap();
+        assert_eq!(
+            saved.scene_paths().collect::<Vec<_>>(),
+            [Path::new("main.scene")]
+        );
+    }
+
+    #[test]
     fn legacy_project_gets_a_manifest_and_opens_the_first_registered_scene() {
         let temp = tempfile::tempdir().unwrap();
         let assets = temp.path().join("assets");
