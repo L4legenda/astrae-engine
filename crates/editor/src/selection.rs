@@ -14,6 +14,10 @@ pub enum Target {
 pub struct Selection(Vec<Target>);
 
 impl Selection {
+    pub fn targets(&self) -> impl Iterator<Item = Target> + '_ {
+        self.0.iter().copied()
+    }
+
     pub fn active(&self) -> Option<Target> {
         self.0.last().copied()
     }

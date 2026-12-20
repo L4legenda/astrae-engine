@@ -167,6 +167,16 @@ pub(super) fn special_row(
         rect.min + vec2(DISCLOSURE, 0.5),
         pos2(right, rect.bottom() - 0.5),
     );
+    crate::mcp::inspect::target(
+        ui,
+        if camera {
+            "tree.camera"
+        } else {
+            "tree.environment"
+        },
+        "node",
+        label,
+    );
     let selected = tab.selection.contains(special);
     if outline_label(
         ui,
@@ -188,6 +198,7 @@ pub(super) fn special_row(
     }
     if camera {
         let eye = Rect::from_min_max(pos2(right, rect.top()), rect.max);
+        crate::mcp::inspect::target(ui, "tree.camera.visibility", "toggle", eye);
         if icon_button(
             ui,
             eye,
@@ -230,6 +241,12 @@ pub(super) fn node_row(
             (Icon::Down, "Свернуть ветку")
         };
         let response = ui.interact(disclosure, id.with("fold"), Sense::click());
+        crate::mcp::inspect::response(
+            ui,
+            format_args!("tree.{}.fold", node.id),
+            "toggle",
+            &response,
+        );
         row_surface(ui, &response, 0., None, false);
         icon::paint(ui, icon, MUTED, disclosure.center(), 11.);
         button_info(&response, hint);
@@ -238,6 +255,12 @@ pub(super) fn node_row(
         }
     }
     let eye = Rect::from_min_size(rect.right_top() - vec2(30., 0.), vec2(30., ROW));
+    crate::mcp::inspect::target(
+        ui,
+        format_args!("tree.{}.visibility", node.id),
+        "toggle",
+        eye,
+    );
     let source = tab
         .document
         .native
@@ -278,6 +301,7 @@ pub(super) fn node_row(
         selected.then_some(texture),
         Sense::click_and_drag(),
     );
+    crate::mcp::inspect::response(ui, format_args!("tree.{}", node.id), "node", &response);
     if response.is_pointer_button_down_on()
         && let Some(origin) = ui.input(|input| {
             input

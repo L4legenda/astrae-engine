@@ -90,6 +90,7 @@ impl Controls<'_, '_> {
         }
         let head = c.area(2., 2., end - 2., 42.);
         let header = ui.interact(head, self.id.with("header"), Sense::click_and_drag());
+        crate::mcp::inspect::response(ui, format_args!("graph.{}.header", n.id), "node", &header);
         widgets::header_plate(ui, &header, true, false, z);
         let ink = color(n.kind);
         icon::paint(ui, symbol(n.kind), ink, c.pt(23., 23.), 16. * z);
@@ -394,168 +395,9 @@ impl Controls<'_, '_> {
         }
         self.label(14., 133., "Если переход недоступен", 12., MUTED);
     }
-    // At overview scale, retain the same geometry and sockets but replace
-    // miniature inputs with a readable summary. A double click restores editing.
-    fn overview(&mut self, d: &Dialogue, n: &DialogueNode, body: Response, map: bool) {
-        let c = self.card;
-        let ui = &*self.ui;
-        let kind = match n.kind {
-            NodeKind::Start => "Начало",
-            NodeKind::Line => "Реплика",
-            NodeKind::Jump => "Переход",
-            NodeKind::End => "Конец",
-        };
-        let title = if n.kind == NodeKind::Start {
-            kind.into()
-        } else {
-            format!("{kind} #{}", n.id)
-        };
-        let body_text = if map && !body.hovered() {
-            String::new()
-        } else {
-            excerpt(n, 320)
-        };
-        let summary = match n.kind {
-            NodeKind::Start => d.title.as_str(),
-            NodeKind::Jump => n.dialogue.as_deref().unwrap_or("Выбрать диалог"),
-            NodeKind::Line if n.text.trim().is_empty() => "Нет текста",
-            NodeKind::End if n.text.trim().is_empty() => "Конец разговора",
-            _ => body_text.as_str(),
-        };
-        if !map {
-            Self::summary(ui, c, self.assets, n, &title, summary);
-        }
-        body.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, body.enabled(), &title)
-        });
-        if body.drag_started() {
-            *self.selected = n.id;
-        }
-        if body.dragged_by(PointerButton::Primary) {
-            self.actions.push(Change::Move(
-                n.id,
-                body.drag_delta() / c.z,
-                body.drag_started(),
-            ));
-        }
-        if body.double_clicked() || body.clicked() && theme::keyboard_focused(ui, &body) {
-            self.actions.push(Change::Focus(n.id));
-        }
-        body.on_hover_cursor(egui::CursorIcon::Grab)
-            .on_hover_ui(|ui| {
-                ui.set_max_width(340.);
-                ui.colored_label(FOCUS, title);
-                ui.label(summary.chars().take(320).collect::<String>());
-                ui.colored_label(MUTED, "Двойной щелчок — перейти к редактированию");
-            });
-    }
-
-    fn summary(
-        ui: &Ui,
-        c: &Card,
-        assets: &mut Assets,
-        n: &DialogueNode,
-        title: &str,
-        summary: &str,
-    ) {
-        let color = color(n.kind);
-        let font = (22. * c.z).clamp(10.5, 13.);
-        let head = c
-            .rect
-            .shrink2(vec2(8., 0.))
-            .with_max_y(c.rect.top() + (45. * c.z).max(21.));
-        icon::paint(
-            ui,
-            symbol(n.kind),
-            color,
-            head.left_center() + vec2(6., 0.),
-            font + 2.,
-        );
-        let mut text = head.with_min_x(head.left() + 17.);
-        if !n.condition.is_empty() {
-            let (symbol, tint) = condition::style(&n.condition, assets.catalog);
-            icon::paint(
-                ui,
-                symbol,
-                tint,
-                head.right_center() - vec2(5., 0.),
-                font + 2.,
-            );
-            text.max.x -= 16.;
-        }
-        widgets::clipped_font(ui, text, title, widgets::strong(font), color);
-        let mut area = c.rect.shrink2(vec2(10., 5.)).with_min_y(head.bottom() + 4.);
-        if n.kind == NodeKind::Jump {
-            area.max.y = c.pt(0., 107.).y;
-        }
-        if n.kind == NodeKind::Start && n.choices.len() > 1 {
-            area.max.y = c.pt(0., 155.).y;
-        }
-        if n.kind == NodeKind::Line {
-            area.max.y = c.pt(0., if n.has_otherwise() { 243. } else { 291. }).y;
-            if let Some(speaker) = n.speaker.as_deref().and_then(|p| assets.character(p)) {
-                widgets::clipped_font(
-                    ui,
-                    area.with_max_y(area.top() + 16.),
-                    &speaker.name,
-                    widgets::strong(font),
-                    TEXT,
-                );
-                area.min.y += 18.;
-            }
-        }
-        let mut job = egui::text::LayoutJob::simple(
-            summary.chars().take(180).collect(),
-            egui::FontId::proportional(font),
-            TEXT,
-            area.width(),
-        );
-        job.wrap.max_rows = (area.height() / (font * 1.25)).floor().max(1.) as usize;
-        job.wrap.break_anywhere = false;
-        ui.painter_at(area)
-            .galley(area.min, ui.painter().layout_job(job), TEXT);
-        for i in ports(n) {
-            let y = c.output_y(n, i);
-            let (label, ink) = if i == OTHERWISE {
-                ("Иначе", AMBER)
-            } else if n.kind == NodeKind::Line && !n.has_direct_output()
-                || n.kind == NodeKind::Start && i > 0
-            {
-                let Some(answer) = n.choices.get(i) else {
-                    continue;
-                };
-                (
-                    answer.text.as_str(),
-                    if answer.condition.is_empty() {
-                        MUTED
-                    } else {
-                        FOCUS
-                    },
-                )
-            } else {
-                continue;
-            };
-            let row = c.area(2., y - 26., 356., 52.);
-            if ui.is_rect_visible(row) {
-                ui.painter()
-                    .hline(row.x_range(), row.top(), Stroke::new(1.0_f32, EDGE));
-                widgets::clipped(ui, row.shrink2(vec2(9., 0.)), label, font, ink);
-            }
-        }
-    }
-
-    pub fn draw(&mut self, d: &Dialogue, n: &DialogueNode, zoom: f32, traced: bool) {
+    pub fn draw(&mut self, d: &Dialogue, n: &DialogueNode, traced: bool) {
         let (ui, c, z) = (&*self.ui, self.card, self.card.z);
-        let overview = zoom < OVERVIEW_ZOOM;
-        let body = ui.interact(
-            c.rect,
-            self.id,
-            if overview {
-                Sense::click_and_drag()
-            } else {
-                Sense::click()
-            },
-        );
+        let body = ui.interact(c.rect, self.id, Sense::click());
         if body.clicked() {
             *self.selected = n.id;
         }
@@ -580,38 +422,6 @@ impl Controls<'_, '_> {
         });
         let selected = *self.selected == n.id;
         let tint = color(n.kind);
-        if zoom < MAP_ZOOM {
-            let active = selected || body.hovered() || theme::keyboard_focused(ui, &body);
-            let ink = if active {
-                tint
-            } else {
-                widgets::accent(tint, 0.5)
-            };
-            let fill = widgets::accent(tint, if active { 0.22 } else { 0.065 });
-            ui.painter().rect(
-                c.rect,
-                (25. * z).min(6.),
-                fill,
-                Stroke::new(if active { 2.0_f32 } else { 1. }, ink),
-                StrokeKind::Inside,
-            );
-            if c.rect.width() > 38. && c.rect.height() > 18. {
-                let center = c.rect.center();
-                if c.rect.width() > 55. {
-                    icon::paint(ui, symbol(n.kind), tint, center - vec2(14., 0.), 13.);
-                }
-                let at = center + vec2(if c.rect.width() > 55. { 7. } else { 0. }, 0.);
-                ui.painter_at(c.rect).text(
-                    at,
-                    Align2::CENTER_CENTER,
-                    format!("#{}", n.id),
-                    widgets::strong(11.),
-                    TEXT,
-                );
-            }
-            self.overview(d, n, body, true);
-            return;
-        }
         widgets::gradient(ui, c.rect, 12. * z, theme::PANEL_STOPS);
         let accent = if traced {
             OK
@@ -620,25 +430,20 @@ impl Controls<'_, '_> {
         } else {
             widgets::accent(tint, 0.19)
         };
-        let radius = (11. * z).round().max(5.) as u8;
-        let head_height = if overview {
-            (45. * z).max(21.) / z
-        } else {
-            45.
-        };
+        let radius = (11. * z).round() as u8;
         let corners = egui::CornerRadius {
             nw: radius,
             ne: radius,
             ..Default::default()
         };
         ui.painter().rect_filled(
-            c.area(1., 1., 358., head_height - 1.),
+            c.area(1., 1., 358., 44.),
             corners,
             tint.gamma_multiply(if selected { 0.12 } else { 0.065 }),
         );
         ui.painter().hline(
             c.area(2., 0., 356., 0.).x_range(),
-            c.pt(0., head_height).y,
+            c.pt(0., 45.).y,
             Stroke::new(z, tint.gamma_multiply(0.16)),
         );
         ui.painter().rect_stroke(
@@ -654,10 +459,6 @@ impl Controls<'_, '_> {
             ),
             StrokeKind::Inside,
         );
-        if overview {
-            self.overview(d, n, body, false);
-            return;
-        }
         self.header(n);
         match n.kind {
             NodeKind::Start => self.start(d, n),
@@ -713,6 +514,12 @@ impl Controls<'_, '_> {
                 let key = self.id.with(("reply", row.token));
                 let grip =
                     child.interact(at(12., 22., 32.), key.with("grip"), Sense::click_and_drag());
+                crate::mcp::inspect::response(
+                    &child,
+                    format_args!("graph.{}.answer.{i}.grip", n.id),
+                    "grip",
+                    &grip,
+                );
                 grip.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::WidgetType::Button,
@@ -803,6 +610,12 @@ impl Controls<'_, '_> {
                 if input.changed() && value != row.choice.text {
                     self.actions.push(Change::Choice(n.id, i, value));
                 }
+                crate::mcp::inspect::response(
+                    &child,
+                    format_args!("graph.{}.answer.{i}.text", n.id),
+                    "text",
+                    &input,
+                );
                 let rule =
                     child.interact(at(275., 30., 29.), key.with("condition"), Sense::click());
                 variables::anchor(&child, n.id, Some(i), rule.rect);
@@ -862,6 +675,7 @@ impl Controls<'_, '_> {
             self.id.with("answer"),
             Sense::click(),
         );
+        crate::mcp::inspect::response(ui, format_args!("graph.{}.add_answer", n.id), "button", &r);
         ui.painter().rect(
             r.rect,
             7. * z,

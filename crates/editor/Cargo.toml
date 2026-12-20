@@ -6,7 +6,14 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+astrae-audio = { path = "../audio", features = ["preview"] }
+astrae-music.workspace = true
 astrae-dialogue.workspace = true
+astrae-editor-protocol.workspace = true
+astrae-editor-ipc.workspace = true
+blake3 = "1"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
 anyhow.workspace = true
 bytemuck.workspace = true
 astrae-assets.workspace = true

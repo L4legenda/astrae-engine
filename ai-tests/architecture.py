@@ -61,6 +61,15 @@ def verify():
             raise ValueError(f"{name} pulls in optional dependencies {attached}")
     if "astrae-render" in closure("astrae-dialogue"):
         raise ValueError("Dialogue playback must work without a renderer")
+    bridge = {"astrae-editor-protocol", "astrae-editor-ipc"}
+    for name in ("astrae", "astrae-ecs", "astrae-render", "astrae-assets", "astrae-dialogue"):
+        if attached := closure(name) & bridge:
+            raise ValueError(f"{name} must not pull in the editor bridge: {attached}")
+    for name, other in [("astrae-editor", "astrae-mcp"), ("astrae-mcp", "astrae-editor")]:
+        if other in closure(name) or not bridge <= closure(name):
+            raise ValueError(f"{name} must use the shared protocol without importing {other}")
+    if closure("astrae-editor-protocol"):
+        raise ValueError("Editor protocol must remain independent of engine libraries")
     for manifest in sorted((ROOT / "games").glob("*/Cargo.toml")):
         game = metadata(manifest)
         if Path(game["workspace_root"]).resolve() != manifest.parent.resolve():

@@ -1,0 +1,528 @@
+use super::*;
+use crate::{theme, ui::Shell, view::View};
+use astrae_music::{Draft, Style};
+use egui::{Frame, Pos2, RawInput, Rect, vec2};
+use std::path::Path;
+
+fn poll(music: &mut Music, editor: &Editor, ctx: &Context, until: impl Fn(&Music) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    loop {
+        music.tick(ctx, editor);
+        if until(music) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "music event timeout, error {:?}",
+            music.error
+        );
+        std::thread::sleep(Duration::from_millis(8));
+    }
+}
+
+#[test]
+fn collection_paths_are_deduplicated_by_directory_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut paths = fixture(dir.path());
+    let original = paths.output.clone();
+    #[cfg(windows)]
+    {
+        paths.masters = paths.masters.canonicalize().unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        paths.masters = original.join("..");
+    }
+    assert!(paths.masters.join("RustStudio").is_dir());
+    paths.shared = Some(original.parent().unwrap().to_owned());
+    let songs = library::scan(&paths, &[]);
+    assert_eq!(songs.len(), 6);
+    assert_eq!(
+        songs
+            .iter()
+            .filter(|s| s.score.is_some() && s.file.starts_with(&original))
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn discovers_real_tracks_deduplicates_encodings_and_handles_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture(dir.path());
+    std::fs::write(paths.masters.join("After Hours.ogg"), b"duplicate").unwrap();
+    std::fs::create_dir_all(paths.masters.join("build")).unwrap();
+    std::fs::write(paths.masters.join("build/export.wav"), b"intermediate").unwrap();
+    std::fs::write(paths.assets.join("missing.mp3"), b"broken").unwrap();
+    let songs = library::scan(&paths, &[]);
+    assert_eq!(songs.len(), 7);
+    assert_eq!(songs.iter().filter(|s| s.score.is_some()).count(), 4);
+    let master = songs.iter().find(|s| s.title == "After Hours").unwrap();
+    assert_eq!(master.format(), "WAV");
+    let bad = songs.iter().find(|s| s.title == "missing").unwrap();
+    assert!(Decoded::read(&bad.file).is_err());
+    let audio = Decoded::read(&master.file).unwrap();
+    assert_eq!(audio.peaks.len(), 500);
+    assert_eq!(audio.peaks.len(), audio.energy.len());
+    assert!(
+        audio
+            .energy
+            .iter()
+            .any(|bands| bands.iter().all(|v| v.is_finite() && *v > 0.))
+    );
+    assert!(
+        audio
+            .peaks
+            .iter()
+            .all(|pair| pair.iter().all(|v| (0.0..=1.0).contains(v)))
+    );
+    let mut player = Player {
+        device: Some(Audio::silent("")),
+        decoded: Some(audio),
+        ..Default::default()
+    };
+    assert!(player.toggle().is_err());
+    assert!(!player.playing());
+}
+
+#[test]
+fn both_local_render_and_external_publication_reach_the_drawer() {
+    let (dir, _) = crate::checks::project();
+    let editor = Editor::new(dir.path(), "player".into()).unwrap();
+    let paths = fixture(dir.path());
+    let ctx = Context::default();
+    let lib = Library::start(paths.clone(), ctx.clone());
+    let mut music = Music {
+        library: Some(lib),
+        loading: true,
+        ..Default::default()
+    };
+    music.set_open(true);
+    poll(&mut music, &editor, &ctx, |m| m.player.decoded.is_some());
+    music.new_track();
+    let initial = music.form.as_ref().unwrap();
+    let score = initial.score.clone();
+    music.start_render(&ctx, "Ночной сеанс".into(), score.clone());
+    assert!(music.busy());
+    poll(&mut music, &editor, &ctx, |m| {
+        !m.busy()
+            && m.form.is_none()
+            && m.song().is_some_and(|s| s.title == "Ночной сеанс")
+            && m.player.decoded.is_some()
+    });
+    assert!(music.replay.is_some());
+    assert!(music.error.is_none());
+    music.new_track();
+    music.start_render(&ctx, "Ночной сеанс".into(), score.clone());
+    poll(&mut music, &editor, &ctx, |m| {
+        !m.busy() && m.error.is_some()
+    });
+    assert!(
+        music.form.is_some(),
+        "a rejected save must keep the editable draft"
+    );
+    music.form = None;
+    music.error = None;
+    // Pause an independent writer after its first published progress record.
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let mut calls = 0;
+        studio::save(&paths.output, "Сигналы", &score, |_| {
+            calls += 1;
+            if calls == 2 {
+                ready_tx.send(())?;
+                go_rx.recv_timeout(Duration::from_secs(10))?;
+            }
+            Ok(())
+        })
+        .unwrap()
+    });
+    ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    poll(&mut music, &editor, &ctx, |m| {
+        m.job
+            .as_ref()
+            .is_some_and(|j| j.local.is_none() && j.title == "Сигналы")
+    });
+    assert!(!music.songs.iter().any(|s| s.title == "Сигналы"));
+    go_tx.send(()).unwrap();
+    let output = writer.join().unwrap();
+    poll(&mut music, &editor, &ctx, |m| {
+        !m.busy()
+            && m.song()
+                .is_some_and(|s| s.file == output.directory.join("track.wav"))
+            && m.player.decoded.is_some()
+    });
+    assert!(music.replay.is_some());
+    assert!(!music.playing(), "new files should never auto-play");
+}
+
+#[test]
+fn keyboard_and_pointer_operate_the_real_drawer() {
+    use egui::{Event, PointerButton, pos2};
+    let (dir, _) = crate::checks::project();
+    let mut editor = Editor::new(dir.path(), "player".into()).unwrap();
+    editor.browser.visible = true;
+    let paths = fixture(dir.path());
+    let ctx = Context::default();
+    theme::style(&ctx);
+    let mut shell = Shell::default();
+    shell.music.songs = library::scan(&paths, &[]);
+    let i = shell
+        .music
+        .songs
+        .iter()
+        .position(|s| s.title == "Ночная смена")
+        .unwrap();
+    shell.music.select(i);
+    shell.music.player.decoded = Some(Decoded::read(&shell.music.song().unwrap().file).unwrap());
+    shell.music.expanded = true;
+    let mut time = 0.;
+    let mut step = |shell: &mut Shell, editor: &mut Editor, events: Vec<Event>| {
+        time += 1. / 30.;
+        let mut input = raw([1140, 600], 1., time);
+        input.events = events;
+        frame(&ctx, shell, editor, input)
+    };
+    let mut click = |shell: &mut Shell, editor: &mut Editor, at: Pos2| {
+        step(shell, editor, vec![Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            step(
+                shell,
+                editor,
+                vec![Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+        }
+        step(shell, editor, vec![]);
+    };
+    click(&mut shell, &mut editor, pos2(300., 583.));
+    assert!(shell.music.open);
+    assert!(!editor.browser.visible);
+    shell.drawer_progress = 1.;
+    click(&mut shell, &mut editor, pos2(845., 42.));
+    assert!(shell.music.replay.is_some());
+    click(&mut shell, &mut editor, pos2(768., 366.));
+    assert!(shell.music.replay.is_none());
+    assert!((0.4..0.6).contains(&shell.music.player.position));
+    click(&mut shell, &mut editor, pos2(426., 533.));
+    assert!(!shell.music.player.repeat);
+    click(&mut shell, &mut editor, pos2(1080., 533.));
+    assert!((0.4..0.65).contains(&shell.music.player.volume));
+    click(&mut shell, &mut editor, pos2(980., 41.));
+    assert!(shell.music.form.is_some());
+    click(&mut shell, &mut editor, pos2(218., 208.));
+    assert!(
+        shell
+            .music
+            .form
+            .as_ref()
+            .unwrap()
+            .score
+            .tracks
+            .iter()
+            .any(|t| t.instrument == Instrument::Kick)
+    );
+    click(&mut shell, &mut editor, pos2(19., 30.));
+    assert!(shell.music.form.is_none());
+    let key = |key, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    step(&mut shell, &mut editor, vec![key(Key::F, Modifiers::CTRL)]);
+    step(&mut shell, &mut editor, vec![Event::Text("сме".to_owned())]);
+    assert_eq!(shell.music.query, "сме");
+    ctx.memory_mut(|m| m.surrender_focus(widgets::SEARCH.into()));
+    step(&mut shell, &mut editor, vec![key(Key::M, Modifiers::CTRL)]);
+    assert!(!shell.music.open);
+    assert_eq!(shell.music.player.position, 0.);
+}
+
+fn fixture(base: &Path) -> Roots {
+    let masters = base.join("Music");
+    let output = masters.join("RustStudio");
+    std::fs::create_dir_all(&output).unwrap();
+    let roots = Roots {
+        output,
+        masters,
+        assets: base.join("assets/music"),
+        shared: None,
+    };
+    for (n, (title, style)) in [
+        ("Ночная смена", Style::NightRoom),
+        ("Утренний свет", Style::QuietPiano),
+        ("Дальние огни", Style::Pulse),
+        ("Пустой коридор", Style::Suspense),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let score = Draft {
+            style,
+            bars: Some(2),
+            bpm: None,
+            root: None,
+            seed: n as u32,
+        }
+        .compose()
+        .unwrap();
+        studio::save(&roots.output, title, &score, |_| Ok(())).unwrap();
+    }
+    let recorded = roots.output.join("Ночная смена/track.wav");
+    std::fs::copy(&recorded, roots.masters.join("After Hours.wav")).unwrap();
+    std::fs::create_dir_all(&roots.assets).unwrap();
+    std::fs::copy(&recorded, roots.assets.join("Game.wav")).unwrap();
+    roots
+}
+
+fn frame(ctx: &Context, shell: &mut Shell, editor: &mut Editor, raw: RawInput) -> egui::FullOutput {
+    let view = View::default();
+    ctx.run_ui(raw, |ui| {
+        theme::track_focus(ctx);
+        shell.music.keys(ctx, editor);
+        egui::Panel::bottom("status")
+            .frame(Frame::NONE)
+            .show_separator_line(false)
+            .exact_size(theme::FOOT)
+            .show_inside(ui, |ui| {
+                crate::ui::footer::footer(ui, editor, &mut shell.music)
+            });
+        shell.bottom_drawer(ctx, ui.available_rect_before_wrap(), editor, &view);
+    })
+}
+
+fn raw(size: [u32; 2], dpi: f32, time: f64) -> RawInput {
+    let mut raw = RawInput {
+        time: Some(time),
+        predicted_dt: 1. / 60.,
+        screen_rect: Some(Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(size[0] as f32, size[1] as f32) / dpi,
+        )),
+        ..Default::default()
+    };
+    raw.viewports
+        .entry(egui::ViewportId::ROOT)
+        .or_default()
+        .native_pixels_per_point = Some(dpi);
+    raw
+}
+
+#[test]
+#[ignore = "requires a graphics device"]
+fn music_drawer_gpu() {
+    use astrae_render::{Capture, Gpu, platform_instance};
+    let (dir, _) = crate::checks::project();
+    let mut editor = Editor::new(dir.path(), "player".into()).unwrap();
+    editor.browser.visible = false;
+    let paths = std::env::var_os("ASTRAE_MUSIC_REVIEW_SOURCE")
+        .map(PathBuf::from)
+        .map(|masters| Roots {
+            output: masters.join("RustStudio"),
+            masters,
+            assets: dir.path().join("assets/music"),
+            shared: None,
+        })
+        .unwrap_or_else(|| fixture(dir.path()));
+    let songs = library::scan(&paths, &[]);
+    let gpu = pollster::block_on(Gpu::new(&platform_instance(), None, false)).unwrap();
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, Default::default());
+    crate::effects::install_buttons(&mut renderer, &gpu.device, format, false);
+    crate::effects::install_stars(&mut renderer, &gpu.device, format);
+
+    for (name, size, dpi) in [
+        ("library", [1400, 660], 1.),
+        ("creation", [1320, 640], 1.),
+        ("replay", [1240, 580], 1.),
+        ("composer", [1160, 608], 1.),
+        ("master", [1024, 546], 1.),
+        ("compact", [740, 414], 1.),
+        ("small", [740, 322], 1.5),
+        ("small-list", [740, 322], 1.5),
+        ("small-parts", [740, 322], 1.5),
+        ("small-form", [740, 322], 1.5),
+        ("small-new", [740, 322], 1.5),
+        ("dpi-150", [1440, 820], 1.5),
+        ("empty", [920, 460], 1.),
+    ] {
+        let ctx = Context::default();
+        theme::style(&ctx);
+        let mut shell = Shell {
+            drawer_progress: 1.,
+            showing_music: true,
+            ..Default::default()
+        };
+        let music = &mut shell.music;
+        music.open = true;
+        music.expanded = true;
+        if name != "empty" {
+            music.songs = songs.clone();
+            let i = if name == "master" {
+                songs.iter().position(|s| s.score.is_none())
+            } else {
+                songs
+                    .iter()
+                    .position(|s| matches!(s.title.as_str(), "night shift" | "Ночная смена"))
+            }
+            .or_else(|| songs.iter().position(|s| s.score.is_some()))
+            .unwrap();
+            music.select(i);
+            let song = &music.songs[i];
+            music.player.decoded = Some(Decoded::read(&song.file).unwrap());
+            music.player.position = 0.355;
+            match name {
+                "creation" => {
+                    music.player.stop();
+                    music.job = Some(Creation {
+                        score: song.score.clone().unwrap(),
+                        title: "Тихий коридор".into(),
+                        progress: Progress::Synth {
+                            track: 2,
+                            done: 5,
+                            total: 11,
+                        },
+                        local: None,
+                    });
+                }
+                "replay" => {
+                    music.player.stop();
+                    music.replay = Some(20. - music.replay_seconds() * 0.57);
+                }
+                "small-list" => music.show_list = true,
+                "small-parts" => music.compact_parts = true,
+                "composer" | "small-form" => music.new_track(),
+                "small-new" => {
+                    music.songs.clear();
+                    music.selected = None;
+                    music.player.decoded = None;
+                }
+                _ => {}
+            }
+        }
+        let mut animation = if name == "replay"
+            && let Some(path) = std::env::var_os("ASTRAE_MUSIC_PREVIEW_GIF")
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(
+                std::fs::File::create(path).unwrap(),
+                12,
+            );
+            encoder
+                .set_repeat(image::codecs::gif::Repeat::Infinite)
+                .unwrap();
+            Some(encoder)
+        } else {
+            None
+        };
+        let duration = shell.music.replay_seconds();
+        let frames = if animation.is_some() {
+            (duration * 20.) as usize + 13
+        } else {
+            0
+        };
+        for index in 0..=frames {
+            let now = if index == 0 {
+                20.
+            } else {
+                let start = 21.;
+                let t = (index - 1) as f64 / 20.;
+                shell.music.replay = (t < duration).then_some(start);
+                start + t
+            };
+            let mut jobs = vec![];
+            for i in 0..if index == 0 { 3 } else { 1 } {
+                let out = frame(
+                    &ctx,
+                    &mut shell,
+                    &mut editor,
+                    raw(size, dpi, now + i as f64 * 0.02),
+                );
+                assert!((out.pixels_per_point - dpi).abs() < 0.01);
+                for (id, delta) in &out.textures_delta.set {
+                    renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
+                }
+                jobs = ctx.tessellate(out.shapes, dpi);
+            }
+            let target = Capture::new(&gpu, size[0], size[1]);
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: size,
+                pixels_per_point: dpi,
+            };
+            let mut encoder = gpu.encoder();
+            let buffers =
+                renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &screen);
+            {
+                let mut pass = encoder
+                    .begin_render_pass(&wgpu::RenderPassDescriptor {
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &target.view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    })
+                    .forget_lifetime();
+                renderer.render(&mut pass, &jobs, &screen);
+            }
+            target.copy(&mut encoder);
+            gpu.queue
+                .submit(buffers.into_iter().chain([encoder.finish()]));
+            let pixels = target.rgba(&gpu).unwrap();
+            if index > 0
+                && let Some(encoder) = animation.as_mut()
+            {
+                let img = image::RgbaImage::from_raw(size[0], size[1], pixels).unwrap();
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        img,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(50, 1),
+                    ))
+                    .unwrap();
+                continue;
+            }
+            assert!(
+                pixels
+                    .chunks_exact(4)
+                    .filter(|c| c[0] > 110 && c[1] > 95 && c[2] > 90)
+                    .count()
+                    > 160,
+                "missing music panel text at {name}"
+            );
+            if let Some(folder) = std::env::var_os("ASTRAE_MUSIC_PREVIEW_DIR") {
+                let folder = PathBuf::from(folder);
+                std::fs::create_dir_all(&folder).unwrap();
+                image::save_buffer(
+                    folder.join(format!("{name}.png")),
+                    &pixels,
+                    size[0],
+                    size[1],
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn time_and_captions() {
+    assert_eq!(widgets::clock(74.2), "1:14");
+    assert_eq!(
+        widgets::plural(11, ["такт", "такта", "тактов"]),
+        "11 тактов"
+    );
+    assert_eq!(widgets::plural(21, ["такт", "такта", "тактов"]), "21 такт");
+}

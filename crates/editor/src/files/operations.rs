@@ -17,6 +17,46 @@ use super::scan;
 pub fn duplicate(root: &Path, relative: &Path) -> Result<PathBuf> {
     let original = resolve_asset(root, relative)?;
     ensure!(original.is_file(), "Выберите файл для дублирования");
+    let directory = original.parent().context("Отсутствует папка файла")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    if native::is_source(relative) && native::legacy_json(&original)?.is_none() {
+        let mut scene = native::read_source(&original)?;
+        scene.name = format!("{} — копия", scene.name);
+        scene.id = Scene::new(&scene.name).id;
+        temporary.write_all(&scene.to_source()?)?;
+    } else {
+        io::copy(&mut File::open(&original)?, &mut temporary)?;
+    }
+    persist_copy(root, relative, temporary, 1)
+}
+
+pub(crate) fn import_file(root: &Path, folder: &Path, source: &Path) -> Result<PathBuf> {
+    ensure!(
+        source.symlink_metadata()?.is_file(),
+        "Перетащите обычный файл"
+    );
+    let relative = folder.join(source.file_name().context("Отсутствует имя файла")?);
+    ensure!(
+        project_files::relevant(&relative)
+            && project_files::portable_asset_path(&relative).is_some(),
+        "Имя файла не поддерживается в проекте"
+    );
+    let target = project_files::destination(root, &relative)?;
+    if target == source.canonicalize()? {
+        return Ok(relative);
+    }
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(target.parent().context("Нет папки назначения")?)?;
+    io::copy(&mut File::open(source)?, &mut temporary)?;
+    persist_copy(root, &relative, temporary, 0)
+}
+
+fn persist_copy(
+    root: &Path,
+    relative: &Path,
+    mut temporary: tempfile::NamedTempFile,
+    first_number: usize,
+) -> Result<PathBuf> {
     let name = relative
         .file_name()
         .context("Отсутствует имя файла")?
@@ -32,22 +72,12 @@ pub fn duplicate(root: &Path, relative: &Path) -> Result<PathBuf> {
     };
     let (stem, extension) = name.split_at(split);
     let parent = relative.parent().unwrap_or(Path::new(""));
-    let directory = original.parent().context("Отсутствует папка файла")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    if native::is_source(relative) && native::legacy_json(&original)?.is_none() {
-        let mut scene = native::read_source(&original)?;
-        scene.name = format!("{} — копия", scene.name);
-        scene.id = Scene::new(&scene.name).id;
-        temporary.write_all(&scene.to_source()?)?;
-    } else {
-        io::copy(&mut File::open(&original)?, &mut temporary)?;
-    }
     temporary.as_file().sync_all()?;
-    for number in 1.. {
-        let suffix = if number == 1 {
-            " — копия".into()
-        } else {
-            format!(" — копия {number}")
+    for number in first_number.. {
+        let suffix = match number {
+            0 => String::new(),
+            1 => " — копия".into(),
+            _ => format!(" — копия {number}"),
         };
         let copy = parent.join(format!("{stem}{suffix}{extension}"));
         let destination = project_files::destination(root, &copy)?;
@@ -90,60 +120,109 @@ pub fn document_references(document: &Document, index: &Index, root: &Path, targ
 
 pub fn references(root: &Path, target: &Path) -> Result<Vec<PathBuf>> {
     let index = registry::index(root)?;
-    let absolute_target = resolve_asset(root, target)?;
-    let texture = target
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "png"
-                    | "jpeg"
-                    | "jpg"
-                    | "webp"
-                    | "gif"
-                    | "bmp"
-                    | "tga"
-                    | "tif"
-                    | "tiff"
-                    | "ico"
-                    | "exr"
-                    | "hdr"
-            )
-        });
+    let targets = [target.to_owned()];
+    Ok(references_many(root, &index, &targets, || Ok(()))?
+        .into_iter()
+        .map(|(_, source)| source)
+        .collect())
+}
+
+/// A folder move checks the whole set of destinations in one pass. In particular,
+/// decode a native scene only once, regardless of the number of models it uses.
+pub(crate) fn references_many(
+    root: &Path,
+    index: &Index,
+    targets: &[PathBuf],
+    mut check: impl FnMut() -> Result<()>,
+) -> Result<Vec<(PathBuf, PathBuf)>> {
+    if targets.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut textures = Vec::new();
+    for (id, target) in targets.iter().enumerate() {
+        if target
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png"
+                        | "jpeg"
+                        | "jpg"
+                        | "webp"
+                        | "gif"
+                        | "bmp"
+                        | "tga"
+                        | "tif"
+                        | "tiff"
+                        | "ico"
+                        | "exr"
+                        | "hdr"
+                )
+            })
+        {
+            textures.push((id, resolve_asset(root, target)?));
+        }
+    }
     let mut result = Vec::new();
-    for entry in scan(root)? {
-        if entry.directory || entry.path == target {
+    for entry in scan(root)?.into_iter().filter(|e| !e.directory) {
+        check()?;
+        if targets.len() == 1 && entry.path == targets[0] {
             continue;
         }
         let absolute = root.join(&entry.path);
-        let references = match SceneFormat::of_path(&entry.path) {
-            SceneFormat::Source | SceneFormat::Packed => native::external_references(&absolute)?
-                .into_iter()
-                .any(|(path, uid)| same_asset(&index, root, target, &path, uid)),
-            SceneFormat::Legacy => {
-                document_references(&Document::read(&absolute)?, &index, root, target)
+        let mut visit = || -> Result<()> {
+            let mut collect = |refers: &mut dyn FnMut(&Path) -> Result<bool>| -> Result<()> {
+                for target in targets {
+                    if target != &entry.path && refers(target)? {
+                        result.push((target.clone(), entry.path.clone()));
+                    }
+                }
+                Ok(())
+            };
+            match SceneFormat::of_path(&entry.path) {
+                SceneFormat::Source | SceneFormat::Packed => {
+                    let refs = native::external_references(&absolute)?;
+                    collect(&mut |target| {
+                        Ok(refs
+                            .iter()
+                            .any(|(path, uid)| same_asset(index, root, target, path, uid.clone())))
+                    })?;
+                }
+                SceneFormat::Legacy => {
+                    let doc = Document::read(&absolute)?;
+                    collect(&mut |target| Ok(document_references(&doc, index, root, target)))?;
+                }
+                SceneFormat::Flat if project_files::is_json(&entry.path) => {
+                    let bytes = fs::read(&absolute)?;
+                    collect(&mut |target| {
+                        Ok(super::legacy_references(
+                            &bytes,
+                            &entry.path,
+                            target,
+                            &Path::new("asset-reference-probe").join(target),
+                        )?
+                        .is_some())
+                    })?;
+                }
+                SceneFormat::Flat if project_files::is_narrative(&entry.path) => {
+                    let mut doc = astrae_dialogue::Content::read(root, &entry.path)
+                        .map_err(anyhow::Error::msg)?;
+                    collect(&mut |target| Ok(doc.remap(target, target)))?;
+                }
+                SceneFormat::Flat if project_files::is_model(&entry.path) => {
+                    for (id, path) in &textures {
+                        check()?;
+                        if astrae_assets::model::references_external_texture(&absolute, path)? {
+                            result.push((targets[*id].clone(), entry.path.clone()));
+                        }
+                    }
+                }
+                SceneFormat::Flat => {}
             }
-            SceneFormat::Flat if project_files::is_json(&entry.path) => super::legacy_references(
-                &fs::read(&absolute)?,
-                &entry.path,
-                target,
-                Path::new("asset-reference-probe").join(target).as_path(),
-            )?
-            .is_some(),
-            SceneFormat::Flat if texture && project_files::is_model(&entry.path) => {
-                astrae_assets::model::references_external_texture(&absolute, &absolute_target)?
-            }
-            SceneFormat::Flat if project_files::is_narrative(&entry.path) => {
-                let mut content = astrae_dialogue::Content::read(root, &entry.path)
-                    .map_err(anyhow::Error::msg)?;
-                content.remap(target, target)
-            }
-            SceneFormat::Flat => false,
+            Ok(())
         };
-        if references {
-            result.push(entry.path);
-        }
+        visit().with_context(|| format!("Проверка ссылок в {}", entry.path.display()))?;
     }
     Ok(result)
 }

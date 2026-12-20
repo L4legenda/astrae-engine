@@ -23,7 +23,7 @@ struct Placement {
 }
 
 impl Placement {
-    fn new(doc: &Document, source: u64, drop: Drop) -> Result<Option<Self>> {
+    fn new(doc: &Document, source: u64, drop: Drop, keep_world: bool) -> Result<Option<Self>> {
         let nodes = &doc.nodes;
         let index = nodes
             .iter()
@@ -63,10 +63,12 @@ impl Placement {
                     .find(|node| node.id == id)
                     .and_then(|node| node.parent);
             }
-            let poses = doc.world_poses()?;
-            let parent_pose = parent.map_or(Mat4::IDENTITY, |parent| poses[&parent].0);
-            let local = parent_pose.inverse() * poses[&source].0;
-            set_local_matrix(&mut node, local)?;
+            if keep_world {
+                let poses = doc.world_poses()?;
+                let parent_pose = parent.map_or(Mat4::IDENTITY, |parent| poses[&parent].0);
+                let local = parent_pose.inverse() * poses[&source].0;
+                set_local_matrix(&mut node, local)?;
+            }
             node.parent = parent;
         }
 
@@ -98,7 +100,7 @@ impl Placement {
     }
 }
 
-fn set_local_matrix(node: &mut Node, local: Mat4) -> Result<()> {
+pub(crate) fn set_local_matrix(node: &mut Node, local: Mat4) -> Result<()> {
     let (size, rotation) = components(local, scale(node));
     ensure!(
         local.is_finite()
@@ -130,11 +132,20 @@ fn set_local_matrix(node: &mut Node, local: Mat4) -> Result<()> {
 }
 
 pub fn can_place(tab: &Tab, source: u64, drop: Drop) -> bool {
-    Placement::new(&tab.document, source, drop).is_ok_and(|plan| plan.is_some())
+    Placement::new(&tab.document, source, drop, true).is_ok_and(|plan| plan.is_some())
 }
 
 pub fn place(tab: &mut Tab, source: u64, drop: Drop) -> Result<bool> {
-    let Some(placement) = Placement::new(&tab.document, source, drop)? else {
+    place_with_pose(tab, source, drop, true)
+}
+
+pub(crate) fn place_with_pose(
+    tab: &mut Tab,
+    source: u64,
+    drop: Drop,
+    keep_world: bool,
+) -> Result<bool> {
+    let Some(placement) = Placement::new(&tab.document, source, drop, keep_world)? else {
         return Ok(false);
     };
     let before = tab.document.clone();

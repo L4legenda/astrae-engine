@@ -5,6 +5,7 @@ from ctypes import wintypes
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -24,6 +25,7 @@ USER.WindowFromPoint.restype = wintypes.HWND
 USER.SetForegroundWindow.argtypes = (wintypes.HWND,)
 USER.GetForegroundWindow.restype = wintypes.HWND
 USER.IsZoomed.argtypes = (wintypes.HWND,)
+USER.GetWindowRect.argtypes = wintypes.HWND, ctypes.POINTER(wintypes.RECT)
 USER.AttachThreadInput.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL)
 
 
@@ -167,6 +169,55 @@ def setup(output):
     return project, source
 
 
+def check_top_edge(hwnd):
+    # Client screenshots alone miss a top strip painted by Windows outside the client area.
+    outer, origin = wintypes.RECT(), wintypes.POINT()
+    assert USER.GetWindowRect(hwnd, ctypes.byref(outer))
+    assert USER.ClientToScreen(hwnd, ctypes.byref(origin))
+    assert origin.y == outer.top, f"unexpected system border of {origin.y - outer.top}px"
+
+
+def manager_smoke(binary, output):
+    # A console executable can open another window when launched from Explorer.
+    with binary.open("rb") as exe:
+        exe.seek(0x3C)
+        pe = int.from_bytes(exe.read(4), "little")
+        exe.seek(pe + 24 + 68)  # IMAGE_OPTIONAL_HEADER.Subsystem
+        assert int.from_bytes(exe.read(2), "little") == 2, "expected a Windows GUI executable"
+
+    with tempfile.TemporaryDirectory(prefix="astrae-manager-") as temp:
+        project, _ = setup(Path(temp))
+        store = Path(temp) / "AstraeEditor"
+        store.mkdir()
+        entry = {"path": str(project), "name": project.name, "opened": 1, "favorite": False}
+        (store / "recent-projects.astraedata").write_text(
+            json.dumps({"entries": [entry]}), encoding="utf-8")
+        with subprocess.Popen([binary, "--manager"], cwd=ROOT,
+                              env=dict(os.environ, APPDATA=temp)) as proc:
+            try:
+                manager = "Astrae Editor — проекты"
+                hwnd = wait_for(lambda: next(iter(titled(manager, proc.pid)), None),
+                                "manager did not appear")
+                time.sleep(.8)
+                check_top_edge(hwnd)
+                # Open the first recent project without sending keys to another app.
+                USER.PostMessageW(hwnd, 0x100, 0x0D, 0x001C0001)
+                USER.PostMessageW(hwnd, 0x101, 0x0D, 0xC01C0001)
+                editors = wait_for(lambda: titled("Astrae Editor", proc.pid), "workspace did not appear")
+                assert len(editors) == 1 and hwnd not in editors, "workspace needs its own window"
+                wait_for(lambda: not titled(manager, proc.pid), "manager stayed open")
+                hwnd = next(iter(editors))
+                time.sleep(.8)
+                assert titled("Astrae Editor", proc.pid) == {hwnd}
+                check_top_edge(hwnd)
+                window.screenshot(hwnd).save(output / "manager-to-editor.png")
+                USER.PostMessageW(hwnd, 0x10, 0, 0)
+                assert proc.wait(timeout=8) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+
+
 def smoke(binary, output, zoom):
     project, source = setup(output)
     original = source.read_bytes()
@@ -178,6 +229,7 @@ def smoke(binary, output, zoom):
             hwnd = wait_for(lambda: next(iter(titled("Astrae Editor", proc.pid)), None), "editor window did not appear")
             assert USER.SetWindowPos(hwnd, ctypes.c_void_p(-1), 35, 25, 0, 0, 0x11)
             time.sleep(.9)
+            check_top_edge(hwnd)
             shot = window.screenshot(hwnd)
             shot.save(output / f"editor-{int(zoom*100)}.png")
             width, height = shot.size
@@ -394,6 +446,7 @@ def smoke(binary, output, zoom):
                 maximized.save(output / "editor-maximized.png")
                 click(hwnd, maximized.width-round(62*zoom), round(25*zoom))
                 wait_for(lambda: not USER.IsZoomed(hwnd), "restore button did not work")
+                check_top_edge(hwnd)
             USER.PostMessageW(hwnd, 0x10, 0, 0)
             stdout, stderr = proc.communicate(timeout=6)
             assert proc.returncode == 0, (stdout, stderr)
@@ -413,6 +466,7 @@ def main():
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
+    manager_smoke(args.binary.resolve(), args.output.resolve())
     for zoom in (1., 1.5):
         smoke(args.binary.resolve(), args.output.resolve(), zoom)
         print(f"Editor window at {int(zoom*100)}% passed")

@@ -5,7 +5,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 
-pub const USAGE: &str = "Usage: astrae-editor [--manager | [--project] PROJECT] [--open ASSET_RELATIVE_PATH] [--player EXE] [--ui-scale FACTOR] [--profile-frames FILE]";
+pub const USAGE: &str = "Usage: astrae-editor [--manager | [--project] PROJECT] [--mcp] [--open ASSET_RELATIVE_PATH] [--player EXE] [--ui-scale FACTOR] [--profile-frames FILE]";
 
 pub fn default_player() -> Result<PathBuf> {
     Ok(find_player(
@@ -51,6 +51,7 @@ pub struct Launch {
     pub player: Option<PathBuf>,
     pub zoom: Option<f32>,
     pub help: bool,
+    pub mcp: bool,
     pub profile_frames: Option<PathBuf>,
 }
 
@@ -62,6 +63,7 @@ impl Launch {
             let value = || format!("missing value after {}", flag.to_string_lossy());
             match flag.to_str() {
                 Some("--manager") => manager = true,
+                Some("--mcp") => launch.mcp = true,
                 Some("--project") => {
                     ensure!(launch.project.is_none(), "specify one project");
                     launch.project = Some(args.next().with_context(value)?.into());

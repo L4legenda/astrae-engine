@@ -1,6 +1,7 @@
 mod dialogs;
 mod empty;
 mod footer;
+mod music;
 mod narrative;
 mod shortcuts;
 #[cfg(test)]
@@ -40,6 +41,8 @@ pub struct Shell {
     drawer_height: Option<f32>,
     drawer_grab_offset: Option<f32>,
     drawer: Drawer,
+    music: music::Music,
+    showing_music: bool,
     sidebar: Sidebar,
     model_view: View,
     viewing_model: Option<PathBuf>,
@@ -54,6 +57,8 @@ impl Default for Shell {
             drawer_height: None,
             drawer_grab_offset: None,
             drawer: Drawer::default(),
+            music: music::Music::default(),
+            showing_music: false,
             sidebar: Sidebar::default(),
             model_view: View::model_view(),
             viewing_model: None,
@@ -93,7 +98,12 @@ impl Shell {
                 )
             })
             .id();
-        if editor.dialog.is_none() && !self.sidebar.dragging_node() {
+        self.music.tick(&ctx, editor);
+        let music_was_open = self.music.open;
+        if editor.dialog.is_none()
+            && !self.sidebar.dragging_node()
+            && !self.music.keys(&ctx, editor)
+        {
             shortcuts(&ctx, editor, view, keys);
         }
         egui::Panel::top("chrome")
@@ -133,9 +143,13 @@ impl Shell {
             .frame(Frame::NONE)
             .show_separator_line(false)
             .exact_size(FOOT)
-            .show_inside(ui, |ui| footer(ui, editor));
-        let drawer_rect = self.file_drawer(&ctx, ui.available_rect_before_wrap(), editor, view);
-        if drawer_rect.is_none() {
+            .show_inside(ui, |ui| footer(ui, editor, &mut self.music));
+        let drawer_rect = self.bottom_drawer(&ctx, ui.available_rect_before_wrap(), editor, view);
+        if !music_was_open && self.music.open {
+            view.cancel_gesture(editor);
+            self.model_view.cancel_gesture(editor);
+        }
+        if drawer_rect.is_none() || self.showing_music {
             editor.note_browser_card_rects(&[]);
         }
         editor.advance_browser_deletion(ctx.input(|input| input.time), &ctx);
@@ -162,11 +176,13 @@ impl Shell {
                 } else if self.viewing_model.is_some() {
                     view.clear_interaction(editor);
                     let outer = ui.available_rect_before_wrap();
+                    crate::mcp::inspect::target(ui, "scene.viewport", "viewport", outer);
                     self.model_view
                         .show(ui, editor, preview, drawer_rect, keys, resizing);
                     shading_buttons(ui, &mut self.model_view, outer);
                 } else if editor.active_tab().is_some() {
                     let outer = ui.available_rect_before_wrap();
+                    crate::mcp::inspect::target(ui, "scene.viewport", "viewport", outer);
                     view.show(ui, editor, preview, drawer_rect, keys, resizing);
                     shading_buttons(ui, view, outer);
                 } else {
@@ -194,14 +210,23 @@ impl Shell {
         }
     }
 
-    fn file_drawer(
+    fn bottom_drawer(
         &mut self,
         ctx: &egui::Context,
         workspace: Rect,
         editor: &mut Editor,
         view: &View,
     ) -> Option<Rect> {
-        let target = if editor.browser.visible { 1. } else { 0. };
+        if editor.browser.visible {
+            self.music.set_open(false);
+        }
+        let open = editor.browser.visible || self.music.open;
+        if open && self.showing_music != self.music.open {
+            self.drawer_grab_offset = None;
+            self.showing_music = self.music.open;
+        }
+        let music = self.showing_music;
+        let target = if open { 1. } else { 0. };
         if self.drawer_progress != target {
             let step = ctx.input(|input| input.stable_dt) / theme::DRAWER_TIME;
             let delta = target - self.drawer_progress;
@@ -209,85 +234,107 @@ impl Shell {
             ctx.request_repaint();
         }
         let progress = self.drawer_progress;
-        let settled = progress == 1. && editor.browser.visible;
+        let settled = progress == 1. && open;
         if !settled || editor.dialog.is_some() {
             self.drawer_grab_offset = None;
         }
-        let max_height = (workspace.height() - 80.).max(0.);
+        let max_height = (workspace.height() - if music { 0. } else { 80. }).max(0.);
         if progress == 0. || max_height == 0. {
             self.drawer.suspend_thumbnails();
             return None;
         }
-        let min_height = theme::DRAWER_MIN.min(max_height);
-        let default_height = ctx.content_rect().height() * theme::DRAWER_RATIO;
-        let height = self
-            .drawer_height
-            .unwrap_or(default_height)
-            .clamp(min_height, max_height);
+        let min_height = if music { 368_f32 } else { theme::DRAWER_MIN }.min(max_height);
+        let height = if music {
+            self.drawer.suspend_thumbnails();
+            if self.music.expanded {
+                max_height
+            } else {
+                self.music
+                    .height
+                    .unwrap_or_else(|| (ctx.content_rect().height() * 0.68).clamp(448., 840.))
+            }
+        } else {
+            self.drawer_height
+                .unwrap_or(ctx.content_rect().height() * theme::DRAWER_RATIO)
+        }
+        .clamp(min_height, max_height);
         let eased = progress * progress * (3. - 2. * progress);
         let visible = Rect::from_min_max(
             egui::pos2(workspace.left(), workspace.bottom() - height * eased),
             workspace.right_bottom(),
         );
-        egui::Area::new(egui::Id::new("browser_overlay"))
-            .fixed_pos(visible.min)
-            .default_size(visible.size())
-            .sense(egui::Sense::hover())
-            .constrain_to(workspace)
-            .constrain(false)
-            .fade_in(false)
-            .show(ctx, |ui| {
-                ui.set_min_size(visible.size());
-                ui.set_clip_rect(visible);
-                let panel = Rect::from_min_size(visible.min, egui::vec2(visible.width(), height));
-                let mut drawer = ui.new_child(UiBuilder::new().max_rect(panel));
-                if !settled || editor.dialog.is_some() {
-                    drawer.visuals_mut().disabled_alpha = 1.;
-                    drawer.disable();
-                }
+        egui::Area::new(egui::Id::new(if music {
+            "music_overlay"
+        } else {
+            "browser_overlay"
+        }))
+        .fixed_pos(visible.min)
+        .default_size(visible.size())
+        .sense(egui::Sense::hover())
+        .constrain_to(workspace)
+        .constrain(false)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            ui.set_min_size(visible.size());
+            ui.set_clip_rect(visible);
+            let panel = Rect::from_min_size(visible.min, egui::vec2(visible.width(), height));
+            let mut drawer = ui.new_child(UiBuilder::new().max_rect(panel));
+            if !settled || editor.dialog.is_some() {
+                drawer.visuals_mut().disabled_alpha = 1.;
+                drawer.disable();
+            }
+            if music {
+                crate::mcp::inspect::target(&drawer, "music.panel", "panel", visible);
+                self.music.content(&mut drawer);
+            } else {
+                crate::mcp::inspect::target(&drawer, "browser.panel", "panel", visible);
                 self.drawer.show(&mut drawer, editor, view);
-                if !settled || editor.dialog.is_some() {
-                    return;
+            }
+            if !settled || editor.dialog.is_some() {
+                return;
+            }
+            let grip_rect =
+                Rect::from_min_size(visible.min, egui::vec2(visible.width(), theme::DRAWER_GRIP));
+            let grip = ui.interact(grip_rect, ui.id().with("resize"), egui::Sense::drag());
+            let primary = egui::PointerButton::Primary;
+            if grip.drag_started_by(primary) {
+                self.drawer_grab_offset = ui.input(|input| {
+                    input
+                        .pointer
+                        .press_origin()
+                        .map(|pos| pos.y - visible.top())
+                });
+            }
+            if (grip.dragged_by(primary) || grip.drag_stopped_by(primary))
+                && let Some(offset) = self.drawer_grab_offset
+                && let Some(pointer) = grip.interact_pointer_pos()
+            {
+                let next =
+                    Some((workspace.bottom() - pointer.y + offset).clamp(min_height, max_height));
+                if music {
+                    self.music.expanded = false;
+                    self.music.height = next;
+                } else {
+                    self.drawer_height = next;
                 }
-                let grip_rect = Rect::from_min_size(
-                    visible.min,
-                    egui::vec2(visible.width(), theme::DRAWER_GRIP),
+                ctx.request_repaint();
+            }
+            if grip.hovered() || grip.dragged_by(primary) {
+                ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                ui.painter_at(grip_rect).rect_filled(
+                    Rect::from_center_size(grip_rect.center(), egui::vec2(38., 2.)),
+                    1.,
+                    if grip.dragged_by(primary) {
+                        FOCUS
+                    } else {
+                        theme::BLUE
+                    },
                 );
-                let grip = ui.interact(grip_rect, ui.id().with("resize"), egui::Sense::drag());
-                let primary = egui::PointerButton::Primary;
-                if grip.drag_started_by(primary) {
-                    self.drawer_grab_offset = ui.input(|input| {
-                        input
-                            .pointer
-                            .press_origin()
-                            .map(|pos| pos.y - visible.top())
-                    });
-                }
-                if (grip.dragged_by(primary) || grip.drag_stopped_by(primary))
-                    && let Some(offset) = self.drawer_grab_offset
-                    && let Some(pointer) = grip.interact_pointer_pos()
-                {
-                    self.drawer_height = Some(
-                        (workspace.bottom() - pointer.y + offset).clamp(min_height, max_height),
-                    );
-                    ctx.request_repaint();
-                }
-                if grip.hovered() || grip.dragged_by(primary) {
-                    ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
-                    ui.painter_at(grip_rect).rect_filled(
-                        Rect::from_center_size(grip_rect.center(), egui::vec2(38., 2.)),
-                        1.,
-                        if grip.dragged_by(primary) {
-                            FOCUS
-                        } else {
-                            theme::BLUE
-                        },
-                    );
-                }
-                if grip.drag_stopped() {
-                    self.drawer_grab_offset = None;
-                }
-            });
+            }
+            if grip.drag_stopped() {
+                self.drawer_grab_offset = None;
+            }
+        });
         Some(visible)
     }
 }

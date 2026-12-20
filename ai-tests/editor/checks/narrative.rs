@@ -265,6 +265,20 @@ fn graph_opens_fitted_and_wires_are_editable_with_the_pointer() {
     editor.stories.current_mut().unwrap().history(false);
     assert_eq!(target(&editor), None);
     editor.stories.current_mut().unwrap().history(true);
+    // At a distant zoom the same ports still accept the same pointer actions.
+    editor
+        .stories
+        .current_mut()
+        .unwrap()
+        .zoom_at(vec2(490., 400.), 0.25);
+    let (a, b) = endpoints(&frame(&mut editor, 980., vec![Event::PointerMoved(empty)]));
+    click(&mut editor, a, PointerButton::Secondary);
+    assert_eq!(target(&editor), None);
+    click(&mut editor, a, PointerButton::Primary);
+    click(&mut editor, b, PointerButton::Primary);
+    assert_eq!(target(&editor), Some(1));
+    assert_eq!(editor.stories.current().unwrap().zoom, 0.25);
+    assert!(!editor.stories.current().unwrap().dirty());
     editor.preview_story().unwrap();
     // Egui sizes a centered modal on the first frame.
     frame(&mut editor, 980., vec![]);
@@ -494,6 +508,39 @@ fn shipped_dialogues_can_be_edited_previewed_and_reopened_without_losing_metadat
     assert!(counts.0 >= 10 && counts.1 >= 4);
 }
 
+fn visible_picker_rows(out: &egui::FullOutput) -> Vec<egui::Rect> {
+    let mut rows: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|s| {
+            let egui::Shape::Callback(cb) = &s.shape else {
+                return None;
+            };
+            ((cb.rect.height() - 50.).abs() < 1. && cb.rect.width() > 250.).then_some(cb.rect)
+        })
+        .collect();
+    // A hovered entry also has a button effect at the same position.
+    rows.dedup();
+    rows
+}
+
+// Each portrait has a 30-point star button inside the tile's 12-point padding.
+fn portrait_marks(out: &egui::FullOutput) -> Vec<egui::Pos2> {
+    out.shapes
+        .iter()
+        .filter_map(|s| {
+            let egui::Shape::Rect(tile) = &s.shape else {
+                return None;
+            };
+            if tile.corner_radius.nw != 14 || tile.stroke.width == 0. || tile.rect.height() < 200. {
+                return None;
+            }
+            let center = tile.rect.min + egui::Vec2::splat(27.);
+            s.clip_rect.contains(center).then_some(center)
+        })
+        .collect()
+}
+
 #[test]
 #[ignore = "requires a graphics device"]
 fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
@@ -533,14 +580,28 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
                name: &str,
                size: [u32; 2]| {
         let dpi = match name {
-            "dpi-125" => 1.25,
-            "dpi-150" | "compact-dpi-150" => 1.5,
+            name if name.ends_with("-125") => 1.25,
+            name if name.ends_with("-150") => 1.5,
+            "speaker-hover" | "speaker-list" => 1.5,
             _ => 1.,
         };
         let mut jobs = Vec::new();
         let mut scale = 1.;
         let mut selection = None;
-        for step in 0..5 {
+        let check_picker = name.starts_with("speaker") || name.starts_with("portraits");
+        let check_portraits = name.starts_with("character") && name != "character-compact";
+        let mut marks = Vec::<egui::Pos2>::new();
+        let removal = name
+            .strip_prefix("remove-")
+            .map(|s| s.parse::<usize>().unwrap());
+        let addition = name
+            .strip_prefix("add-")
+            .map(|s| s.parse::<usize>().unwrap());
+        let signal = name
+            .strip_prefix("signal-")
+            .map(|s| s.parse::<usize>().unwrap());
+        let animated = removal.is_some() || addition.is_some() || signal.is_some();
+        for step in 0..if animated { 1 } else { 5 } {
             let now = ctx.input(|i| i.time);
             let mut events = vec![];
             use egui::{Event, Modifiers, PointerButton, pos2};
@@ -553,9 +614,49 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
             let header = pos2(168., 190.);
             let port = pos2(815., 486.);
             let grip = pos2(486., 486.);
+            let trash = pos2(467., 623.);
+            if matches!(addition, Some(0 | 1)) {
+                events.push(Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: addition == Some(0),
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            if name == "filter-portrait" && step == 1 {
+                events.push(Event::Text("Тревога".into()));
+            }
+            match removal {
+                Some(0) => events.push(Event::PointerGone),
+                Some(5) => events.push(Event::PointerMoved(trash)),
+                Some(18) => events.push(button(trash, true)),
+                Some(21) => events.push(button(trash, false)),
+                Some(22) => events.push(Event::PointerGone),
+                _ => {}
+            }
             match (name, step) {
+                ("character-glow", 1) => events.push(Event::PointerMoved(marks[1])),
+                ("character-left", 1) => events.push(Event::PointerMoved(pos2(434., 412.))),
+                ("character-right", 1) => events.push(Event::PointerMoved(pos2(467., 412.))),
+                ("speaker-hover" | "speaker-list" | "character-hover", 2) => {
+                    let point = if name == "speaker-list" {
+                        marks.last()
+                    } else {
+                        marks.first()
+                    };
+                    let point = *point.expect("visible selection mark");
+                    events.push(Event::PointerMoved(point));
+                }
+                ("character-narrow" | "character-hover" | "character-glow", 0) => {
+                    events.push(Event::PointerGone)
+                }
+                (
+                    "compact" | "compact-dpi-150" | "speaker-current" | "speaker-list"
+                    | "speaker-hover" | "large",
+                    0,
+                ) => events.push(Event::PointerGone),
                 ("compare", 0) => events.push(Event::PointerMoved(header)),
-                ("compact" | "compact-dpi-150", 0) => events.push(Event::PointerGone),
                 ("click", 0) => events.push(button(header, true)),
                 ("click", 2) => events.push(button(header, false)),
                 ("trace", 0) => events.push(Event::PointerMoved(port)),
@@ -570,6 +671,8 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
                 _ => {}
             }
             let dt = match name {
+                _ if animated => 1.0 / 60.0,
+                "speaker-hover" | "character-hover" => 0.07,
                 "birth" | "click" | "wire" | "dissolve" | "restore" => 0.025,
                 _ => 0.2,
             };
@@ -604,6 +707,17 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
                 renderer.update_texture(&gpu.device, &gpu.queue, *id, delta);
             }
             scale = output.pixels_per_point;
+            if check_picker {
+                marks = visible_picker_rows(&output)
+                    .into_iter()
+                    .map(|row| {
+                        row.right_center()
+                            - egui::vec2(crate::effects::narrative::PICKER_STAR_INSET, 0.)
+                    })
+                    .collect();
+            } else if check_portraits {
+                marks = portrait_marks(&output);
+            }
             if name == "format" {
                 // Test the selected word itself even when the toolbar or
                 // workspace margins change the first line's position.
@@ -625,6 +739,15 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
                 });
             }
             jobs = ctx.tessellate(output.shapes, scale);
+        }
+        // Step the whole motion, but only read back key frames unless exporting previews.
+        if animated
+            && !matches!(removal, Some(17 | 25 | 36 | 68))
+            && !matches!(addition, Some(3 | 15 | 31 | 60))
+            && !matches!(signal, Some(9 | 23 | 45 | 72 | 89 | 103))
+            && std::env::var_os("ASTRAE_DIALOGUE_PREVIEW_DIR").is_none()
+        {
+            return;
         }
         assert!((scale - dpi).abs() < 0.01, "wrong display scale for {name}");
         let screen = egui_wgpu::ScreenDescriptor {
@@ -652,6 +775,15 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
                 .forget_lifetime();
             renderer.render(&mut pass, &jobs, &screen);
         }
+        let lens = crate::effects::narrative::PortraitLens::take(&ctx);
+        if matches!(addition, Some(15 | 31)) {
+            assert!(lens.is_some(), "missing portrait lens at {name}");
+        } else if removal.is_some() || matches!(addition, Some(0 | 3 | 60)) {
+            assert!(lens.is_none(), "unexpected portrait lens at {name}");
+        }
+        if let Some(lens) = lens {
+            lens.apply(&gpu, renderer, &mut encoder, &target.view);
+        }
         target.copy(&mut encoder);
         gpu.queue
             .submit(buffers.into_iter().chain([encoder.finish()]));
@@ -673,6 +805,122 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
                 })
                 .sum::<usize>()
             };
+        if check_picker || check_portraits {
+            let expected = match name {
+                "speaker-list" | "character-narrow" => 2,
+                _ if check_portraits => 3,
+                _ => 1,
+            };
+            assert_eq!(marks.len(), expected, "{name}");
+            for (i, center) in marks.iter().enumerate() {
+                let range = |v: f32| ((v - 12.) * scale) as usize..((v + 12.) * scale) as usize;
+                let gold = count(range(center.x), range(center.y), |p| {
+                    p[0] > 175 && p[1] > 110 && p[0].saturating_sub(p[2]) > 38
+                }) as f32
+                    / scale.powi(2);
+                if (i == 0 && name != "speaker") || (name == "character-glow" && i == 1) {
+                    assert!(
+                        (125.0..260.0).contains(&gold),
+                        "{name}: expected star, got {gold} gold pixels"
+                    );
+                } else {
+                    assert!(gold < 3., "{name}: unselected row has a mark");
+                }
+            }
+        }
+        match signal {
+            Some(9) => {
+                let gold = count(500..860, 272..380, |p| p[0] > 170 && p[0] > p[2]);
+                let blue = count(500..860, 272..380, |p| p[2] > 135 && p[2] > p[0]);
+                assert!(
+                    gold > 100 && blue > 60,
+                    "missing voice signal: {gold}, {blue}"
+                );
+                assert_eq!(count(530..665, 115..145, |p| p[0] > 155), 0);
+            }
+            Some(23 | 45 | 72) => {
+                let letters = count(520..820, 255..295, |p| p[0] > 165 && p[1] > 165);
+                assert!(letters > 140, "line text missing in {name}: {letters}");
+            }
+            Some(89) => {
+                let coral = count(500..860, 270..380, |p| p[0] > 155 && p[1] < 150);
+                assert!(coral > 80, "closing echo missing: {coral}");
+            }
+            Some(103) => assert_eq!(count(500..860, 110..560, |p| p[0] > 150), 0),
+            _ => {}
+        }
+        match addition {
+            Some(3) => assert!(
+                count(540..700, 450..600, |p| p[0] > 160) < 350,
+                "portrait flashed before the eclipse"
+            ),
+            Some(15) => {
+                // The eclipsed center is surrounded by a warm upper limb and a blue lower arc.
+                assert_eq!(count(614..630, 517..533, |p| p[0] > 125), 0);
+                let gold = count(575..669, 478..525, |p| p[0] > 170 && p[0] > p[2]);
+                let blue = count(575..669, 525..573, |p| p[2] > 140 && p[2] > p[0]);
+                assert!(
+                    gold > 35 && blue > 35,
+                    "missing corona: {gold} gold, {blue} blue"
+                );
+            }
+            Some(31) => {
+                let orange = |p: &[u8]| p[0] > 175 && p[1] < 150 && p[2] < 85;
+                assert!(
+                    count(600..644, 500..554, orange) > 2100,
+                    "portrait must open from the center"
+                );
+                assert_eq!(
+                    count(565..585, 441..452, orange),
+                    0,
+                    "corner revealed too early"
+                );
+                // Opposite arms of the twisted image extend past the circular reveal.
+                let upper = count(659..682, 464..480, orange);
+                let lower = count(561..585, 578..595, orange);
+                assert!(upper > 80 && lower > 80, "missing spiral: {upper}, {lower}");
+            }
+            Some(60) => {
+                let orange = count(570..674, 458..588, |p| {
+                    p[0] > 175 && p[1] < 150 && p[2] < 85
+                });
+                assert!(
+                    orange > 12000,
+                    "assembled portrait did not settle: {orange}"
+                );
+            }
+            _ => {}
+        }
+        match removal {
+            Some(17) => {
+                let red = count(459..475, 615..631, |p| {
+                    p[0] > 165 && p[0].saturating_sub(p[1]) > 65
+                });
+                assert!(red > 15, "trash should turn red, got {red} red pixels");
+                assert!(
+                    count(453..457, 610..636, |p| p[0] > 40) < 4,
+                    "unexpected hover plate"
+                );
+            }
+            Some(25) => {
+                let red = count(701..717, 615..631, |p| {
+                    p[0] > 165 && p[0].saturating_sub(p[1]) > 65
+                });
+                assert_eq!(red, 0, "hover followed the slot onto a different portrait");
+            }
+            Some(36) => {
+                let stars = count(286..474, 455..661, |p| {
+                    p[0] > 200 && p[1] > 153 && p[2] > 92
+                });
+                assert!(stars > 60, "missing luminous dissolve edge: {stars}");
+            }
+            Some(68) => {
+                let green = |p: &[u8]| p[1] > 115 && p[0] < 80;
+                assert!(count(305..455, 480..550, green) > 9000);
+                assert_eq!(count(545..705, 480..550, green), 0);
+            }
+            _ => {}
+        }
         if matches!(name, "trace" | "lift" | "wire") {
             let green = count(817..891, 170..600, |p| {
                 p[1] > 140 && i16::from(p[1]) - i16::from(p[0]) > 35
@@ -797,6 +1045,7 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     editor.create_story(true).unwrap();
     run(&mut editor, &mut renderer, "empty", [1280, 815]);
     let tab = editor.stories.current_mut().unwrap();
+    let character_id = tab.id;
     let Content::Character(c) = &mut tab.content else {
         unreachable!()
     };
@@ -820,8 +1069,36 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     let person = tab.path.to_string_lossy().into_owned();
     run(&mut editor, &mut renderer, "loading", [760, 815]);
     run(&mut editor, &mut renderer, "character", [760, 815]);
-    run(&mut editor, &mut renderer, "character-compact", [493, 310]);
+    run(&mut editor, &mut renderer, "character-125", [950, 1020]);
+    run(&mut editor, &mut renderer, "character-150", [1140, 1224]);
+    run(&mut editor, &mut renderer, "character-hover", [760, 815]);
+    run(&mut editor, &mut renderer, "character-glow", [760, 815]);
+    run(&mut editor, &mut renderer, "character-left", [760, 815]);
+    run(&mut editor, &mut renderer, "character-right", [760, 815]);
+    for frame in 0..=68 {
+        run(
+            &mut editor,
+            &mut renderer,
+            &format!("remove-{frame:02}"),
+            [760, 815],
+        );
+    }
     editor.browser.entries = crate::files::scan(&editor.root).unwrap();
+    editor.stories.current_mut().unwrap().popup = Some(Popup::Image(None));
+    run(&mut editor, &mut renderer, "choose-portrait", [760, 815]);
+    run(&mut editor, &mut renderer, "filter-portrait", [760, 815]);
+    for frame in 0..=60 {
+        run(
+            &mut editor,
+            &mut renderer,
+            &format!("add-{frame:02}"),
+            [760, 815],
+        );
+    }
+    editor.stories.current_mut().unwrap().history(false);
+    editor.stories.current_mut().unwrap().history(false);
+    run(&mut editor, &mut renderer, "character-narrow", [493, 570]);
+    run(&mut editor, &mut renderer, "character-compact", [493, 310]);
     editor.stories.current_mut().unwrap().popup = Some(Popup::Image(None));
     run(&mut editor, &mut renderer, "images", [960, 660]);
     editor.stories.current_mut().unwrap().popup = None;
@@ -962,6 +1239,30 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     );
     run(&mut editor, &mut renderer, "reading", [1280, 814]);
     run(&mut editor, &mut renderer, "reading-compact", [493, 254]);
+    // The selected character without a portrait, then a hovered neighbour.
+    editor.stories.active = Some(character_id);
+    let Content::Character(c) = &mut editor.stories.current_mut().unwrap().content else {
+        unreachable!()
+    };
+    c.portraits.clear();
+    editor.stories.active = Some(story);
+    editor.stories.current_mut().unwrap().popup = Some(Popup::Speaker(1));
+    for (name, size) in [
+        ("speaker-current", [900, 640]),
+        ("speaker-current-125", [1125, 800]),
+        ("speaker-current-150", [1350, 960]),
+        ("speaker-detail-150", [564, 285]),
+        ("speaker-hover", [564, 285]),
+    ] {
+        run(&mut editor, &mut renderer, name, size);
+    }
+    editor.create_story(true).unwrap();
+    let Content::Character(other) = &mut editor.stories.current_mut().unwrap().content else {
+        unreachable!()
+    };
+    other.name = "Лея".into();
+    editor.stories.active = Some(story);
+    run(&mut editor, &mut renderer, "speaker-list", [564, 363]);
     editor.create_story(false).unwrap();
     let tab = editor.stories.current_mut().unwrap();
     for _ in 0..12 {
@@ -969,6 +1270,43 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     }
     tab.add(NodeKind::End, None);
     run(&mut editor, &mut renderer, "large", [1280, 630]);
+
+    // A connected voice line on a fixed canvas. Keep the text and answer
+    // rows visible through the middle of the closing transition.
+    editor.create_story(false).unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    tab.zoom = 1.;
+    tab.pan = egui::Vec2::ZERO;
+    tab.fitted_size = None;
+    let Content::Dialogue(doc) = &mut tab.content else {
+        unreachable!()
+    };
+    doc.title = "Эхо Ориона".into();
+    doc.node_mut(0).unwrap().position = [38., 144.];
+    run(&mut editor, &mut renderer, "quiet", [900, 660]);
+    let tab = editor.stories.current_mut().unwrap();
+    tab.link = Some((0, 0));
+    tab.add(NodeKind::Line, Some([500., 56.]));
+    let Content::Dialogue(doc) = &mut tab.content else {
+        unreachable!()
+    };
+    let line = doc.node_mut(1).unwrap();
+    line.text = "Слышишь? Кто-то отвечает нам с другой стороны туманности.".into();
+    line.add_answer();
+    line.add_answer();
+    line.choices[0].text = "Ответить на сигнал".into();
+    line.choices[1].text = "Изменить курс".into();
+    for frame in 0..=103 {
+        if frame == 60 {
+            editor.stories.current_mut().unwrap().delete_node();
+        }
+        run(
+            &mut editor,
+            &mut renderer,
+            &format!("signal-{frame:03}"),
+            [900, 660],
+        );
+    }
 }
 
 #[test]

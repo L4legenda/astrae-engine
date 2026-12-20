@@ -229,11 +229,23 @@ impl Document {
         document.camera = legacy.camera;
         document.light = legacy.light;
         for (index, object) in legacy.objects.into_iter().enumerate() {
-            let mesh = folder.join(&object.mesh).canonicalize()?;
+            let mesh = folder
+                .join(&object.mesh)
+                .canonicalize()
+                .with_context(|| format!("mesh {} in {}", object.mesh.display(), path.display()))?;
             let mesh = mesh
                 .strip_prefix(&root)
                 .context("mesh outside the project")?;
-            let material = folder.join(object.material).canonicalize()?;
+            let material = folder
+                .join(&object.material)
+                .canonicalize()
+                .with_context(|| {
+                    format!(
+                        "material {} in {}",
+                        object.material.display(),
+                        path.display()
+                    )
+                })?;
             ensure!(material.starts_with(&root), "material outside the project");
             let material: Material = crate::read_json(&material)?;
             ensure!(material.version == 1, "unsupported material version");
@@ -307,7 +319,7 @@ impl Document {
         Ok(())
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         self.validate_fields()?;
         self.world_poses()?;
         Ok(())

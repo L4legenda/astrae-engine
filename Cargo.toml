@@ -5,12 +5,15 @@ members = [
     "crates/physics",
     "crates/assets",
     "crates/audio",
+    "crates/music",
     "crates/render",
     "crates/platform",
     "crates/app",
     "crates/editor",
     "crates/scene-format",
     "crates/mcp",
+    "crates/editor-protocol",
+    "crates/editor-ipc",
     "crates/dialogue",
     "crates/navigation",
     "crates/level",
@@ -24,6 +27,7 @@ edition = "2024"
 rust-version = "1.97.1"
 
 [workspace.dependencies]
+astrae-music = { path = "crates/music" }
 astrae = { path = "crates/app" }
 astrae-clock = { path = "crates/clock" }
 astrae-physics = { path = "crates/physics" }
@@ -33,6 +37,8 @@ astrae-assets = { path = "crates/assets" }
 astrae-render = { path = "crates/render" }
 astrae-platform = { path = "crates/platform" }
 astrae-dialogue = { path = "crates/dialogue" }
+astrae-editor-protocol = { path = "crates/editor-protocol" }
+astrae-editor-ipc = { path = "crates/editor-ipc" }
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"

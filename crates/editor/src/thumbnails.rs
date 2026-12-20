@@ -236,7 +236,10 @@ impl Thumbnails {
         entry.last_seen = frame;
         match &entry.image {
             CachedImage::Ready(texture) => texture.as_ref(),
-            CachedImage::Pending(_) => None,
+            CachedImage::Pending(_) => {
+                crate::mcp::inspect::pending_asset();
+                None
+            }
         }
     }
 }

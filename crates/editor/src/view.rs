@@ -83,6 +83,18 @@ impl Default for View {
 }
 
 impl View {
+    pub(crate) fn gesture_active(&self) -> bool {
+        self.drag.is_some()
+            || self.marquee.is_some()
+            || self.navigation.is_some()
+            || self.pilot.is_some()
+            || !self.placement_drops.is_empty()
+    }
+
+    pub(crate) fn set_free_camera(&mut self, camera: CameraView) {
+        self.focus_flight = None;
+        self.free = camera;
+    }
     pub fn model_view() -> Self {
         let mut view = Self {
             grid: false,

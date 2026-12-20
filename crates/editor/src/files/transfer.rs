@@ -44,6 +44,33 @@ struct Journal {
     records: Vec<Record>,
 }
 
+/// The expensive parsing is read-only. Publishing still goes through the
+/// transfer lock, the normal journal and content-checked atomic writes.
+pub(crate) struct PreparedMove {
+    root: PathBuf,
+    old: PathBuf,
+    new: PathBuf,
+    writes: Vec<PendingWrite>,
+}
+
+impl PreparedMove {
+    pub fn read(root: &Path, old: &Path, new: &Path) -> Result<Self> {
+        validate_move(&root.join(old), &root.join(new), old, new)?;
+        let writes = reference_writes(root, old, new)?;
+        Ok(Self {
+            root: root.to_owned(),
+            old: old.to_owned(),
+            new: new.to_owned(),
+            writes,
+        })
+    }
+    pub fn rewritten(&self) -> impl Iterator<Item = &Path> {
+        self.writes
+            .iter()
+            .filter_map(|w| w.path.strip_prefix(&self.root).ok())
+    }
+}
+
 pub struct Lock {
     root: PathBuf,
     state: PathBuf,
@@ -110,7 +137,16 @@ impl Lock {
     }
 
     pub fn execute(&self, old: &Path, new: &Path) -> Result<()> {
-        self.execute_using(old, new, |path, bytes, before| {
+        self.execute_plan(old, new, None)
+    }
+
+    pub(crate) fn execute_plan(
+        &self,
+        old: &Path,
+        new: &Path,
+        plan: Option<PreparedMove>,
+    ) -> Result<()> {
+        self.execute_using(old, new, plan, |path, bytes, before| {
             bevy_scene_format::atomic_write(path, bytes, before)?;
             Ok(())
         })
@@ -120,10 +156,11 @@ impl Lock {
         &self,
         old: &Path,
         new: &Path,
+        plan: Option<PreparedMove>,
         write: impl Fn(&Path, &[u8], Revision) -> Result<()>,
     ) -> Result<()> {
         self.require_idle()?;
-        let (journal, writes) = self.prepare(old, new)?;
+        let (journal, writes) = self.prepare(old, new, plan)?;
         let result = (|| {
             self.rename_and_write(&journal, &writes, write)?;
             self.mark_moved(journal)
@@ -142,7 +179,12 @@ impl Lock {
         Ok(())
     }
 
-    fn prepare(&self, old: &Path, new: &Path) -> Result<(Journal, Vec<PendingWrite>)> {
+    fn prepare(
+        &self,
+        old: &Path,
+        new: &Path,
+        plan: Option<PreparedMove>,
+    ) -> Result<(Journal, Vec<PendingWrite>)> {
         let paths = Paths {
             old: old.to_owned(),
             new: new.to_owned(),
@@ -150,7 +192,15 @@ impl Lock {
         let (source, target) = self.locations(&paths)?;
         ensure!(!missing(&source)?, "Исходный ресурс отсутствует");
         validate_move(&source, &target, old, new)?;
-        let writes = reference_writes(&self.root, old, new)?;
+        let writes = if let Some(plan) = plan {
+            ensure!(
+                plan.root == self.root && plan.old == old && plan.new == new,
+                "Изменилось назначение переноса"
+            );
+            plan.writes
+        } else {
+            reference_writes(&self.root, old, new)?
+        };
         let backups = self.state.join(BACKUPS);
         if !missing(&backups)? {
             fs::remove_dir_all(&backups)?;
@@ -378,7 +428,7 @@ mod tests {
         let root = &project.asset_root;
         let lock = Lock::acquire(root).unwrap();
         let (journal, writes) = lock
-            .prepare(Path::new("models"), Path::new("moved"))
+            .prepare(Path::new("models"), Path::new("moved"), None)
             .unwrap();
         let result = lock.rename_and_write(&journal, &writes, |path, data, revision| {
             if path.ends_with("B.astrae.scene") {
@@ -407,7 +457,7 @@ mod tests {
         let root = &project.asset_root;
         let lock = Lock::acquire(root).unwrap();
         let (journal, writes) = lock
-            .prepare(Path::new("models"), Path::new("moved"))
+            .prepare(Path::new("models"), Path::new("moved"), None)
             .unwrap();
         lock.rename_and_write(&journal, &writes, |path, bytes, revision| {
             bevy_scene_format::atomic_write(path, bytes, revision)?;

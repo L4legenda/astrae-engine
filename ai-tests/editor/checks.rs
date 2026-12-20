@@ -15,7 +15,7 @@ mod scenes;
 #[path = "checks/viewport.rs"]
 mod viewport;
 
-fn project() -> (tempfile::TempDir, PathBuf) {
+pub(crate) fn project() -> (tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let assets = dir.path().join("assets");
     fs::create_dir(&assets).unwrap();

@@ -13,6 +13,7 @@ use super::{
 use crate::{
     editor::{Editor, deletion::CaptureRequest},
     effects,
+    mcp::{self, Shot},
     navigation::SceneInput,
     preview::{Preview, PreviewScene},
     project_manager::{
@@ -34,6 +35,10 @@ pub(super) struct Display {
     capture: Option<CaptureTarget>,
     pending_capture: Option<PendingCapture>,
     captured: Option<(u64, Option<egui::ColorImage>)>,
+    // MCP readbacks never pass through the destructive browser-card callback.
+    test_capture: Option<(Shot, PendingCapture)>,
+    offscreen: Option<wgpu::Texture>,
+    worker_time: f64,
     preview: Preview,
     scene: PreviewScene,
     profiler: Option<Profiler>,
@@ -46,6 +51,7 @@ impl Display {
         zoom: Option<f32>,
         manager: bool,
         profile: Option<ProfileLog>,
+        worker: Option<&mcp::worker::Config>,
     ) -> Result<Self> {
         let (title, size, minimum) = if manager {
             (
@@ -66,18 +72,47 @@ impl Display {
             .with_min_inner_size(minimum)
             .with_inner_size(size);
         let attributes = astrae_platform::window::attributes(attributes);
+        let attributes = if worker.is_some() {
+            attributes.with_visible(false).with_active(false)
+        } else {
+            attributes
+        };
         let window = Arc::new(events.create_window(attributes)?);
-        Placement::fit(&window);
+        if worker.is_none() {
+            Placement::fit(&window);
+        }
         let mut surface = WindowSurface::with_profiling(window.clone(), false, profile.is_some())?;
         if !manager {
             surface.enable_copy_source();
         }
-        astrae_platform::window::round_corners(&window);
+        if worker.is_none() {
+            astrae_platform::window::round_corners(&window);
+        }
         let gpu = &surface.gpu;
         let config = &surface.config;
+        let offscreen = worker.map(|w| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Saved project editor frame"),
+                size: wgpu::Extent3d {
+                    width: w.size[0],
+                    height: w.size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        });
         let context = egui::Context::default();
         if let Some(scale) = zoom {
-            context.set_zoom_factor(scale / window.scale_factor() as f32);
+            context.set_zoom_factor(if worker.is_some() {
+                scale
+            } else {
+                scale / window.scale_factor() as f32
+            });
         }
         theme::style(&context);
         let input = egui_winit::State::new(
@@ -113,6 +148,9 @@ impl Display {
             capture: None,
             pending_capture: None,
             captured: None,
+            offscreen,
+            worker_time: 0.,
+            test_capture: None,
             preview,
             scene: PreviewScene::default(),
             profiler,
@@ -132,9 +170,10 @@ impl Display {
         editor: &mut Editor,
         shell: &mut ui::Shell,
         view: &mut View,
+        mut tests: Option<&mut mcp::Tests>,
     ) -> Result<()> {
         let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
+        if self.offscreen.is_none() && (size.width == 0 || size.height == 0) {
             return Ok(());
         }
         let mut sample = self.start_profile(editor.browser.visible);
@@ -167,24 +206,87 @@ impl Display {
             self.preview
                 .init_camera_image(&self.surface.gpu, &mut self.ui);
         }
-        let raw = self.input.take_egui_input(&self.window);
+        let mut raw = self.input.take_egui_input(&self.window);
+        #[cfg(windows)]
+        if !raw.hovered_files.is_empty() || !raw.dropped_files.is_empty() {
+            if let Some(pos) = astrae_platform::window::cursor_position(&self.window) {
+                let scale = egui_winit::pixels_per_point(&self.context, &self.window);
+                raw.events.push(egui::Event::PointerMoved(egui::pos2(
+                    pos.x as f32 / scale,
+                    pos.y as f32 / scale,
+                )));
+            }
+            if !raw.hovered_files.is_empty() {
+                self.context
+                    .request_repaint_after(std::time::Duration::from_millis(33));
+            }
+        }
+        if let Some(texture) = &self.offscreen {
+            self.worker_time += 1. / 60.;
+            raw = egui::RawInput {
+                focused: true,
+                time: Some(self.worker_time),
+                predicted_dt: 1. / 60.,
+                ..Default::default()
+            };
+            let scale = self.context.zoom_factor();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(texture.width() as f32, texture.height() as f32) / scale,
+            ));
+            let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            vp.native_pixels_per_point = Some(1.);
+            vp.inner_rect = raw.screen_rect;
+            vp.focused = Some(true);
+        }
+        if let Some(t) = tests.as_deref_mut() {
+            t.before(editor, &mut raw)
+        }
+        let synthetic = tests.as_ref().is_some_and(|t| t.synthetic());
+        let scene_input = tests
+            .as_ref()
+            .and_then(|t| t.input())
+            .unwrap_or(&self.scene_input);
         let output = measure(
             &mut sample,
             |s| &mut s.ui_layout,
             || {
                 self.context.run_ui(raw, |ui| {
+                    if tests.is_some() {
+                        mcp::inspect::pass()
+                    }
                     shell.show(
                         ui,
                         editor,
                         view,
                         self.preview.content(&self.scene),
                         (&self.window, &mut self.placement),
-                        &self.scene_input,
+                        scene_input,
                     )
                 })
             },
         );
         self.scene_input.end_frame();
+        let mut shot = tests.and_then(|t| {
+            t.after(
+                &self.context,
+                editor,
+                self.render_size(),
+                output.pixels_per_point,
+                if editor.active_tab().is_some() {
+                    self.scene.render_error()
+                } else {
+                    None
+                },
+            )
+        });
+        if shot
+            .as_ref()
+            .is_some_and(|s| s.target == astrae_editor_protocol::CaptureTarget::Camera)
+        {
+            self.preview
+                .init_camera_image(&self.surface.gpu, &mut self.ui);
+        }
         if editor.exit {
             return Ok(());
         }
@@ -203,6 +305,12 @@ impl Display {
                 || self.sync_preview(editor),
             )?;
         }
+        if render_scene
+            && let Some(error) = self.scene.render_error()
+            && let Some(failed) = shot.take()
+        {
+            failed.fail(error)
+        }
         let capture = if self.pending_capture.is_none() && self.captured.is_none() {
             editor.browser_capture_request()
         } else {
@@ -212,6 +320,8 @@ impl Display {
             output,
             render_scene.then_some((&*editor, view)),
             capture,
+            shot,
+            synthetic,
             sample,
         )?;
         Ok(())
@@ -236,15 +346,24 @@ impl Display {
                 })
             },
         );
-        self.present(output, None, None, sample)?;
+        self.present(output, None, None, None, false, sample)?;
         Ok(action)
     }
 
     pub(super) fn gpu_pending(&self) -> bool {
-        self.pending_capture.is_some() || self.profiler.as_ref().is_some_and(Profiler::pending)
+        self.pending_capture.is_some()
+            || self.test_capture.is_some()
+            || self.profiler.as_ref().is_some_and(Profiler::pending)
     }
 
     pub(super) fn poll_gpu(&mut self) -> Result<()> {
+        if let Some((_, pending)) = &self.test_capture {
+            self.surface.gpu.device.poll(wgpu::PollType::Poll)?;
+            if let Some((_, image)) = pending.complete() {
+                let (shot, _) = self.test_capture.take().unwrap();
+                shot.pixels(image);
+            }
+        }
         if let Some(pending) = &self.pending_capture {
             self.surface.gpu.device.poll(wgpu::PollType::Poll)?;
             if let Some(result) = pending.complete() {
@@ -266,39 +385,50 @@ impl Display {
         ))
     }
 
+    fn render_size(&self) -> [u32; 2] {
+        self.offscreen.as_ref().map_or(
+            [self.surface.config.width, self.surface.config.height],
+            |t| [t.width(), t.height()],
+        )
+    }
+
     fn present(
         &mut self,
         mut output: egui::FullOutput,
         scene: Option<(&Editor, &mut View)>,
         capture: Option<CaptureRequest>,
+        mut shot: Option<Shot>,
+        synthetic: bool,
         mut sample: Option<Sample>,
     ) -> Result<()> {
         let pixels_per_point = output.pixels_per_point;
-        if let Some(cursor) = self
-            .chrome_input
-            .resize_cursor(&self.window, &self.placement)
-        {
-            output.platform_output.cursor_icon = cursor;
-        }
-        // Toolbar paste follows the same platform input path as Ctrl+V.
-        if output
-            .viewport_output
-            .get(&egui::ViewportId::ROOT)
-            .is_some_and(|v| {
-                v.commands
-                    .iter()
-                    .any(|c| matches!(c, egui::ViewportCommand::RequestPaste))
-            })
-            && let Some(value) = self.input.clipboard_text()
-        {
+        if !synthetic && self.offscreen.is_none() {
+            if let Some(cursor) = self
+                .chrome_input
+                .resize_cursor(&self.window, &self.placement)
+            {
+                output.platform_output.cursor_icon = cursor;
+            }
+            // Toolbar paste follows the same platform input path as Ctrl+V.
+            if output
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .is_some_and(|v| {
+                    v.commands
+                        .iter()
+                        .any(|c| matches!(c, egui::ViewportCommand::RequestPaste))
+                })
+                && let Some(value) = self.input.clipboard_text()
+            {
+                self.input
+                    .egui_input_mut()
+                    .events
+                    .push(egui::Event::Paste(value.replace("\r\n", "\n")));
+                self.context.request_repaint();
+            }
             self.input
-                .egui_input_mut()
-                .events
-                .push(egui::Event::Paste(value.replace("\r\n", "\n")));
-            self.context.request_repaint();
+                .handle_platform_output(&self.window, output.platform_output);
         }
-        self.input
-            .handle_platform_output(&self.window, output.platform_output);
         let jobs = measure(
             &mut sample,
             |s| &mut s.ui_encode,
@@ -317,30 +447,56 @@ impl Display {
         }
         let mut slot = None;
         let mut frame_presented = false;
-        if let Some(frame) = measure(&mut sample, |s| &mut s.acquire, || self.surface.acquire())? {
-            let swap_view = frame.texture.texture.create_view(&Default::default());
-            let capture_target = capture
-                .filter(|_| {
+        let size = self.render_size();
+        let acquired = if self.offscreen.is_none() {
+            measure(&mut sample, |s| &mut s.acquire, || self.surface.acquire())?
+        } else {
+            None
+        };
+        if let Some(swap) = acquired
+            .as_ref()
+            .map(|f| &f.texture.texture)
+            .or(self.offscreen.as_ref())
+        {
+            use astrae_editor_protocol::CaptureTarget as Target;
+            let swap_view = swap.create_view(&Default::default());
+            let lens = effects::narrative::PortraitLens::take(&self.context);
+            let capture_target = (self.offscreen.is_none()
+                && (lens.is_some()
+                    || capture.is_some()
+                    || shot.as_ref().is_some_and(|s| s.target == Target::Window))
+                && {
                     !self
                         .surface
                         .config
                         .usage
                         .contains(wgpu::TextureUsages::COPY_SRC)
                 })
-                .map(|_| {
-                    let gpu = &self.surface.gpu;
-                    let size = [self.surface.config.width, self.surface.config.height];
-                    let format = self.surface.config.format;
-                    let state = self
-                        .capture
-                        .get_or_insert_with(|| CaptureTarget::new(gpu, size, format));
-                    state.resize(gpu, size);
-                    state
-                });
+            .then(|| {
+                let gpu = &self.surface.gpu;
+                let size = [self.surface.config.width, self.surface.config.height];
+                let format = self.surface.config.format;
+                let state = self
+                    .capture
+                    .get_or_insert_with(|| CaptureTarget::new(gpu, size, format));
+                state.resize(gpu, size);
+                state
+            });
             let target_view = capture_target
                 .as_ref()
                 .map_or(&swap_view, |target| &target.view);
             let mut encoder = self.surface.gpu.encoder();
+            let camera = scene
+                .as_ref()
+                .and_then(|(ed, _)| ed.active_scene())
+                .and_then(|tab| {
+                    let request = shot.as_ref().filter(|s| s.target == Target::Camera)?;
+                    let camera = match request.camera_id.or(tab.document.play_camera) {
+                        Some(id) => tab.document.camera_for_node(id)?,
+                        None => tab.document.camera,
+                    };
+                    Some((camera, tab.document.light))
+                });
             if let Some(profiler) = &self.profiler {
                 slot = profiler.available_slot();
                 if let Some(slot) = slot {
@@ -378,7 +534,7 @@ impl Display {
                 profiler.mark(slot, &mut encoder, 1);
             }
             let screen = egui_wgpu::ScreenDescriptor {
-                size_in_pixels: [self.surface.config.width, self.surface.config.height],
+                size_in_pixels: size,
                 pixels_per_point: output.pixels_per_point,
             };
             let command_buffers = measure(
@@ -415,9 +571,69 @@ impl Display {
                             .forget_lifetime();
                         self.ui.render(&mut pass, &jobs, &screen);
                     }
+                    if let Some(lens) = lens {
+                        lens.apply(&self.surface.gpu, &mut self.ui, &mut encoder, target_view);
+                    }
                     command_buffers
                 },
             );
+            let source = if let Some(target) = capture_target {
+                target.composite(&mut encoder, &swap_view);
+                &target.texture
+            } else {
+                swap
+            };
+            let mut test_readback = None;
+            if let Some(shot) = shot.take() {
+                if let Some(s) = &mut sample {
+                    s.capture = true;
+                }
+                if let Some((camera, light)) = camera {
+                    self.preview.encode_camera(
+                        &self.surface.gpu,
+                        &mut encoder,
+                        &mut self.scene,
+                        camera,
+                        light,
+                    )?;
+                }
+                let texture = match shot.target {
+                    Target::Window => Some(source),
+                    Target::Viewport => Some(self.preview.viewport_texture()),
+                    Target::Camera => camera.and_then(|_| self.preview.camera_texture()),
+                };
+                let read = measure(
+                    &mut sample,
+                    |s| &mut s.capture_cpu,
+                    || {
+                        texture.and_then(|texture| {
+                            let [w, h] = [texture.width(), texture.height()];
+                            if self.test_capture.is_some()
+                                || u64::from(w) * u64::from(h) > 8_388_608
+                            {
+                                return None;
+                            }
+                            let rect = egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(w as f32, h as f32),
+                            );
+                            CaptureReadback::encode(
+                                &self.surface.gpu,
+                                &mut encoder,
+                                texture,
+                                shot.frame,
+                                rect,
+                                1.,
+                            )
+                        })
+                    },
+                );
+                if let Some(read) = read {
+                    test_readback = Some((shot, read))
+                } else {
+                    shot.fail("Текстура недоступна, занята или больше 8 Мп")
+                }
+            }
             let readback = if let Some(request) = capture {
                 if let Some(sample) = &mut sample {
                     sample.capture = true;
@@ -426,12 +642,6 @@ impl Display {
                     &mut sample,
                     |s| &mut s.capture_cpu,
                     || {
-                        let source = if let Some(target) = capture_target {
-                            target.composite(&mut encoder, &swap_view);
-                            &target.texture
-                        } else {
-                            &frame.texture.texture
-                        };
                         CaptureReadback::encode(
                             &self.surface.gpu,
                             &mut encoder,
@@ -457,20 +667,28 @@ impl Display {
                 .gpu
                 .queue
                 .submit(command_buffers.into_iter().chain([encoder.finish()]));
-            self.window.pre_present_notify();
-            frame.texture.present();
+            if let Some(frame) = acquired {
+                self.window.pre_present_notify();
+                frame.texture.present();
+                if frame.suboptimal {
+                    self.surface.reconfigure();
+                }
+            }
             frame_presented = true;
             if let Some(sample) = &mut sample {
                 sample.presented = true;
             }
-            if frame.suboptimal {
-                self.surface.reconfigure();
+            if let Some((shot, readback)) = test_readback {
+                self.test_capture = Some((shot, readback.map()))
             }
             if let Some(readback) = readback {
                 self.pending_capture = Some(readback.map());
             }
         }
         if !frame_presented {
+            if let Some(shot) = shot {
+                shot.fail("Поверхность окна ещё не готова");
+            }
             self.context
                 .request_repaint_after(std::time::Duration::from_millis(33));
         }

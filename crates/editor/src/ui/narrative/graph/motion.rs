@@ -2,12 +2,15 @@
 //! edits all produce the same transitions without touching document data.
 use super::*;
 use astrae_dialogue::Choice;
+use egui::{emath::TSTransform, epaint::ClippedShape};
 
 const ROW_TIME: f64 = 0.28;
 const CLOSE_TIME: f64 = 0.22;
 const REORDER_TIME: f64 = 0.18;
 const NODE_TIME: f64 = 0.38;
 const REMOVE_TIME: f64 = 0.52;
+const LINE_IN: f64 = 0.68;
+const LINE_OUT: f64 = 0.62;
 const LINK_TIME: f64 = 0.58;
 
 fn phase(now: f64, start: f64, duration: f64) -> f32 {
@@ -54,10 +57,39 @@ pub(super) struct Card {
     pub z: f32,
     pub rows: Vec<Row>,
     birth: f64,
-    accent: Color32,
+    kind: NodeKind,
+    snapshot: Vec<ClippedShape>,
 }
 
 impl Card {
+    pub fn signal(&self, now: f64) -> Option<fx::Signal> {
+        (self.kind == NodeKind::Line && now - self.birth < LINE_IN).then(|| fx::Signal {
+            rect: self.rect,
+            zoom: self.z,
+            life: phase(now, self.birth, LINE_IN),
+            closing: false,
+        })
+    }
+
+    pub fn wire_end(&self, port: Pos2, now: f64) -> Pos2 {
+        self.signal(now).map_or(port, |s| s.aperture().clamp(port))
+    }
+
+    // Only the selected line (keyboard delete) or a pending delete action needs
+    // its paint commands kept. Replaying shapes never registers a second widget.
+    pub fn remember(&mut self, ui: &Ui, first: usize, keep: bool) {
+        self.snapshot.clear();
+        if keep {
+            let layer = ui.layer_id();
+            ui.ctx().graphics(|g| {
+                if let Some(list) = g.get(layer) {
+                    self.snapshot
+                        .extend(list.all_entries().skip(first).cloned());
+                }
+            });
+        }
+    }
+
     pub fn pt(&self, x: f32, y: f32) -> Pos2 {
         self.rect.min + vec2(x, y) * self.z
     }
@@ -185,6 +217,12 @@ struct Curve {
 #[derive(Clone)]
 enum Ghost {
     Card(u32, Rect, Color32),
+    Line {
+        id: u32,
+        world: Rect,
+        original: Rect,
+        shapes: Vec<ClippedShape>,
+    },
     Wire(Edge, Curve),
 }
 
@@ -244,13 +282,29 @@ impl Motion {
             let new = !self.cards.contains_key(&n.id);
             let card = self.cards.entry(n.id).or_insert_with(|| {
                 births += 1;
+                // Opening a document should not replay every speech signal.
+                // Undo during a close resumes at the current opening width.
+                let birth = if births > 24 || (opening && n.kind == NodeKind::Line) {
+                    now - LINE_IN
+                } else if n.kind == NodeKind::Line {
+                    self.ghosts
+                        .iter()
+                        .find_map(|(at, g)| {
+                            matches!(g, Ghost::Line { id, .. } if *id == n.id)
+                                .then(|| now - (1. - phase(now, *at, LINE_OUT) as f64) * LINE_IN)
+                        })
+                        .unwrap_or(now)
+                } else {
+                    now
+                };
                 Card {
                     world: Rect::NOTHING,
                     rect: Rect::NOTHING,
                     z: zoom,
                     rows: vec![],
-                    birth: if births <= 24 { now } else { now - NODE_TIME },
-                    accent: color(n.kind),
+                    birth,
+                    kind: n.kind,
+                    snapshot: Vec::new(),
                 }
             });
             card.sync(n, now, new, &mut self.serial);
@@ -259,8 +313,11 @@ impl Motion {
                 size.y = 352. + card.rows.iter().map(|r| r.amount).sum::<f32>() * 56.;
             }
             let t = phase(now, card.birth, NODE_TIME);
-            card.z =
-                zoom * (1. - 0.025 * (1. - t).powi(2) * (t * std::f32::consts::PI * 1.6).cos());
+            card.z = if n.kind == NodeKind::Line {
+                zoom
+            } else {
+                zoom * (1. - 0.025 * (1. - t).powi(2) * (t * std::f32::consts::PI * 1.6).cos())
+            };
             card.world =
                 Rect::from_min_size(pos2(n.position[0] * self.spacing, n.position[1]), size);
             card.rect = Rect::from_center_size(
@@ -273,7 +330,21 @@ impl Motion {
                 return true;
             }
             if self.ghosts.len() < 48 {
-                self.ghosts.push((now, Ghost::Card(*id, c.world, c.accent)));
+                if c.kind == NodeKind::Line {
+                    let life = phase(now, c.birth, LINE_IN);
+                    self.ghosts.push((
+                        now - (1. - life as f64) * LINE_OUT,
+                        Ghost::Line {
+                            id: *id,
+                            world: c.world,
+                            original: c.rect,
+                            shapes: std::mem::take(&mut c.snapshot),
+                        },
+                    ));
+                } else {
+                    self.ghosts
+                        .push((now, Ghost::Card(*id, c.world, color(c.kind))));
+                }
             }
             false
         });
@@ -312,6 +383,7 @@ impl Motion {
         self.curves = current;
         self.ghosts.retain(|(born, g)| match g {
             Ghost::Card(id, ..) => !self.cards.contains_key(id) && now - born < REMOVE_TIME,
+            Ghost::Line { id, .. } => !self.cards.contains_key(id) && now - born < LINE_OUT,
             Ghost::Wire(key, _) => !self.curves.contains_key(key) && now - born < LINK_TIME,
         });
     }
@@ -402,14 +474,26 @@ impl Motion {
 
     pub fn arrival(&self, node: &DialogueNode, i: usize, to: u32, now: f64) -> Option<f32> {
         let c = self.curves.get(&self.edge(node, i, to))?;
-        let t = phase(now, c.start, LINK_TIME);
+        // Let the cable meet its emitter just as the two fronts separate.
+        let joining =
+            self.cards[&node.id].signal(now).is_some() || self.cards[&to].signal(now).is_some();
+        let t = phase(
+            now,
+            c.start,
+            if joining { LINE_IN * 0.30 } else { LINK_TIME },
+        );
         (t < 1.).then_some(t)
     }
     pub fn draw_effects(&self, ui: &Ui, origin: Pos2, zoom: f32, now: f64) {
         if !self.ghosts.is_empty()
             || self.curves.values().any(|c| now - c.start < LINK_TIME)
             || self.cards.values().any(|c| {
-                now - c.birth < NODE_TIME
+                let duration = if c.kind == NodeKind::Line {
+                    LINE_IN
+                } else {
+                    NODE_TIME
+                };
+                now - c.birth < duration
                     || c.rows
                         .iter()
                         .any(|r| now - r.start < ROW_TIME || now - r.moved < REORDER_TIME)
@@ -420,20 +504,56 @@ impl Motion {
         let p = ui.painter();
         let view = |pos: Pos2| origin + pos.to_vec2() * zoom;
         for card in self.cards.values() {
+            if card.kind == NodeKind::Line {
+                continue;
+            }
             let t = phase(now, card.birth, NODE_TIME);
             if t < 1. {
                 fx::card(
                     p,
                     Rect::from_min_size(view(card.world.min), card.world.size() * zoom),
-                    card.accent,
+                    color(card.kind),
                     zoom,
                     t,
                     false,
                 );
             }
         }
+        let closing = |world: Rect, at: f64| fx::Signal {
+            rect: Rect::from_min_size(view(world.min), world.size() * zoom),
+            zoom,
+            life: 1. - phase(now, at, LINE_OUT),
+            closing: true,
+        };
         for (at, ghost) in &self.ghosts {
             match ghost {
+                Ghost::Line {
+                    world,
+                    original,
+                    shapes,
+                    ..
+                } => {
+                    let signal = closing(*world, *at);
+                    let rect = signal.rect;
+                    let clip = signal.aperture().intersect(ui.clip_rect());
+                    if clip.is_positive() {
+                        let scale = rect.width() / original.width();
+                        let transform = TSTransform::new(rect.min - original.min * scale, scale);
+                        let layer = ui.layer_id();
+                        ui.ctx().graphics_mut(|g| {
+                            let list = g.entry(layer);
+                            for shape in shapes {
+                                let bounds = clip.intersect(transform * shape.clip_rect);
+                                if bounds.is_positive() {
+                                    let mut item = shape.shape.clone();
+                                    item.transform(transform);
+                                    list.add(bounds, item);
+                                }
+                            }
+                        });
+                    }
+                    signal.paint(p);
+                }
                 Ghost::Card(_, rect, tint) => fx::card(
                     p,
                     Rect::from_min_size(view(rect.min), rect.size() * zoom),
@@ -442,13 +562,32 @@ impl Motion {
                     phase(now, *at, REMOVE_TIME),
                     true,
                 ),
-                Ghost::Wire(_, c) => fx::connection(
-                    p,
-                    view(c.a),
-                    view(c.b),
-                    zoom,
-                    fx::Wire::Break(phase(now, *at, LINK_TIME)),
-                ),
+                Ghost::Wire((from, _, to), c) => {
+                    let anchor = |node: &u32| {
+                        self.ghosts.iter().find_map(|(start, ghost)| {
+                            if let Ghost::Line { id, world, .. } = ghost
+                                && id == node
+                            {
+                                Some(closing(*world, *start).aperture())
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    let (a, b) = (anchor(from), anchor(to));
+                    let duration = if a.is_some() || b.is_some() {
+                        LINE_OUT * 0.74
+                    } else {
+                        LINK_TIME
+                    };
+                    fx::connection(
+                        p,
+                        a.map_or(view(c.a), |r| r.clamp(view(c.a))),
+                        b.map_or(view(c.b), |r| r.clamp(view(c.b))),
+                        zoom,
+                        fx::Wire::Break(phase(now, *at, duration)),
+                    );
+                }
             }
         }
     }

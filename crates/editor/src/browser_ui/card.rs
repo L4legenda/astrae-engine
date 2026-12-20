@@ -30,6 +30,12 @@ pub(super) fn card(
     let model = !entry.directory && astrae_assets::files::is_model(&entry.path);
     let (rect, _) = ui.allocate_exact_size(vec2(CARD, CARD_HEIGHT), Sense::hover());
     let response = ui.interact(rect, ui.id().with(&entry.path), Sense::click_and_drag());
+    crate::mcp::inspect::response(
+        ui,
+        format_args!("browser.asset.{}", entry.path.display()),
+        "asset",
+        &response,
+    );
     if !ui.is_rect_visible(rect) {
         return response;
     }

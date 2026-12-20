@@ -261,7 +261,7 @@ pub(crate) fn move_entry_using(
     write: impl Fn(&Path, &[u8]) -> Result<()>,
 ) -> Result<()> {
     let lock = transfer::Lock::acquire(root)?;
-    lock.execute_using(old, new, |path, bytes, _| write(path, bytes))?;
+    lock.execute_using(old, new, None, |path, bytes, _| write(path, bytes))?;
     lock.finish()
 }
 

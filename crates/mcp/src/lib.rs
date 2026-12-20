@@ -23,6 +23,8 @@ pub const TOOL_NAMES: [&str; 8] = [
 ];
 const DEFAULT_WIDTH: u32 = 1280;
 
+mod editor;
+mod music;
 mod schema;
 mod tools;
 
@@ -33,6 +35,8 @@ pub use tools::{base64, list_sources};
 /// One MCP connection over stdio.
 #[derive(Default)]
 pub struct Server {
+    music: Option<music::Studio>,
+    editor: Option<astrae_editor_ipc::Client>,
     session: Option<Session>,
     screenshots: usize,
 }
@@ -105,6 +109,10 @@ impl Server {
         match method {
             "initialize" => Ok(self.initialize(params)),
             "ping" => Ok(json!({})),
+            "tools/list" if self.music.is_some() => Ok(json!({"tools":music::tools()})),
+            "tools/list" if self.editor.is_some() => {
+                Ok(json!({"tools":astrae_editor_protocol::tools()}))
+            }
             "tools/list" => Ok(json!({"tools": tools()})),
             "tools/call" => self.tools_call(params),
             "resources/list" => Ok(json!({"resources": []})),
@@ -125,7 +133,7 @@ impl Server {
         } else {
             PROTOCOL_VERSIONS[0]
         };
-        json!({
+        let mut response = json!({
             "protocolVersion": version,
             "capabilities": {"tools": {"listChanged": false}},
             "serverInfo": {
@@ -135,7 +143,19 @@ impl Server {
             "instructions": "Astrae Engine offscreen control. Call scene_open first, then \
                 scene_state, input/step, camera_set and screenshot. Screenshots return both \
                 a PNG image and a JSON state so movement can be verified visually.",
-        })
+        });
+        if self.music.is_some() {
+            response["serverInfo"]["name"] = json!("astrae-music-mcp");
+            response["instructions"] = json!(
+                "Compose instrumental music in Rust. Use music_catalog and music_compose, edit the score or write your own, then music_preview and music_render. Rendering creates a new directory; music_read retrieves the editable score. No scene or audio device is required."
+            );
+        } else if self.editor.is_some() {
+            response["serverInfo"]["name"] = json!("astrae-editor-mcp");
+            response["instructions"] = json!(
+                "Use editor_sessions then editor_state. Choose a session, read current revisions before writing, and use a unique request_id per change. Edits remain unsaved. Only save or change files when asked. Poll job_status until terminal. Tests use saved files by default. Use live only when asked to test the working window."
+            );
+        }
+        response
     }
 
     fn tools_call(&mut self, params: &Value) -> Outcome {
@@ -150,6 +170,12 @@ impl Server {
         } else {
             arguments
         };
+        if let Some(studio) = &self.music {
+            return studio.call(&name, arguments);
+        }
+        if let Some(client) = self.editor.as_mut() {
+            return editor::call(client, &name, arguments).map_err(Failure::invalid_params);
+        }
         if !TOOL_NAMES.contains(&name.as_str()) {
             return Err(Failure::invalid_params(format!("unknown tool {name:?}")));
         }

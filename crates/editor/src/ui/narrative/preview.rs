@@ -405,6 +405,11 @@ fn answer(ui: &mut Ui, number: Option<usize>, title: &str, tight: bool) -> bool 
         vec2(width, (galley.size().y + padding).max(padding + 20.)),
         Sense::click(),
     );
+    if let Some(index) = number {
+        crate::mcp::inspect::response(ui, format_args!("preview.answer.{index}"), "answer", &r);
+    } else {
+        crate::mcp::inspect::response(ui, "preview.advance", "button", &r);
+    }
     let hot = r.hovered() || theme::keyboard_focused(ui, &r);
     ui.painter().rect(
         rect,

@@ -1,0 +1,7 @@
+[mcp_servers.astrae_music]
+command = 'G:\Astrae-engine\target\release\astrae-mcp.exe'
+args = ['--music-root', 'G:\Astrae-engine\Music\RustStudio']
+
+[mcp_servers.astrae_editor]
+command = 'G:\Astrae-Editor-Checks\mcp\target\release\astrae-mcp.exe'
+args = ['--editor-project', 'G:\Astrae-engine']

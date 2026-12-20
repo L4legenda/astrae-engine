@@ -26,6 +26,7 @@ pub(crate) const DELETE_MARGIN: f32 = 56.0;
 pub(crate) const BLOCKED_DURATION: f32 = 2.6;
 
 pub(crate) struct DeletedFile {
+    pub id: String,
     pub file: TrashedFile,
     pub snapshot: Arc<ColorImage>,
 }
@@ -231,10 +232,41 @@ impl BrowserDeletion {
 }
 
 impl Editor {
+    pub(crate) fn trash_ready(&self) -> bool {
+        !self.deletion.is_busy() && self.deletion.index_update.is_none()
+    }
+
+    // Both the animated browser and command dispatch use the same session stack.
+    // A command never completes an unrelated pending card capture.
+    pub(crate) fn remember_deletion(
+        &mut self,
+        file: TrashedFile,
+        snapshot: Option<Arc<ColorImage>>,
+    ) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        let snapshot = snapshot
+            .unwrap_or_else(|| Arc::new(ColorImage::filled([2, 2], Color32::from_rgb(24, 24, 29))));
+        self.deletion.history.push(DeletedFile {
+            id: id.clone(),
+            file,
+            snapshot,
+        });
+        id
+    }
+
+    pub(crate) fn restore_trash_entry(&mut self) -> Result<DeletedFile> {
+        let last = self.deletion.history.last().context("Корзина пуста")?;
+        trash::restore(&self.root, &last.file).with_context(|| {
+            format!(
+                "Не удалось восстановить файл · {}",
+                last.file.original.display()
+            )
+        })?;
+        Ok(self.deletion.history.pop().unwrap())
+    }
+
     pub fn is_file_open(&self, path: &Path) -> bool {
-        self.tabs
-            .iter()
-            .any(|tab| tab.path.as_deref() == Some(path))
+        self.tabs.iter().any(|tab| tab.source_path() == Some(path))
             || self.stories.tabs.iter().any(|tab| tab.path == path)
     }
 
@@ -245,6 +277,7 @@ impl Editor {
     /// Start deleting a file from the browser. Open files are protected by a
     /// transient seal; other deletions run through the captured-card effect.
     pub fn request_delete_file(&mut self, path: &Path) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         if self.deletion.is_busy() {
             return Ok(());
         }
@@ -401,7 +434,7 @@ impl Editor {
                         snapshot: snapshot.clone(),
                     };
                 }
-                self.deletion.history.push(DeletedFile { file, snapshot });
+                self.remember_deletion(file, Some(snapshot));
                 self.status = format!("Удалён файл · {} · Ctrl+Z — восстановить", path.display());
             }
             Err(error) => {
@@ -412,6 +445,7 @@ impl Editor {
     }
 
     pub fn restore_last_deleted_file(&mut self, wake: &EguiContext) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         if self.deletion.index_update.is_some() {
             self.deletion.restore_queued = true;
             return Ok(());
@@ -424,11 +458,9 @@ impl Editor {
         // Restoring may interrupt an in-flight deletion animation. The file,
         // when it was already moved to trash, is the latest history entry.
         let lock = transfer::Lock::idle(&self.root)?;
-        trash::restore(&self.root, &last.file)
-            .with_context(|| format!("Не удалось восстановить файл · {}", original.display()))?;
+        self.restore_trash_entry()?;
         self.deletion.pending = None;
         self.deletion.restoring = None;
-        self.deletion.history.pop();
         let message = format!("Восстановлен файл · {}", original.display());
         let bytes = self
             .root

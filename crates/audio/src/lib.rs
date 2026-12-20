@@ -1,4 +1,4 @@
-//! Small OGG audio layer for Astrae games.
+//! Small OGG and PCM WAV audio layer for Astrae games.
 //!
 //! Opens the default output device once and plays files relative to the
 //! project's asset root. Missing or unavailable audio devices are not fatal:
@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use rodio::source::Source;
 use rodio::{DeviceSinkBuilder, MixerDeviceSink, Player};
+
+#[cfg(feature = "preview")]
+pub mod preview;
 
 /// One playing sound. Dropping the handle stops the sound.
 pub struct AudioHandle {
@@ -103,7 +106,7 @@ impl Audio {
         f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
     }
 
-    /// Read an OGG file from the asset root. Results are cached in memory.
+    /// Read an OGG or WAV file from the asset root. Results are cached in memory.
     fn bytes(&self, path: &str) -> Option<Arc<[u8]>> {
         if let Ok(cache) = self.cache.lock()
             && let Some(bytes) = cache.get(path)

@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod catalog;
 pub(crate) mod text;
 
 pub fn card_height(n: &astrae_dialogue::DialogueNode) -> f32 {
@@ -75,6 +76,7 @@ impl Preview {
 
 pub struct StoryTab {
     pub id: u64,
+    pub draft_revision: u64,
     pub path: PathBuf,
     pub revision: Revision,
     pub content: Content,
@@ -97,6 +99,9 @@ pub struct StoryTab {
 }
 
 impl StoryTab {
+    pub(crate) fn title_changed(&self) -> bool {
+        self.content.title().trim() != self.saved.title().trim()
+    }
     pub fn zoom_at(&mut self, pivot: egui::Vec2, zoom: f32) {
         let next = zoom.clamp(self.zoom.min(0.05), 1.5);
         if next != self.zoom {
@@ -124,6 +129,7 @@ impl StoryTab {
         self.content != self.saved
     }
     pub fn checkpoint(&mut self) {
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.last_edit = None;
         self.undo.push(self.content.clone());
         if self.undo.len() > 100 {
@@ -141,6 +147,8 @@ impl StoryTab {
         {
             self.checkpoint();
         }
+        // Coalescing Ctrl+Z entries must not hide changes from a concurrent editor client.
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.last_edit = focused.map(|id| (id, now));
         self.preview = None;
     }
@@ -159,6 +167,7 @@ impl StoryTab {
             (&mut self.undo, &mut self.redo)
         };
         if let Some(doc) = from.pop() {
+            self.draft_revision = self.draft_revision.wrapping_add(1);
             to.push(std::mem::replace(&mut self.content, doc));
             if let Content::Dialogue(d) = &self.content
                 && d.node(self.selected).is_none()
@@ -279,6 +288,7 @@ impl Workspace {
     }
     pub fn remap(&mut self, root: &Path, old: &Path, new: &Path) {
         for tab in &mut self.tabs {
+            tab.draft_revision = tab.draft_revision.wrapping_add(1);
             tab.path = files::mapped(&tab.path, old, new);
             for doc in [&mut tab.content, &mut tab.saved]
                 .into_iter()
@@ -296,6 +306,7 @@ impl Workspace {
 }
 impl Editor {
     pub fn create_story(&mut self, character: bool) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         let path = {
             let _lock = transfer::Lock::idle(&self.root)?;
             astrae_dialogue::create(&self.root, &self.browser.folder, character)
@@ -329,6 +340,7 @@ impl Editor {
             self.next_tab += 1;
             self.stories.tabs.push(StoryTab {
                 id,
+                draft_revision: 1,
                 path,
                 revision,
                 selected,
@@ -353,10 +365,10 @@ impl Editor {
         Ok(())
     }
     /// Match Bevy's title-to-file convention, using the same journal as browser moves.
-    fn story_destination(&self, id: u64) -> Result<Option<(PathBuf, PathBuf)>> {
+    pub(crate) fn story_destination(&self, id: u64) -> Result<Option<(PathBuf, PathBuf)>> {
         let tab = self.stories.get(id).context("Вкладка закрыта")?;
         let title = tab.content.title().trim();
-        if title == tab.saved.title().trim() {
+        if !tab.title_changed() {
             return Ok(None);
         }
         let ext = tab
@@ -399,6 +411,15 @@ impl Editor {
     }
 
     pub fn save_story(&mut self, id: u64) -> Result<()> {
+        self.save_story_checked(id, || Ok(None))
+    }
+
+    pub(crate) fn save_story_checked(
+        &mut self,
+        id: u64,
+        validate: impl FnOnce() -> Result<Option<transfer::PreparedMove>>,
+    ) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         if let Some((from, to)) = self.story_destination(id)? {
             self.stories
                 .get(id)
@@ -406,7 +427,7 @@ impl Editor {
                 .content
                 .validate()
                 .map_err(anyhow::Error::msg)?;
-            self.move_file(&from, &to)?;
+            self.move_file_checked(&from, &to, validate)?;
         }
         {
             let _lock = transfer::Lock::idle(&self.root)?;
@@ -428,6 +449,7 @@ impl Editor {
                 bevy_scene_format::atomic_write(&self.root.join(&tab.path), &bytes, tab.revision)
                     .context("Не удалось сохранить документ. Проверьте внешние изменения")?;
             tab.saved = tab.content.clone();
+            tab.draft_revision = tab.draft_revision.wrapping_add(1);
             tab.last_edit = None;
         }
         let scope = std::collections::BTreeSet::from([self.stories.get(id).unwrap().path.clone()]);
@@ -436,6 +458,9 @@ impl Editor {
         Ok(())
     }
     pub fn close_story(&mut self, id: u64) {
+        if !crate::mcp::inspect::allow_tab_change() {
+            return;
+        }
         if self.stories.get(id).is_some_and(StoryTab::dirty) {
             self.stories.active = Some(id);
             self.dialog = Some(Dialog::ConfirmClose {
@@ -470,72 +495,92 @@ impl Editor {
         Ok(())
     }
 
-    fn compile_preview(&self, tab: &StoryTab, doc: &astrae_dialogue::Dialogue) -> Result<Preview> {
-        let id = tab.path.to_string_lossy().replace('\\', "/");
-        let sources =
-            std::cell::RefCell::new(BTreeMap::from([(id.clone(), PreviewSource::from(doc))]));
-        let game = Manifest::read(&self.manifest_path)?.game;
-        let extension = game.as_deref().unwrap_or("runtime");
-        let mut data = astrae_dialogue::graph::compile_with(
+    pub(crate) fn compile_preview(
+        &self,
+        tab: &StoryTab,
+        doc: &astrae_dialogue::Dialogue,
+    ) -> Result<Preview> {
+        compile_graph(
             &self.root,
-            &id,
-            doc.clone(),
-            extension,
+            &self.manifest_path,
+            &tab.path,
+            doc,
+            &self.stories.catalog,
+            &self.stories.tests,
             |path| {
-                let draft = self
-                    .stories
+                self.stories
                     .tabs
                     .iter()
-                    .find(|t| t.path == Path::new(path))
-                    .map(|t| t.content.clone());
-                if !astrae_assets::files::is_dialogue(Path::new(path)) {
-                    return draft;
-                }
-                // Resolve each dependency only once, including unsaved tabs.
-                // The compiler reports missing or invalid documents itself.
-                let content = draft.or_else(|| {
-                    let resolved =
-                        astrae_assets::asset_paths::resolve_asset_path(&self.root, path).ok()?;
-                    Content::read(&self.root, Path::new(&resolved)).ok()
-                })?;
-                if let Content::Dialogue(d) = &content {
-                    sources
-                        .borrow_mut()
-                        .insert(path.to_owned(), PreviewSource::from(d));
-                }
-                Some(content)
+                    .find(|t| t.path == path)
+                    .map(|t| t.content.clone())
             },
-        )?;
-        for (key, value) in &self.stories.tests {
-            if let Some(v) = self.stories.catalog.variables.get(key) {
-                data.variables
-                    .insert(v.name.clone(), serde_json::to_value(value)?);
-            }
-        }
-        let mut preview = DialogueState::default();
-        preview.apply(
-            DialogueAction::Start {
-                id,
-                data: data.into(),
-            },
-            &mut vec![],
-        );
-        let issue = (!preview.is_active()).then(|| {
-            if doc
-                .nodes
-                .iter()
-                .any(|n| n.kind == NodeKind::Start && !n.output_connected(0))
-            {
-                "Начало не соединено с репликой. Закройте предпросмотр и добавьте переход.".into()
-            } else {
-                "Нет доступных реплик. Проверьте стартовое условие, связи и циклы.".into()
-            }
-        });
-        Ok(Preview {
-            player: preview,
-            sources: sources.into_inner(),
-            test_inputs: BTreeMap::new(),
-            issue,
-        })
+        )
     }
+}
+
+/// Use the same dependency resolution and F5 entry checks for user previews
+/// and for a detached set of drafts validated on a background thread.
+pub(crate) fn compile_graph(
+    root: &Path,
+    manifest: &Path,
+    path: &Path,
+    doc: &astrae_dialogue::Dialogue,
+    catalog: &Catalog,
+    tests: &BTreeMap<u64, Value>,
+    draft_at: impl Fn(&Path) -> Option<Content>,
+) -> Result<Preview> {
+    let id = path.to_string_lossy().replace('\\', "/");
+    let sources = std::cell::RefCell::new(BTreeMap::from([(id.clone(), PreviewSource::from(doc))]));
+    let game = Manifest::read(manifest)?.game;
+    let extension = game.as_deref().unwrap_or("runtime");
+    let mut data =
+        astrae_dialogue::graph::compile_with(root, &id, doc.clone(), extension, |path| {
+            let draft = draft_at(Path::new(path));
+            if !astrae_assets::files::is_dialogue(Path::new(path)) {
+                return draft;
+            }
+            // Resolve each dependency only once, including unsaved tabs.
+            // The compiler reports missing or invalid documents itself.
+            let content = draft.or_else(|| {
+                let resolved = astrae_assets::asset_paths::resolve_asset_path(root, path).ok()?;
+                Content::read(root, Path::new(&resolved)).ok()
+            })?;
+            if let Content::Dialogue(d) = &content {
+                sources
+                    .borrow_mut()
+                    .insert(path.to_owned(), PreviewSource::from(d));
+            }
+            Some(content)
+        })?;
+    for (key, value) in tests {
+        if let Some(v) = catalog.variables.get(key) {
+            data.variables
+                .insert(v.name.clone(), serde_json::to_value(value)?);
+        }
+    }
+    let mut preview = DialogueState::default();
+    preview.apply(
+        DialogueAction::Start {
+            id,
+            data: data.into(),
+        },
+        &mut vec![],
+    );
+    let issue = (!preview.is_active()).then(|| {
+        if doc
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Start && !n.output_connected(0))
+        {
+            "Начало не соединено с репликой. Закройте предпросмотр и добавьте переход.".into()
+        } else {
+            "Нет доступных реплик. Проверьте стартовое условие, связи и циклы.".into()
+        }
+    });
+    Ok(Preview {
+        player: preview,
+        sources: sources.into_inner(),
+        test_inputs: BTreeMap::new(),
+        issue,
+    })
 }

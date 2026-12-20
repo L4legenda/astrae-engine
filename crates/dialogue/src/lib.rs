@@ -112,6 +112,20 @@ impl DialogueNode {
         }
     }
 
+    pub fn set_text(&mut self, next: String) {
+        self.text_spans = text::remap(&self.text, &next, &self.text_format, &self.text_spans);
+        self.text = next;
+    }
+
+    pub fn move_answer(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.answers().len() || to >= self.answers().len() {
+            return false;
+        }
+        let choice = self.choices.remove(from);
+        self.choices.insert(to, choice);
+        true
+    }
+
     pub fn add_answer(&mut self) {
         let text = format!("Ответ {}", self.answers().len() + 1);
         if self.has_direct_output()

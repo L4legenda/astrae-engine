@@ -31,6 +31,29 @@ pub struct SceneInput {
 }
 
 impl SceneInput {
+    pub(crate) fn inject(&mut self, key: egui::Key, down: bool) {
+        use KeyCode::*;
+        let code = match key {
+            egui::Key::W => KeyW,
+            egui::Key::A => KeyA,
+            egui::Key::S => KeyS,
+            egui::Key::D => KeyD,
+            egui::Key::E => KeyE,
+            egui::Key::Q => KeyQ,
+            egui::Key::F => KeyF,
+            egui::Key::G => KeyG,
+            egui::Key::N => KeyN,
+            egui::Key::Period => NumpadDecimal,
+            _ => return,
+        };
+        if down {
+            self.pressed.insert(code);
+            self.held.insert(code);
+        } else {
+            self.held.remove(&code);
+        }
+    }
+
     pub fn event(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::Focused(false) => *self = Self::default(),

@@ -24,7 +24,8 @@ pub fn attributes(attributes: WindowAttributes) -> WindowAttributes {
     #[cfg(windows)]
     let attributes = {
         use winit::platform::windows::WindowAttributesExtWindows;
-        attributes.with_undecorated_shadow(true)
+        // Winit reserves a visible 1 px strip above the client area for this shadow.
+        attributes.with_undecorated_shadow(false)
     };
     #[cfg(target_os = "macos")]
     {
@@ -58,6 +59,9 @@ pub fn fit(window: &Window, maximize: bool) -> bool {
     }
 }
 
+#[cfg(windows)]
+pub use windows::cursor_position;
+
 #[cfg(target_os = "windows")]
 mod windows {
     use std::ffi::c_void;
@@ -82,6 +86,32 @@ mod windows {
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetWindowRgn(hwnd: *mut c_void, region: *mut c_void, redraw: i32) -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+        fn ScreenToClient(hwnd: *mut c_void, point: *mut Point) -> i32;
+    }
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    /// OLE file drags can suppress normal cursor movement events.
+    pub fn cursor_position(window: &Window) -> Option<winit::dpi::PhysicalPosition<i32>> {
+        let handle = window.window_handle().ok()?;
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return None;
+        };
+        let mut point = Point { x: 0, y: 0 };
+        // SAFETY: Both calls use a writable POINT and the live window's HWND.
+        unsafe {
+            if GetCursorPos(&mut point) == 0
+                || ScreenToClient(handle.hwnd.get() as *mut c_void, &mut point) == 0
+            {
+                return None;
+            }
+        }
+        Some(winit::dpi::PhysicalPosition::new(point.x, point.y))
     }
 
     pub fn round_corners(window: &Window) {

@@ -43,7 +43,13 @@ pub(super) fn shading_buttons(ui: &mut Ui, view: &mut View, outer: Rect) {
                                 "Рендер — свет и окружение сцены",
                             ),
                         ] {
-                            if Toggle::shading(icon, view.shading == mode, hint).show(ui) {
+                            let id = match mode {
+                                EditorShading::Wire => "scene.shading.wire",
+                                EditorShading::Solid => "scene.shading.solid",
+                                EditorShading::Material => "scene.shading.material",
+                                EditorShading::Lit => "scene.shading.rendered",
+                            };
+                            if Toggle::shading(icon, view.shading == mode, hint).show(ui, id) {
                                 view.shading = mode;
                             }
                         }
@@ -92,7 +98,13 @@ pub(super) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor, view: &mut Vie
                                     egui::Stroke::new(1.0_f32, EDGE),
                                 );
                             }
-                            if Toggle::tool(icon, view.tool == tool, tip).show(ui) {
+                            let id = match tool {
+                                Tool::Select => "scene.tool.select",
+                                Tool::Move => "scene.tool.move",
+                                Tool::Rotate => "scene.tool.rotate",
+                                Tool::Scale => "scene.tool.scale",
+                            };
+                            if Toggle::tool(icon, view.tool == tool, tip).show(ui, id) {
                                 view.tool = tool;
                             }
                         }
@@ -110,7 +122,7 @@ pub(super) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor, view: &mut Vie
                         }
                         ui.spacing_mut().item_spacing.x = 2.;
                         if Toggle::toolbar(Icon::Box, view.local_space, "Локальное пространство")
-                            .show(ui)
+                            .show(ui, "scene.local")
                         {
                             view.local_space = !view.local_space;
                         }
@@ -119,7 +131,7 @@ pub(super) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor, view: &mut Vie
                             view.snap,
                             "Привязка · 0,25 ед. / 15° / 0,1",
                         )
-                        .show(ui)
+                        .show(ui, "scene.snap")
                         {
                             view.snap = !view.snap;
                         }
@@ -161,6 +173,7 @@ pub(super) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor, view: &mut Vie
                 galley,
                 TEXT,
             );
+            crate::mcp::inspect::response(ui, "scene.play", "button", &play);
             play.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, play.enabled(), label)
             });
