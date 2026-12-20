@@ -72,11 +72,12 @@ impl InstanceBuffers {
                 glow: object.glow,
                 indent,
                 indent_normal,
-                opacity_and_paper: object
-                    .paper_motion
-                    .map_or([object.opacity, 0.0, 0.0], |motion| {
-                        [object.opacity, motion.elapsed_seconds, motion.strength]
-                    }),
+                effects: [
+                    object.opacity,
+                    object.paper_motion.map_or(0.0, |m| m.elapsed_seconds),
+                    object.paper_motion.map_or(0.0, |m| m.strength),
+                    object.assembly_progress.unwrap_or(-1.0),
+                ],
             });
         }
         ensure!(
@@ -137,6 +138,7 @@ impl PbrRenderer {
                 continue;
             };
             let stage = match material.alpha_mode_at(object.opacity) {
+                AlphaMode::Opaque if object.assembly_progress.is_some() => 1,
                 AlphaMode::Opaque => 0,
                 AlphaMode::Mask => 1,
                 AlphaMode::Blend => 2,

@@ -35,7 +35,9 @@ impl PbrRenderer {
             let Some(&version) = self.mesh_versions.get(&object.mesh) else {
                 continue;
             };
-            dynamic |= object.joints.is_some() || object.paper_motion.is_some();
+            dynamic |= object.joints.is_some()
+                || object.paper_motion.is_some()
+                || object.assembly_progress.is_some();
             self.shadow_draws.push(ShadowCaster {
                 mesh: object.mesh,
                 version,
@@ -78,9 +80,26 @@ impl PbrRenderer {
         let mut draws = cache
             .casters
             .iter()
-            .map(|draw| (draw.mesh, draw.instance))
+            .map(|draw| {
+                (
+                    (
+                        draw.mesh,
+                        objects[draw.instance as usize].assembly_progress.is_some(),
+                    ),
+                    draw.instance,
+                )
+            })
             .peekable();
-        while let Some((mesh_id, instances)) = next_instance_run(&mut draws, true) {
+        let mut revealing = false;
+        while let Some(((mesh_id, cut), instances)) = next_instance_run(&mut draws, true) {
+            if revealing != cut {
+                pass.set_pipeline(if cut {
+                    &self.reveal_shadow_pipeline
+                } else {
+                    &self.shadow_pipeline
+                });
+                revealing = cut;
+            }
             let mesh = &self.meshes[&mesh_id];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
