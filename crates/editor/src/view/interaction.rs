@@ -194,15 +194,7 @@ impl View {
 
         let rect = self.rect;
         if !self.piloting() {
-            self.place_asset(
-                ui,
-                editor,
-                preview.scene,
-                &pointer,
-                inside && !resizing,
-                camera,
-                preview.placement,
-            );
+            self.place_asset(ui, editor, &preview, &pointer, inside && !resizing, camera);
             let make_gizmo = |tab: &crate::editor::Tab| {
                 Gizmo::new(
                     tab,

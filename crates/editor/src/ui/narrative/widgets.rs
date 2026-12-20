@@ -20,7 +20,7 @@ pub(super) fn gradient(ui: &Ui, r: Rect, radius: f32, stops: [Color32; 3]) {
 }
 
 fn texture(ui: &Ui, stops: [Color32; 3]) -> egui::TextureHandle {
-    let id = Id::new(("story-gradient", stops));
+    let id = Id::unique(("story-gradient", stops));
     ui.data(|d| d.get_temp::<egui::TextureHandle>(id))
         .unwrap_or_else(|| {
             let colors = stops.map(egui::Rgba::from);
@@ -156,14 +156,7 @@ pub(super) fn toggle(ui: &mut Ui, title: &str, selected: bool) -> Response {
     let (rect, r) = ui.allocate_exact_size(vec2(width(ui, title, 13.), 30.), Sense::click());
     let ink = selection(ui, &r, selected, 1.);
     label(ui, rect.center(), Align2::CENTER_CENTER, title, 13., ink);
-    r.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            r.enabled(),
-            selected,
-            title,
-        )
-    });
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, r.enabled(), selected, title));
     r
 }
 
@@ -220,7 +213,7 @@ pub(super) fn caption(ui: &Ui, r: &Response, title: &str, primary: bool, z: f32)
         FontId::proportional(13. * z),
         color,
     );
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), title));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), title));
 }
 
 pub(super) fn action(ui: &mut Ui, title: &str, primary: bool) -> Response {
@@ -232,7 +225,7 @@ pub(super) fn action(ui: &mut Ui, title: &str, primary: bool) -> Response {
 pub(super) fn glyph(ui: &Ui, r: &Response, symbol: Icon, hint: &str, primary: bool, z: f32) {
     let color = plate(ui, r, 6. * z, primary);
     icon::paint(ui, symbol, color, r.rect.center(), 16. * z);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), hint));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), hint));
 }
 
 pub(super) fn command(
@@ -256,7 +249,7 @@ pub(super) fn command(
         13.,
         ink,
     );
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), title));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), title));
     r.on_hover_text(hint)
 }
 
@@ -317,7 +310,6 @@ fn edit_region(
                 .desired_width(inner.width())
                 .min_size(inner.size())
                 .hint_text(RichText::new(hint).size(font).color(MUTED))
-                .vertical_align(if multi { Align::Min } else { Align::Center })
                 .font(FontId::proportional(font))
                 .frame(Frame::NONE),
         )
@@ -466,7 +458,7 @@ pub(super) fn reveal_row(ui: &Ui, first: usize, cursor: usize, height: f32) {
 
 pub(super) fn modal<R>(
     ui: &Ui,
-    key: impl std::hash::Hash,
+    key: impl egui::AsIdSalt,
     title: &str,
     body: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
@@ -475,13 +467,13 @@ pub(super) fn modal<R>(
 
 pub(super) fn modal_header<R>(
     ui: &Ui,
-    key: impl std::hash::Hash,
+    key: impl egui::AsIdSalt,
     header: impl FnOnce(&mut Ui),
     body: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
     let room = modal_bounds(ui);
     let size = room.size();
-    let id = ui.id().with(key);
+    let id = ui.scope_id().with(key);
     let tight = size.y < 400.;
     let margin = if tight {
         12

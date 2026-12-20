@@ -235,6 +235,7 @@ impl Editor {
         self.tabs
             .iter()
             .any(|tab| tab.path.as_deref() == Some(path))
+            || self.images.tabs.iter().any(|tab| tab.path == path)
             || self.stories.tabs.iter().any(|tab| tab.path == path)
     }
 

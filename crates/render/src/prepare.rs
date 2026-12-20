@@ -26,6 +26,7 @@ pub struct RenderObject {
     key: DrawKey,
     pub(crate) model: Mat4,
     radius: f32,
+    pub casts_shadows: bool,
 }
 
 impl RenderObject {
@@ -34,6 +35,7 @@ impl RenderObject {
             key: DrawKey { material, mesh },
             model,
             radius: world_radius,
+            casts_shadows: true,
         }
     }
 

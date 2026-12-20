@@ -9,7 +9,7 @@ fn curve(t: f32) -> vec2<f32> {
 
 @fragment
 fn fragment(in: Fullscreen) -> @location(0) vec4<f32> {
-    let p = story_uv(in.uv) * material.metrics.xy;
+    let p = local_uv(in.uv) * material.metrics.xy;
     var previous = material.ends.xy;
     var distance_squared = 1e20;
     var closest_t = 0.0;

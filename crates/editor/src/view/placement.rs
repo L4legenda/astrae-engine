@@ -6,13 +6,13 @@ use std::{
 use anyhow::Result;
 use astrae_assets::{Assets, Material, authoring::resolve_asset};
 use astrae_render::{Frame, Gpu, RenderObject, SceneMaterials};
-use egui::{Color32, Painter, Rect, Stroke, TextureId, Vec2};
+use egui::{Color32, Painter, Rect, Stroke, Vec2};
 use glam::{Mat4, Vec3};
 
 use crate::{
     editor::Editor,
     navigation::{CameraView, Pointer, aspect, project},
-    preview::PreviewScene,
+    preview::{PreviewScene, ViewportContent},
 };
 
 use super::View;
@@ -23,6 +23,7 @@ const SNAP_STEP: f32 = 0.25;
 
 pub(crate) struct PlacementPreview {
     path: PathBuf,
+    reference_name: Option<String>,
     assets: Assets,
     materials: SceneMaterials,
     position: Vec3,
@@ -37,13 +38,15 @@ pub(super) struct PlacementJob {
 }
 
 impl PlacementJob {
-    fn start(root: PathBuf, path: PathBuf) -> Result<Self> {
+    fn start(root: PathBuf, path: PathBuf, wake: egui::Context) -> Result<Self> {
         let (sender, receiver) = mpsc::channel();
         let request = path.clone();
         std::thread::Builder::new()
             .name("Astrae model placement".into())
             .spawn(move || {
-                let _ = sender.send(PlacementPreview::load(&root, request));
+                if sender.send(PlacementPreview::load(&root, request)).is_ok() {
+                    wake.request_repaint();
+                }
             })?;
         Ok(Self { path, receiver })
     }
@@ -59,6 +62,12 @@ impl PlacementJob {
 
 impl PlacementPreview {
     fn load(root: &Path, path: PathBuf) -> Result<Self> {
+        let (path, reference_name) = if astrae_assets::files::is_image(&path) {
+            let (glb, name) = super::image_reference::prepare(root, &path)?;
+            (glb, Some(name))
+        } else {
+            (path, None)
+        };
         let mut assets = Assets::default();
         let id = assets.load_scene_mesh(&resolve_asset(root, &path)?)?;
         let mesh = assets.mesh(id);
@@ -85,6 +94,7 @@ impl PlacementPreview {
         materials.prepare_all(&mut assets, &frame);
         Ok(Self {
             path,
+            reference_name,
             assets,
             materials,
             position: Vec3::ZERO,
@@ -168,6 +178,13 @@ impl View {
                         editor.report(Err(anyhow::anyhow!("Точка размещения вне диапазона")));
                         continue;
                     }
+                    if let Some(name) = preview.reference_name {
+                        editor
+                            .tab()
+                            .insert(name.clone(), Some(preview.path), position);
+                        editor.status = format!("Добавлен {name}");
+                        continue;
+                    }
                     match editor.add_loaded_model(preview.path, position) {
                         Ok(()) => editor.status = "Модель размещена".into(),
                         Err(error) => editor.report(Err(error)),
@@ -183,11 +200,10 @@ impl View {
         &mut self,
         ui: &egui::Ui,
         editor: &mut Editor,
-        scene: &PreviewScene,
+        content: &ViewportContent<'_>,
         pointer: &Pointer,
         inside: bool,
         camera: CameraView,
-        texture: Option<TextureId>,
     ) {
         if pointer.escape {
             self.placement_drops.clear();
@@ -211,10 +227,31 @@ impl View {
             return;
         };
         let (origin, ray) = camera.ray(self.rect, cursor);
-        let hit = scene.surface_distance(origin, ray, MAX_DISTANCE);
+        let hit = content.scene.surface_distance(origin, ray, MAX_DISTANCE);
         let Some(contact) = placement_contact(origin, ray, hit, self.snap) else {
             return;
         };
+        if astrae_assets::files::is_image(path) {
+            if let Some(point) = project(camera.matrix(aspect(self.rect)), self.rect, contact) {
+                ui.painter_at(self.rect).circle_stroke(
+                    point,
+                    6.,
+                    Stroke::new(1.5_f32, crate::theme::FOCUS),
+                );
+            }
+            if pointer.released[0]
+                && let Some(path) = editor.dragged_model.take()
+            {
+                match PlacementJob::start(editor.root.clone(), path, ui.ctx().clone()) {
+                    Ok(job) => {
+                        self.placement_drops.push_back((contact, job));
+                        editor.status = "Подготовка референса…".into();
+                    }
+                    Err(error) => editor.report(Err(error)),
+                }
+            }
+            return;
+        }
         if astrae_assets::authoring::native::is_source(path) {
             if let Some(point) = project(camera.matrix(aspect(self.rect)), self.rect, contact) {
                 ui.painter_at(self.rect).circle_stroke(
@@ -241,10 +278,12 @@ impl View {
                 .as_ref()
                 .is_none_or(|job| job.path != *path)
             {
-                PlacementJob::start(editor.root.clone(), path.clone()).map(|job| {
-                    self.placement_job = Some(job);
-                    None
-                })
+                PlacementJob::start(editor.root.clone(), path.clone(), ui.ctx().clone()).map(
+                    |job| {
+                        self.placement_job = Some(job);
+                        None
+                    },
+                )
             } else {
                 self.placement_job.as_ref().unwrap().poll()
             };
@@ -280,7 +319,7 @@ impl View {
         preview.position = position;
         let painter = ui.painter_at(self.rect);
         if !pointer.released[0]
-            && let Some(texture) = texture
+            && let Some(texture) = content.placement
         {
             preview.visible = true;
             painter.image(

@@ -35,7 +35,7 @@ impl Manager {
             field,
             &mut self.query,
             "Поиск…",
-            ui.id().with("project_search"),
+            ui.scope_id().with("project_search"),
             SearchStyle::Manager,
         );
         if !self.query.is_empty()
@@ -115,7 +115,7 @@ impl Manager {
                     .max_height(inset.height())
                     .show(&mut list_ui, |ui| {
                         let now = ui.input(|i| i.time);
-                        let key = ui.id().with("entrance");
+                        let key = ui.scope_id().with("entrance");
                         let revision = key.with((&self.query, sort as u8));
                         let start = ui.data_mut(|data| {
                             let state = data.get_temp_mut_or_insert_with(key, || (revision, now));
@@ -259,12 +259,7 @@ fn project_row(
             if missing { ERROR } else { MUTED },
         );
         row.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::SelectableLabel,
-                true,
-                selected,
-                &entry.name,
-            )
+            egui::WidgetInfo::selected(egui::Role::Button, true, selected, &entry.name)
         });
         if row.double_clicked()
             || (row.has_focus() && row.clicked() && ui.input(|i| i.key_pressed(egui::Key::Enter)))

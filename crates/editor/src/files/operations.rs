@@ -33,16 +33,15 @@ pub fn duplicate(root: &Path, relative: &Path) -> Result<PathBuf> {
     let (stem, extension) = name.split_at(split);
     let parent = relative.parent().unwrap_or(Path::new(""));
     let directory = original.parent().context("Отсутствует папка файла")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-    if native::is_source(relative) && native::legacy_json(&original)?.is_none() {
-        let mut scene = native::read_source(&original)?;
-        scene.name = format!("{} — копия", scene.name);
-        scene.id = Scene::new(&scene.name).id;
-        temporary.write_all(&scene.to_source()?)?;
+    let image = project_files::is_image(relative);
+    let paired = image
+        && !astrae_assets::images::is_document(relative)
+        && astrae_assets::images::companion(&original).try_exists()?;
+    let mut temporary = if paired {
+        None
     } else {
-        io::copy(&mut File::open(&original)?, &mut temporary)?;
-    }
-    temporary.as_file().sync_all()?;
+        Some(stage_copy(&original, relative, directory)?)
+    };
     for number in 1.. {
         let suffix = if number == 1 {
             " — копия".into()
@@ -51,15 +50,40 @@ pub fn duplicate(root: &Path, relative: &Path) -> Result<PathBuf> {
         };
         let copy = parent.join(format!("{stem}{suffix}{extension}"));
         let destination = project_files::destination(root, &copy)?;
-        match temporary.persist_noclobber(destination) {
+        if image && super::images::occupied(&destination) {
+            continue;
+        }
+        let Some(file) = temporary.take() else {
+            super::images::copy(root, &original, &copy)?;
+            return Ok(copy);
+        };
+        match file.persist_noclobber(destination) {
             Ok(_) => return Ok(copy),
             Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                temporary = error.file;
+                temporary = Some(error.file);
             }
             Err(error) => return Err(error.error.into()),
         }
     }
     unreachable!()
+}
+
+fn stage_copy(
+    original: &Path,
+    relative: &Path,
+    directory: &Path,
+) -> Result<tempfile::NamedTempFile> {
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    if native::is_source(relative) && native::legacy_json(original)?.is_none() {
+        let mut scene = native::read_source(original)?;
+        scene.name = format!("{} — копия", scene.name);
+        scene.id = Scene::new(&scene.name).id;
+        temporary.write_all(&scene.to_source()?)?;
+    } else {
+        io::copy(&mut File::open(original)?, &mut temporary)?;
+    }
+    temporary.as_file().sync_all()?;
+    Ok(temporary)
 }
 
 pub fn document_references(document: &Document, index: &Index, root: &Path, target: &Path) -> bool {

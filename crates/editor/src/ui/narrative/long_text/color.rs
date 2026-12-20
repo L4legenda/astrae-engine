@@ -118,15 +118,17 @@ impl Picker {
         let plane = bounds.with_max_x(bounds.right() - 26.);
         let strip = bounds.with_min_x(bounds.right() - 18.);
         for (i, rect) in [plane, strip].into_iter().enumerate() {
-            let r = ui.interact(rect, ui.id().with(("spectrum", i)), Sense::click_and_drag());
+            let r = ui.interact(
+                rect,
+                ui.scope_id().with(("spectrum", i)),
+                Sense::click_and_drag(),
+            );
             let label = if i == 0 {
                 "Насыщенность и яркость"
             } else {
                 "Цветовой тон"
             };
-            r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Slider, r.enabled(), label)
-            });
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, r.enabled(), label));
             if r.is_pointer_button_down_on()
                 && let Some(p) = r.interact_pointer_pos()
             {
@@ -193,7 +195,7 @@ impl Picker {
                 };
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
+                        egui::Role::Button,
                         response.enabled(),
                         format!("#{}", hex(col)),
                     )
@@ -254,7 +256,7 @@ impl Picker {
                     );
                     let r = input(
                         ui,
-                        ui.id().with(i),
+                        ui.scope_id().with(i),
                         &mut self.values[i],
                         "",
                         if i == 6 { 144. } else { 58. },

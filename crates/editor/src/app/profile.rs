@@ -341,7 +341,7 @@ impl Profiler {
             };
             let (sample, _) = slot.pending.take().unwrap();
             let gpu = if matches!(result, Ok(Ok(()))) {
-                let data = slot.readback.slice(..).get_mapped_range();
+                let data = slot.readback.slice(..).get_mapped_range()?;
                 let stamps: [u64; TIMESTAMP_COUNT as usize] = std::array::from_fn(|i| {
                     u64::from_le_bytes(data[i * 8..i * 8 + 8].try_into().unwrap())
                 });

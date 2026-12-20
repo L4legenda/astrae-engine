@@ -27,3 +27,14 @@ fn project() -> (tempfile::TempDir, PathBuf) {
     .unwrap();
     (dir, assets)
 }
+
+/// Layout-only tests inspect the shapes without a GPU renderer.
+pub(crate) fn ui_frame(
+    ctx: &egui::Context,
+    input: egui::RawInput,
+    draw: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut output = ctx.run_ui(input, draw);
+    output.textures_delta.clear();
+    output
+}

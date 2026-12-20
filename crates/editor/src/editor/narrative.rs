@@ -306,6 +306,7 @@ impl Editor {
         self.open_story(path)
     }
     pub(super) fn open_story(&mut self, path: PathBuf) -> Result<()> {
+        self.images.active = None;
         if let Some(tab) = self.stories.tabs.iter().find(|tab| tab.path == path) {
             self.stories.active = Some(tab.id);
         } else {
@@ -437,6 +438,7 @@ impl Editor {
     }
     pub fn close_story(&mut self, id: u64) {
         if self.stories.get(id).is_some_and(StoryTab::dirty) {
+            self.images.active = None;
             self.stories.active = Some(id);
             self.dialog = Some(Dialog::ConfirmClose {
                 request: CloseRequest::Tab(id),

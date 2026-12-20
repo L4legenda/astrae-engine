@@ -15,9 +15,9 @@ fn clinic_thumbnails_use_materials() {
         let image = thumbnail_with_assets(&root, Path::new(name), Kind::Scene, &mut assets)
             .unwrap_or_else(|| panic!("{name}: thumbnail"));
         eprintln!("{name}: {:?}", start.elapsed());
-        assert_eq!(image.size, [WIDTH, HEIGHT]);
+        assert_eq!(image.resolution(), [WIDTH, HEIGHT]);
         let (mut cool, mut varied) = (0usize, 0usize);
-        for pixel in &image.pixels {
+        for pixel in image.pixels() {
             let [r, g, b, _] = pixel.to_array();
             if g as i32 > r as i32 + 12 {
                 cool += 1;
@@ -32,7 +32,7 @@ fn clinic_thumbnails_use_materials() {
             Path::new(name).file_stem().unwrap().to_string_lossy()
         ));
         let raw: Vec<u8> = image
-            .pixels
+            .pixels()
             .iter()
             .flat_map(|pixel| pixel.to_array())
             .collect();
@@ -62,7 +62,7 @@ fn clinic_thumbnails_use_materials() {
             Path::new(name).file_stem().unwrap().to_string_lossy()
         ));
         let raw: Vec<u8> = image
-            .pixels
+            .pixels()
             .iter()
             .flat_map(|pixel| pixel.to_array())
             .collect();

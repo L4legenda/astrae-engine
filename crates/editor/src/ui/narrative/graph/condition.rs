@@ -150,7 +150,7 @@ pub(super) fn button(
     }
     r.widget_info(|| {
         let title = format!("{name} {comparison}");
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), title.trim_end())
+        egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), title.trim_end())
     });
     tooltip(r, condition, catalog)
 }

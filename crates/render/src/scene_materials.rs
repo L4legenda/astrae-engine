@@ -90,10 +90,9 @@ impl SceneMaterials {
                         object.model * *matrix * node.mesh_transform
                     };
                     for part in &node.primitives {
-                        geometry.push(
-                            PbrObject::new(part.mesh, part.material, transform),
-                            joints.clone(),
-                        );
+                        let mut primitive = PbrObject::new(part.mesh, part.material, transform);
+                        primitive.casts_shadows = object.casts_shadows;
+                        geometry.push(primitive, joints.clone());
                     }
                 }
             } else {
@@ -125,7 +124,9 @@ impl SceneMaterials {
                         ..Default::default()
                     })
                 });
-                geometry.push(PbrObject::new(mesh, material, object.model), None);
+                let mut primitive = PbrObject::new(mesh, material, object.model);
+                primitive.casts_shadows = object.casts_shadows;
+                geometry.push(primitive, None);
             }
         }
         // Reversed winding keeps mirrored single-sided instances visible.

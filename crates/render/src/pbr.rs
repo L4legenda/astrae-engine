@@ -501,17 +501,17 @@ const INSTANCE_ATTRS: [wgpu::VertexAttribute; 10] = wgpu::vertex_attr_array![
     12 => Float32x4, 13 => Float32x4, 14 => Float32x4, 15 => Float32x3
 ];
 
-const MODEL_BUFFERS: [wgpu::VertexBufferLayout<'static>; 2] = [
-    wgpu::VertexBufferLayout {
+const MODEL_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
+    Some(wgpu::VertexBufferLayout {
         array_stride: size_of::<astrae_assets::model::ModelVertex>() as u64,
         step_mode: wgpu::VertexStepMode::Vertex,
         attributes: &MODEL_VERTEX_ATTRS,
-    },
-    wgpu::VertexBufferLayout {
+    }),
+    Some(wgpu::VertexBufferLayout {
         array_stride: size_of::<InstanceData>() as u64,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes: &INSTANCE_ATTRS,
-    },
+    }),
 ];
 
 struct GpuTexture {

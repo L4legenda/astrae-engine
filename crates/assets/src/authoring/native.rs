@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -91,7 +91,32 @@ pub fn resolve_runtime_scene(mut scene: Scene, root: &Path) -> Result<Scene> {
         scene.resources = resolved.resources;
         scene.settings = resolved.settings;
     }
+    strip_editor_planes(&mut scene.entities, &mut scene.resources);
     Ok(scene)
+}
+
+// Preserve transform parents and authored IDs (including children placed under
+// a reference). The runtime has no dependency on the hidden reference folder.
+fn strip_editor_planes(entities: &mut [Entity], resources: &mut BTreeMap<String, Resource>) {
+    let mut skipped = HashSet::new();
+    resources.retain(|id, resource| {
+        let skip = resource.kind == "model"
+            && resource
+                .path
+                .as_deref()
+                .is_some_and(|path| crate::files::is_image_reference(Path::new(path)));
+        if skip {
+            skipped.insert(id.clone());
+        }
+        !skip
+    });
+    if !skipped.is_empty() {
+        for entity in entities {
+            if entity.model.as_ref().is_some_and(|id| skipped.contains(id)) {
+                entity.model = None;
+            }
+        }
+    }
 }
 
 pub fn external_references(path: &Path) -> Result<Vec<(String, Option<String>)>> {
@@ -150,14 +175,17 @@ pub fn legacy_json_from_slice(bytes: &[u8]) -> Result<Option<serde_json::Value>>
 
 /// Resolve native projects with the same UID and linked-scene semantics used for cooking.
 pub fn resolved_level(path: &Path, root: &Path) -> Result<ResolvedScene> {
-    if is_packed(path) {
+    let mut scene = if is_packed(path) {
         let bytes = format::read_limited(path, 512 << 20)?;
-        return Ok(format::PackedScene::open(&format::decompress(&bytes)?, None)?.unpack()?);
-    }
-    let mut source = read_source(path)?;
-    let index = registry::index(root)?;
-    bind_scene_refs(&mut source, &index);
-    resolve(&source, root)
+        format::PackedScene::open(&format::decompress(&bytes)?, None)?.unpack()?
+    } else {
+        let mut source = read_source(path)?;
+        let index = registry::index(root)?;
+        bind_scene_refs(&mut source, &index);
+        resolve(&source, root)?
+    };
+    strip_editor_planes(&mut scene.entities, &mut scene.resources);
+    Ok(scene)
 }
 
 pub fn cook(path: &Path, root: &Path) -> Result<Vec<u8>> {

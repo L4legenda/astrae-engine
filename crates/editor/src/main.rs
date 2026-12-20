@@ -5,6 +5,7 @@ mod editor;
 mod effects;
 mod files;
 mod launch;
+mod model_preview;
 mod navigation;
 mod preview;
 mod project_manager;

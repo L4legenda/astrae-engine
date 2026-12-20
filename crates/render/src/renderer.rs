@@ -134,16 +134,16 @@ impl Renderer {
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
                     buffers: &[
-                        wgpu::VertexBufferLayout {
+                        Some(wgpu::VertexBufferLayout {
                             array_stride: size_of::<Vertex>() as u64,
                             step_mode: wgpu::VertexStepMode::Vertex,
                             attributes: &VERTEX_LAYOUT,
-                        },
-                        wgpu::VertexBufferLayout {
+                        }),
+                        Some(wgpu::VertexBufferLayout {
                             array_stride: INSTANCE_BYTES,
                             step_mode: wgpu::VertexStepMode::Instance,
                             attributes: &INSTANCE_LAYOUT,
-                        },
+                        }),
                     ],
                 },
                 primitive: wgpu::PrimitiveState {

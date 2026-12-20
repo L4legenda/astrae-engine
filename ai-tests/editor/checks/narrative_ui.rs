@@ -39,7 +39,8 @@ impl Canvas {
     }
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
         self.time += 0.075;
-        self.ctx.run_ui(
+        crate::checks::ui_frame(
+            &self.ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
@@ -53,12 +54,12 @@ impl Canvas {
                         .frame(egui::Frame::NONE)
                         .show_separator_line(false)
                         .exact_size(50.)
-                        .show_inside(ui, |ui| {
+                        .show(ui, |ui| {
                             crate::ui::story_toolbar(ui, ui.max_rect().top(), &mut self.editor)
                         });
                     egui::CentralPanel::default()
                         .frame(egui::Frame::NONE)
-                        .show_inside(ui, |ui| crate::ui::story_canvas(ui, &mut self.editor));
+                        .show(ui, |ui| crate::ui::story_canvas(ui, &mut self.editor));
                 } else {
                     crate::ui::story_canvas(ui, &mut self.editor);
                 }

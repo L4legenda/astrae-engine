@@ -72,7 +72,7 @@ fn image(ui: &Ui, r: Rect, assets: &mut Assets, path: &str) {
         .images
         .image(ui.ctx(), assets.root, Path::new(path), Kind::Image)
     {
-        let size = texture.size_vec2();
+        let size = texture.resolution_vec2();
         let rect = Rect::from_center_size(r.center(), size * (r.size() / size).min_elem());
         egui::Image::new((texture.id(), size))
             .corner_radius(12.)
@@ -126,13 +126,13 @@ fn dossier(
         );
     }
     let index = (!c.portraits.is_empty()).then_some(0);
-    let r = ui.interact(main, ui.id().with("main"), Sense::click());
+    let r = ui.interact(main, ui.scope_id().with("main"), Sense::click());
     let title = if index.is_some() {
         "Заменить основной портрет"
     } else {
         "Выбрать портрет"
     };
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), title));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), title));
     if r.hovered() || theme::keyboard_focused(ui, &r) {
         ui.painter()
             .rect_stroke(main, 12., Stroke::new(1.5_f32, FOCUS), StrokeKind::Inside);
@@ -156,12 +156,17 @@ fn dossier(
     };
     let field = if compact { 42. } else { 48. };
     widgets::clipped(ui, line(0., 15.), "Имя персонажа", 12., MUTED);
-    widgets::name(ui, ui.id().with("name"), line(21., field), &mut c.name);
+    widgets::name(
+        ui,
+        ui.scope_id().with("name"),
+        line(21., field),
+        &mut c.name,
+    );
     let top = field + if compact { 29. } else { 35. };
     widgets::clipped(ui, line(top, 15.), "Описание", 12., MUTED);
     widgets::field(
         ui,
-        ui.id().with("bio"),
+        ui.scope_id().with("bio"),
         line(top + 21., size - top - 21.),
         &mut c.description,
         "Роль, характер и детали истории",
@@ -182,7 +187,7 @@ fn tile(
     if !ui.is_rect_visible(r) {
         return;
     }
-    let key = ui.id().with(("portrait", index));
+    let key = ui.scope_id().with(("portrait", index));
     let inner = r.shrink(12.);
     panel(ui, r, 14., index == 0);
     let head = inner.with_max_y(inner.top() + 30.);
@@ -192,7 +197,7 @@ fn tile(
         let r = ui.interact(star, key.with("main"), Sense::click());
         widgets::plate(ui, &r, 6., false);
         let hint = "Сделать основным · поменять местами с первым портретом";
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), hint));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), hint));
         if r.on_hover_text(hint).clicked() {
             *change = Some(Edit::Swap(index, 0));
         }
@@ -255,7 +260,7 @@ fn tile(
     });
     pic.widget_info(|| {
         egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             pic.enabled(),
             format!("Заменить портрет {}", p.label),
         )
@@ -307,7 +312,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) {
     effects::narrative::canvas(ui.painter(), area, Vec2::ZERO, 1., time);
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(33));
-    let bg = ui.interact(area, ui.id().with("drop"), Sense::hover());
+    let bg = ui.interact(area, ui.scope_id().with("drop"), Sense::hover());
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -328,7 +333,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) {
 }
 
 pub(super) fn picker(ui: &Ui, tab: &mut StoryTab, assets: &mut Assets, index: Option<usize>) {
-    let key = ui.id().with(("images", tab.id, index));
+    let key = ui.scope_id().with(("images", tab.id, index));
     let saved = ui.data_mut(|m| m.remove_temp::<(String, usize)>(key));
     let fresh = saved.is_none();
     let (mut query, mut cursor) = saved.unwrap_or_default();
@@ -436,7 +441,7 @@ pub(super) fn picker(ui: &Ui, tab: &mut StoryTab, assets: &mut Assets, index: Op
                         );
                     }
                     r.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), &path)
+                        egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), &path)
                     });
                     if r.on_hover_text(&path).clicked() {
                         choice = Some(path);
@@ -492,7 +497,7 @@ fn layout_character(
         widgets::strong(if compact { 16. } else { 18. }),
         TEXT,
     );
-    if button(ui, ui.id().with("add"), add, label, count == 0) {
+    if button(ui, ui.scope_id().with("add"), add, label, count == 0) {
         *change = Some(Edit::Browse(None));
     }
     let hint = if count == 0 {

@@ -210,7 +210,7 @@ fn key(ui: &Ui, key: Key) -> bool {
 }
 
 pub(super) fn anchor(ui: &Ui, node: u32, answer: Option<usize>, rect: Rect) {
-    ui.data_mut(|d| d.insert_temp(Id::new(("rule-anchor", node, answer)), rect));
+    ui.data_mut(|d| d.insert_temp(Id::unique(("rule-anchor", node, answer)), rect));
 }
 
 fn sheet(
@@ -307,9 +307,10 @@ pub(super) fn show(ui: &mut Ui, ws: &mut Workspace, root: &Path, status: &mut St
         None
     };
     let library = target.is_none();
-    let id = ui.id().with(("variables", tab.id, target));
-    let trigger = target
-        .and_then(|(node, i)| ui.data(|d| d.get_temp::<Rect>(Id::new(("rule-anchor", node, i)))));
+    let id = ui.scope_id().with(("variables", tab.id, target));
+    let trigger = target.and_then(|(node, i)| {
+        ui.data(|d| d.get_temp::<Rect>(Id::unique(("rule-anchor", node, i))))
+    });
     let mut state = ui
         .data_mut(|d| d.remove_temp::<State>(id))
         .unwrap_or_else(|| {
@@ -554,8 +555,8 @@ fn form(ui: &mut Ui, state: &mut State, library: bool) -> Option<FormAction> {
     let form = state.form.as_mut()?;
     let mut action = None;
     let mut menu_rect = Rect::NOTHING;
-    let name_id = ui.id().with("variable-name");
-    let number_id = ui.id().with("variable-number");
+    let name_id = ui.scope_id().with("variable-name");
+    let number_id = ui.scope_id().with("variable-number");
     let enter =
         ui.memory(|m| m.has_focus(name_id) || m.has_focus(number_id)) && key(ui, Key::Enter);
     ui.vertical(|ui| {
@@ -603,7 +604,7 @@ fn form(ui: &mut Ui, state: &mut State, library: bool) -> Option<FormAction> {
         );
         r.widget_info(|| {
             egui::WidgetInfo::labeled(
-                egui::WidgetType::ComboBox,
+                egui::Role::ComboBox,
                 r.enabled(),
                 if form.integer {
                     "Целое число"
@@ -629,7 +630,7 @@ fn form(ui: &mut Ui, state: &mut State, library: bool) -> Option<FormAction> {
         }
     });
     if form.menu {
-        let popup = egui::Area::new(ui.id().with("variable-type-menu"))
+        let popup = egui::Area::new(ui.scope_id().with("variable-type-menu"))
             .order(egui::Order::Foreground)
             .fixed_pos(menu_rect.left_bottom() + vec2(0., 4.))
             .movable(false)
@@ -654,7 +655,7 @@ fn form(ui: &mut Ui, state: &mut State, library: bool) -> Option<FormAction> {
                             type_caption(ui, rect, integer);
                             r.widget_info(|| {
                                 egui::WidgetInfo::selected(
-                                    egui::WidgetType::SelectableLabel,
+                                    egui::Role::Button,
                                     r.enabled(),
                                     form.integer == integer,
                                     if integer {
@@ -778,7 +779,7 @@ fn result_row(ui: &mut Ui, var: &Variable, library: bool, active: bool) -> Respo
     }
     r.widget_info(|| {
         egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             r.enabled(),
             format!("{} · {kind} · {}", var.name, var.default.label()),
         )
@@ -795,7 +796,7 @@ fn list(ui: &mut Ui, state: &mut State, catalog: &Catalog, library: bool) {
         return;
     }
     let mut new = false;
-    let input = ui.id().with("filter");
+    let input = ui.scope_id().with("filter");
     let [up, down, enter] = widgets::list_keys(ui, input);
     ui.horizontal(|ui| {
         let extra = if library {
@@ -933,16 +934,11 @@ fn flag_control(ui: &mut Ui, flag: &mut bool, width: f32) {
     for (i, (val, label)) in [(false, "Нет"), (true, "Да")].into_iter().enumerate() {
         let w = (width - 6.) * 0.5;
         let cell = Rect::from_min_size(rect.min + vec2(3. + i as f32 * w, 3.), vec2(w, 30.));
-        let r = ui.interact(cell, ui.id().with(("flag", val)), Sense::click());
+        let r = ui.interact(cell, ui.scope_id().with(("flag", val)), Sense::click());
         let ink = widgets::selection(ui, &r, *flag == val, 1.);
         widgets::label(ui, cell.center(), Align2::CENTER_CENTER, label, 13., ink);
         r.widget_info(|| {
-            egui::WidgetInfo::selected(
-                egui::WidgetType::RadioButton,
-                r.enabled(),
-                *flag == val,
-                label,
-            )
+            egui::WidgetInfo::selected(egui::Role::RadioButton, r.enabled(), *flag == val, label)
         });
         if r.clicked() {
             *flag = val;
@@ -987,7 +983,7 @@ fn dropdown(ui: &mut Ui, width: f32, symbol: Option<(Icon, Color32)>, value: &st
         rect.right_center() - vec2(14., 0.),
         13.,
     );
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, r.enabled(), value));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, r.enabled(), value));
     r.on_hover_text(value)
 }
 
@@ -1067,7 +1063,7 @@ fn condition(ui: &mut Ui, state: &mut State, catalog: &Catalog) -> bool {
                         );
                         r.widget_info(|| {
                             egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
+                                egui::Role::Button,
                                 r.enabled(),
                                 "Убрать проверку",
                             )

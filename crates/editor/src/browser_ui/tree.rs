@@ -77,7 +77,7 @@ pub(super) fn folder_row(
     {
         *action = Some(Action::Expand(path.to_owned()));
     }
-    let response = ui.interact(item, ui.id().with(path), Sense::click());
+    let response = ui.interact(item, ui.scope_id().with(path), Sense::click());
     let drop_target = folder_drop(&response, path, action);
     Surface::new(4.)
         .active(active || drop_target)
@@ -124,7 +124,7 @@ mod tests {
         let children = HashMap::from([(root.to_owned(), vec![PathBuf::from("models")])]);
         let context = egui::Context::default();
         crate::theme::style(&context);
-        let output = context.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::checks::ui_frame(&context, egui::RawInput::default(), |ui| {
             for (path, depth) in folder_rows(&children, &browser.expanded) {
                 folder_row(
                     ui,

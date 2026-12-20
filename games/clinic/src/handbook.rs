@@ -209,7 +209,7 @@ impl Handbook {
         if scale <= 0.0 {
             return;
         }
-        egui::Area::new(egui::Id::new("handbook_hud"))
+        egui::Area::new(egui::Id::unique("handbook_hud"))
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::ZERO)
             .interactable(false)

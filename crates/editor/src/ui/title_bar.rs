@@ -24,6 +24,26 @@ pub(super) fn title_bar(
     placement: &mut crate::project_manager::window::Placement,
     logo: egui::TextureId,
 ) -> [Rect; 2] {
+    let (regions, action) = title_contents(ui, editor, view, logo, placement.maximized(window));
+    match action {
+        Some(WindowAction::Close) => {
+            view.finish_editing(editor);
+            editor.request_exit();
+        }
+        Some(WindowAction::ToggleMaximize) => placement.toggle(window),
+        Some(WindowAction::Minimize) => window.set_minimized(true),
+        None => {}
+    }
+    regions
+}
+
+pub(super) fn title_contents(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    view: &mut View,
+    logo: egui::TextureId,
+    maximized: bool,
+) -> ([Rect; 2], Option<WindowAction>) {
     let (header, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.), egui::Sense::hover());
     let controls = Rect::from_min_max(
@@ -64,7 +84,10 @@ pub(super) fn title_bar(
                         let mut close = None;
                         let mut action = None;
                         let mut activate = None;
-                        if editor.tabs.is_empty() && editor.stories.tabs.is_empty() {
+                        if editor.tabs.is_empty()
+                            && editor.stories.tabs.is_empty()
+                            && editor.images.tabs.is_empty()
+                        {
                             let (rect, response) =
                                 ui.allocate_exact_size(egui::vec2(150., 30.), egui::Sense::click());
                             text::paint(
@@ -83,7 +106,9 @@ pub(super) fn title_bar(
                             let (open, dismiss) = scene_tab(
                                 ui,
                                 tab,
-                                editor.stories.active.is_none() && editor.active == i,
+                                editor.stories.active.is_none()
+                                    && editor.images.active.is_none()
+                                    && editor.active == i,
                             );
                             if let Some(command) = scene_menu(&open, !tab.is_model) {
                                 action = Some((i, command));
@@ -122,11 +147,39 @@ pub(super) fn title_bar(
                             }
                             open.on_hover_text(tab.path.display().to_string());
                         }
-                        if let Some((id, close)) = story_action {
+                        let mut image_action = None;
+                        for tab in &editor.images.tabs {
+                            let (open, dismiss) = document_tab(
+                                ui,
+                                tab.id,
+                                &tab.path.file_name().unwrap_or_default().to_string_lossy(),
+                                Icon::Picture,
+                                tab.dirty(),
+                                editor.images.active == Some(tab.id),
+                            );
+                            if dismiss.clicked()
+                                || dismiss.middle_clicked()
+                                || open.middle_clicked()
+                            {
+                                image_action = Some((tab.id, true));
+                            } else if open.clicked() {
+                                image_action = Some((tab.id, false));
+                            }
+                            open.on_hover_text(tab.path.display().to_string());
+                        }
+                        if let Some((id, close)) = image_action {
+                            view.clear_interaction(editor);
+                            if close {
+                                editor.close_image(id)
+                            } else {
+                                editor.activate_image(id)
+                            }
+                        } else if let Some((id, close)) = story_action {
                             view.clear_interaction(editor);
                             if close {
                                 editor.close_story(id);
                             } else {
+                                editor.images.active = None;
                                 editor.stories.active = Some(id);
                             }
                         } else if let Some(index) = close {
@@ -151,27 +204,17 @@ pub(super) fn title_bar(
         (controls.top() + 3.)..=(controls.bottom() - 3.),
         egui::Stroke::new(1.0_f32, EDGE),
     );
-    match title_bar::window_controls(
-        ui,
-        controls,
-        placement.maximized(window),
-        ControlStyle::Editor,
-    ) {
-        Some(WindowAction::Close) => {
-            view.finish_editing(editor);
-            editor.request_exit();
-        }
-        Some(WindowAction::ToggleMaximize) => placement.toggle(window),
-        Some(WindowAction::Minimize) => window.set_minimized(true),
-        None => {}
-    }
-    [
-        Rect::from_min_max(header.min, egui::pos2(tabs.left(), header.bottom())),
-        Rect::from_min_max(
-            egui::pos2(tabs_end.clamp(tabs.left(), controls.left()), header.top()),
-            controls.left_bottom(),
-        ),
-    ]
+    let action = title_bar::window_controls(ui, controls, maximized, ControlStyle::Editor);
+    (
+        [
+            Rect::from_min_max(header.min, egui::pos2(tabs.left(), header.bottom())),
+            Rect::from_min_max(
+                egui::pos2(tabs_end.clamp(tabs.left(), controls.left()), header.top()),
+                controls.left_bottom(),
+            ),
+        ],
+        action,
+    )
 }
 
 pub(crate) fn scene_tab(ui: &mut Ui, tab: &Tab, active: bool) -> (egui::Response, egui::Response) {
@@ -226,7 +269,7 @@ fn document_tab(
                         ui.allocate_exact_size(egui::vec2(24., 26.), egui::Sense::click());
                     let background = ui.interact(
                         frame.fill_rect(rect.union(close_rect)),
-                        ui.id().with("tab_background"),
+                        ui.scope_id().with("tab_background"),
                         egui::Sense::hover(),
                     );
                     let tab = open.union(close.clone()).union(background);
@@ -237,7 +280,9 @@ fn document_tab(
                         egui::pos2(rect.left() + 13., rect.center().y),
                         Vec2::splat(20.),
                     );
-                    if matches!(glyph, Icon::Dialogue | Icon::Character) {
+                    if matches!(glyph, Icon::Picture) {
+                        icon::paint_rect(ui, glyph, theme::OK, tile.shrink(1.));
+                    } else if matches!(glyph, Icon::Dialogue | Icon::Character) {
                         icon::paint_rect(
                             ui,
                             Icon::Layer,
@@ -273,7 +318,7 @@ fn document_tab(
                             name.to_owned()
                         };
                         egui::WidgetInfo::selected(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             open.enabled(),
                             active,
                             label,
@@ -296,7 +341,7 @@ fn document_tab(
                     }
                     close.widget_info(|| {
                         egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             close.enabled(),
                             format!("Закрыть вкладку «{name}»"),
                         )

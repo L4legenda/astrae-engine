@@ -693,9 +693,7 @@ impl Assets {
         if let Some(id) = self.texture_paths.get(&key) {
             return Ok(*id);
         }
-        let bytes = std::fs::read(&canonical)
-            .with_context(|| format!("reading texture {}", canonical.display()))?;
-        let image = image::load_from_memory(&bytes)
+        let image = crate::images::load(&canonical)
             .with_context(|| format!("decoding texture {}", canonical.display()))?;
         let rgba = image.to_rgba8();
         let (width, height) = rgba.dimensions();

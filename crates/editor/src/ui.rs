@@ -1,6 +1,7 @@
 mod dialogs;
 mod empty;
 mod footer;
+mod images;
 mod narrative;
 mod shortcuts;
 #[cfg(test)]
@@ -40,6 +41,7 @@ pub struct Shell {
     drawer_height: Option<f32>,
     drawer_grab_offset: Option<f32>,
     drawer: Drawer,
+    images: images::Studio,
     sidebar: Sidebar,
     model_view: View,
     viewing_model: Option<PathBuf>,
@@ -54,6 +56,7 @@ impl Default for Shell {
             drawer_height: None,
             drawer_grab_offset: None,
             drawer: Drawer::default(),
+            images: Default::default(),
             sidebar: Sidebar::default(),
             model_view: View::model_view(),
             viewing_model: None,
@@ -80,6 +83,7 @@ impl Shell {
         let (window, placement) = window;
         let ctx = ui.ctx().clone();
         theme::track_focus(&ctx);
+        self.images.begin_frame(&ctx, editor);
         if editor.active_scene().is_some() {
             view.bind_tab(editor);
         }
@@ -93,17 +97,19 @@ impl Shell {
                 )
             })
             .id();
-        if editor.dialog.is_none() && !self.sidebar.dragging_node() {
+        if editor.dialog.is_none() && !self.sidebar.dragging_node() && !self.images.modal(editor) {
             shortcuts(&ctx, editor, view, keys);
         }
         egui::Panel::top("chrome")
             .frame(chrome(CHROME).inner_margin(egui::Margin::symmetric(12, 4)))
-            .exact_size(if editor.stories.active.is_some() {
-                52.
-            } else {
-                TOP
-            })
-            .show_inside(ui, |ui| {
+            .exact_size(
+                if editor.stories.active.is_some() || editor.images.active.is_some() {
+                    52.
+                } else {
+                    TOP
+                },
+            )
+            .show(ui, |ui| {
                 PanelBackground::new(theme::CHROME_STOPS)
                     .stars(StarPanel::Header)
                     .paint(ui, ui.max_rect().expand2(egui::vec2(13., 5.)));
@@ -118,7 +124,7 @@ impl Shell {
                 ui.spacing_mut().item_spacing.y = 3.;
                 let tool_top = ui.next_widget_position().y + 38.;
                 self.title_drag_regions = title_bar(ui, editor, view, window, placement, logo);
-                if editor.stories.active.is_none() {
+                if editor.stories.active.is_none() && editor.images.active.is_none() {
                     toolbar(ui, tool_top, editor, view);
                 }
             });
@@ -127,13 +133,13 @@ impl Shell {
                 .exact_size(narrative::TOOLBAR_HEIGHT)
                 .show_separator_line(false)
                 .frame(Frame::NONE)
-                .show_inside(ui, |ui| narrative::toolbar(ui, ui.max_rect().top(), editor));
+                .show(ui, |ui| narrative::toolbar(ui, ui.max_rect().top(), editor));
         }
         egui::Panel::bottom("status")
             .frame(Frame::NONE)
             .show_separator_line(false)
             .exact_size(FOOT)
-            .show_inside(ui, |ui| footer(ui, editor));
+            .show(ui, |ui| footer(ui, editor));
         let drawer_rect = self.file_drawer(&ctx, ui.available_rect_before_wrap(), editor, view);
         if drawer_rect.is_none() {
             editor.note_browser_card_rects(&[]);
@@ -142,7 +148,7 @@ impl Shell {
         if editor.deletion.needs_frame() {
             ctx.request_repaint();
         }
-        if editor.stories.active.is_none() {
+        if editor.stories.active.is_none() && editor.images.active.is_none() {
             self.sidebar.show(ui, editor, view);
         }
         let resizing = self.sidebar.resizing()
@@ -155,8 +161,11 @@ impl Shell {
         self.viewing_model = viewing_model;
         egui::CentralPanel::default()
             .frame(Frame::NONE)
-            .show_inside(ui, |ui| {
-                if editor.stories.active.is_some() {
+            .show(ui, |ui| {
+                if editor.images.active.is_some() {
+                    view.clear_interaction(editor);
+                    self.images.show(ui, editor, drawer_rect);
+                } else if editor.stories.active.is_some() {
                     view.clear_interaction(editor);
                     narrative::show(ui, editor);
                 } else if self.viewing_model.is_some() {
@@ -229,7 +238,7 @@ impl Shell {
             egui::pos2(workspace.left(), workspace.bottom() - height * eased),
             workspace.right_bottom(),
         );
-        egui::Area::new(egui::Id::new("browser_overlay"))
+        egui::Area::new(egui::Id::unique("browser_overlay"))
             .fixed_pos(visible.min)
             .default_size(visible.size())
             .sense(egui::Sense::hover())
@@ -253,7 +262,8 @@ impl Shell {
                     visible.min,
                     egui::vec2(visible.width(), theme::DRAWER_GRIP),
                 );
-                let grip = ui.interact(grip_rect, ui.id().with("resize"), egui::Sense::drag());
+                let grip =
+                    ui.interact(grip_rect, ui.scope_id().with("resize"), egui::Sense::drag());
                 let primary = egui::PointerButton::Primary;
                 if grip.drag_started_by(primary) {
                     self.drawer_grab_offset = ui.input(|input| {

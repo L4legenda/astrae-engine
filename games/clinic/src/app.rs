@@ -470,7 +470,7 @@ impl WindowApp {
             )?;
             surface.gpu.queue.submit([encoder.finish()]);
             display.window.pre_present_notify();
-            frame.texture.present();
+            surface.gpu.queue.present(frame.texture);
             if frame.suboptimal {
                 display.surface.reconfigure();
             }
@@ -514,14 +514,11 @@ impl WindowApp {
         display
             .input
             .handle_platform_output(&display.window, output.platform_output);
-        for (id, delta) in &output.textures_delta.set {
-            display.ui.update_texture(
-                &display.surface.gpu.device,
-                &display.surface.gpu.queue,
-                *id,
-                delta,
-            );
-        }
+        let retired = crate::ui::upload_textures(
+            &mut display.ui,
+            &display.surface.gpu,
+            output.textures_delta,
+        );
         if let Some(fullscreen) = ui_actions.set_fullscreen {
             self.game.fullscreen = fullscreen;
             if fullscreen {
@@ -566,7 +563,6 @@ impl WindowApp {
 
         let pixels_per_point = output.pixels_per_point;
         let shapes = output.shapes;
-        let textures_delta = output.textures_delta;
         let jobs = display.context.tessellate(shapes, pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor {
             size_in_pixels: size,
@@ -609,7 +605,7 @@ impl WindowApp {
             .queue
             .submit(command_buffers.into_iter().chain([encoder.finish()]));
         display.window.pre_present_notify();
-        texture.present();
+        display.surface.gpu.queue.present(texture);
         if self.game.screen == Screen::Office
             && self.loading.is_none()
             && let Some(benchmark) = &mut self.benchmark
@@ -631,8 +627,8 @@ impl WindowApp {
         if surface_frame.suboptimal {
             display.surface.reconfigure();
         }
-        for id in &textures_delta.free {
-            display.ui.free_texture(id);
+        for id in retired {
+            display.ui.free_texture(&id);
         }
         Ok(true)
     }
@@ -788,7 +784,9 @@ mod tests {
                 }
                 let mut actions = UiActions::default();
                 let mut dialogue = Vec::new();
-                let _ = context.run_ui(raw, |ui| game.ui(ui.ctx(), &mut actions, &mut dialogue));
+                context
+                    .run_ui(raw, |ui| game.ui(ui.ctx(), &mut actions, &mut dialogue))
+                    .drop_without_applying_deltas();
                 if actions.set_fullscreen.is_some() {
                     requested_screen = actions.set_fullscreen;
                 }
@@ -855,11 +853,13 @@ mod tests {
                 events: vec![Event::PointerMoved(point)],
                 ..Default::default()
             };
-            let _ = context.run_ui(input, |ui| {
-                hud.update(1.0 / 60.0, 20, 5000, false);
-                hud.show(ui.ctx(), false, 3);
-                examination.show(ui.ctx(), &root, true);
-            });
+            context
+                .run_ui(input, |ui| {
+                    hud.update(1.0 / 60.0, 20, 5000, false);
+                    hud.show(ui.ctx(), false, 3);
+                    examination.show(ui.ctx(), &root, true);
+                })
+                .drop_without_applying_deltas();
             context.egui_wants_pointer_input()
         };
         let center = Pos2::new(640.0, 360.0);

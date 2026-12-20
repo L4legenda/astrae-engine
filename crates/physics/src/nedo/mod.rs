@@ -427,7 +427,7 @@ impl GpuCloth {
             timeout: Some(Duration::from_secs(30)),
         })?;
         receive.try_recv().context("missing GPU map result")??;
-        let data = staging.slice(..).get_mapped_range();
+        let data = staging.slice(..).get_mapped_range()?;
         let values = bytemuck::cast_slice::<_, [f32; 4]>(&data)
             .iter()
             .map(|p| Vec3::new(p[0], p[1], p[2]))

@@ -24,7 +24,7 @@ impl Controls<'_, '_> {
             color,
         );
     }
-    fn click(&self, rect: Rect, key: impl std::hash::Hash) -> Response {
+    fn click(&self, rect: Rect, key: impl egui::AsIdSalt) -> Response {
         self.ui.interact(rect, self.id.with(key), Sense::click())
     }
     fn header(&mut self, n: &DialogueNode) {
@@ -43,9 +43,7 @@ impl Controls<'_, '_> {
                 r.rect.center(),
                 15. * z,
             );
-            r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), &name)
-            });
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), &name));
             if r.on_hover_text(name).clicked() {
                 self.actions.push(Change::Delete(n.id));
             }
@@ -95,7 +93,7 @@ impl Controls<'_, '_> {
         icon::paint(ui, symbol(n.kind), ink, c.pt(23., 23.), 16. * z);
         widgets::clipped_font(ui, c.area(37., 8., end - 40., 30.), &label, font, ink);
         header.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, header.enabled(), &label)
+            egui::WidgetInfo::labeled(egui::Role::Button, header.enabled(), &label)
         });
         if header.clicked() || header.drag_started() {
             *self.selected = n.id;
@@ -189,7 +187,7 @@ impl Controls<'_, '_> {
             12. * z,
             ink,
         );
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), &title));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), &title));
         if r.on_hover_text(if next.is_some() {
             "Показать следующую ноду"
         } else {
@@ -255,9 +253,7 @@ impl Controls<'_, '_> {
             14. * z,
             color,
         );
-        who.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, who.enabled(), title)
-        });
+        who.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, who.enabled(), title));
         icon::paint(ui, Icon::Down, MUTED, c.pt(330., 92.), 14. * z);
         picker::anchor(ui, n.id, rect);
         if who.clicked() {
@@ -311,7 +307,7 @@ impl Controls<'_, '_> {
         );
         self.label(370. - width, top + 10., "Редактор", 12., ink);
         r.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), "Редактор текста")
+            egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), "Редактор текста")
         });
         if r.on_hover_text("Открыть редактор текста").clicked() {
             self.actions.push(Change::Edit(n.id));
@@ -378,7 +374,7 @@ impl Controls<'_, '_> {
             area.right_center() - vec2(17., 0.) * z,
             14. * z,
         );
-        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), name));
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), name));
         picker::anchor(ui, n.id, area);
         if r.on_hover_text(path.unwrap_or("Выберите файл диалога"))
             .clicked()
@@ -425,9 +421,7 @@ impl Controls<'_, '_> {
         if !map {
             Self::summary(ui, c, self.assets, n, &title, summary);
         }
-        body.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, body.enabled(), &title)
-        });
+        body.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, body.enabled(), &title));
         if body.drag_started() {
             *self.selected = n.id;
         }
@@ -715,7 +709,7 @@ impl Controls<'_, '_> {
                     child.interact(at(12., 22., 32.), key.with("grip"), Sense::click_and_drag());
                 grip.widget_info(|| {
                     egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
+                        egui::Role::Button,
                         grip.enabled(),
                         "Изменить порядок ответов",
                     )
@@ -816,11 +810,7 @@ impl Controls<'_, '_> {
                 widgets::plate(&child, &rule, 6. * z, false);
                 icon::paint(&child, symbol, tint, rule.rect.center(), 16. * z);
                 rule.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        rule.enabled(),
-                        "Условие ответа",
-                    )
+                    egui::WidgetInfo::labeled(egui::Role::Button, rule.enabled(), "Условие ответа")
                 });
                 if condition::tooltip(rule, &row.choice.condition, self.assets.catalog).clicked() {
                     self.actions
@@ -871,11 +861,7 @@ impl Controls<'_, '_> {
         );
         widgets::plate(ui, &r, 7. * z, false);
         r.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                r.enabled(),
-                "Добавить вариант ответа",
-            )
+            egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), "Добавить вариант ответа")
         });
         widgets::label(
             ui,

@@ -23,7 +23,7 @@ pub(super) fn show(ctx: &Context, tab: &mut StoryTab, mut session: Session) -> b
     let margin = if tight { 10 } else { 20 };
     let outer = (screen - Vec2::splat(if tight { 16. } else { 44. })).min(vec2(1100., 850.));
     let inner = (outer - Vec2::splat(2. + 2. * f32::from(margin))).max(vec2(180., 100.));
-    let id = Id::new(("dialogue-text", tab.id, session.node));
+    let id = Id::unique(("dialogue-text", tab.id, session.node));
     let picking = session.color.is_some();
     let confirming = session.confirm;
     let modal = egui::Modal::new(id)
@@ -98,7 +98,7 @@ fn tool(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> Response {
         theme::DISABLED_TEXT
     };
     widgets::label(ui, r.center(), Align2::CENTER_CENTER, label, 12., color);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     response
 }
 
@@ -189,7 +189,7 @@ fn editor(ui: &mut Ui, s: &mut Session, card: Rect) -> ResultAction {
         s.find_open = true;
         s.preview = false;
     }
-    let text_id = ui.id().with("rich-text");
+    let text_id = ui.scope_id().with("rich-text");
     let shortcuts = !ui.ctx().text_edit_focused() || ui.memory(|m| m.has_focus(text_id));
     if tools::header(ui, s, now, &mut find, shortcuts) {
         action = ResultAction::Close;
@@ -301,8 +301,8 @@ fn search(ui: &mut Ui, s: &mut Session, now: f64, focus: bool) {
     } else {
         ((ui.available_width() - 456.) * 0.5).min(295.)
     };
-    let query = ui.id().with("query");
-    let replace = ui.id().with("replacement");
+    let query = ui.scope_id().with("query");
+    let replace = ui.scope_id().with("replacement");
     let enter_find = ui.memory(|m| m.has_focus(query)) && key(ui, Modifiers::NONE, Key::Enter);
     let enter_replace = ui.memory(|m| m.has_focus(replace)) && key(ui, Modifiers::NONE, Key::Enter);
     let mut count = 0;
@@ -414,7 +414,7 @@ fn body(ui: &mut Ui, s: &mut Session, now: f64, id: Id) {
         .layouter(&mut layout)
         .id(id)
         .frame(Frame::NONE)
-        .horizontal_align(align)
+        .align(Align2([align, Align::Min]))
         .min_size(vec2(ui.available_width(), ui.available_height().max(20.)))
         .desired_rows(1)
         .desired_width(f32::INFINITY)
@@ -452,7 +452,7 @@ fn body(ui: &mut Ui, s: &mut Session, now: f64, id: Id) {
                 .nth(at)
                 .map_or(next.text.len(), |(i, _)| i)
         };
-        next.selection = byte(chars.start)..byte(chars.end);
+        next.selection = byte(chars.start.0)..byte(chars.end.0);
     }
     if !next.selection.is_empty()
         && let Some(original) = unselected

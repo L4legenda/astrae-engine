@@ -30,6 +30,8 @@ pub(super) struct Display {
     pub(super) chrome_input: ChromeInput,
     pub(super) placement: Placement,
     pub(super) scene_input: SceneInput,
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(super) tablet: super::tablet::Tablet,
     ui: egui_wgpu::Renderer,
     capture: Option<CaptureTarget>,
     pending_capture: Option<PendingCapture>,
@@ -96,7 +98,8 @@ impl Display {
         if manager {
             effects::install_manager_ambience(&mut ui, &gpu.device, config.format);
         } else {
-            effects::narrative::install(&mut ui, &gpu.device, config.format);
+            effects::photo::install(&mut ui, &gpu.device, config.format);
+            effects::ui_material::install(&mut ui, &gpu.device, config.format);
             effects::install_handles(&mut ui, &gpu.device, config.format);
         }
         let preview = Preview::new(gpu, &mut ui);
@@ -109,6 +112,8 @@ impl Display {
             chrome_input: ChromeInput::default(),
             placement: Placement::default(),
             scene_input: SceneInput::default(),
+            #[cfg(any(windows, target_os = "macos"))]
+            tablet: Default::default(),
             ui,
             capture: None,
             pending_capture: None,
@@ -138,6 +143,7 @@ impl Display {
             return Ok(());
         }
         let mut sample = self.start_profile(editor.browser.visible);
+        editor.poll_images(&self.context);
         editor.poll_trash_update(&self.context);
         if let Some((id, snapshot)) = self.captured.take() {
             measure(
@@ -167,6 +173,13 @@ impl Display {
             self.preview
                 .init_camera_image(&self.surface.gpu, &mut self.ui);
         }
+        #[cfg(windows)]
+        self.tablet.collect(
+            &self.window,
+            self.context.pixels_per_point(),
+            self.input.egui_input_mut(),
+            editor.images.current().is_some_and(|t| t.editing),
+        );
         let raw = self.input.take_egui_input(&self.window);
         let output = measure(
             &mut sample,
@@ -186,6 +199,7 @@ impl Display {
         );
         self.scene_input.end_frame();
         if editor.exit {
+            output.drop_without_applying_deltas();
             return Ok(());
         }
         let view = shell.render_view(editor, view);
@@ -197,11 +211,14 @@ impl Display {
                 view.rect,
                 output.pixels_per_point,
             );
-            measure(
+            if let Err(error) = measure(
                 &mut sample,
                 |s| &mut s.scene_sync,
                 || self.sync_preview(editor),
-            )?;
+            ) {
+                output.drop_without_applying_deltas();
+                return Err(error);
+            }
         }
         let capture = if self.pending_capture.is_none() && self.captured.is_none() {
             editor.browser_capture_request()
@@ -280,6 +297,18 @@ impl Display {
         {
             output.platform_output.cursor_icon = cursor;
         }
+        if let Some(root) = output.viewport_output.get(&egui::ViewportId::ROOT) {
+            for command in &root.commands {
+                if let egui::ViewportCommand::CursorPosition(pos) = command {
+                    let _ = self
+                        .window
+                        .set_cursor_position(winit::dpi::PhysicalPosition::new(
+                            (pos.x * pixels_per_point) as f64,
+                            (pos.y * pixels_per_point) as f64,
+                        ));
+                }
+            }
+        }
         // Toolbar paste follows the same platform input path as Ctrl+V.
         if output
             .viewport_output
@@ -307,14 +336,8 @@ impl Display {
                     .tessellate(output.shapes, output.pixels_per_point)
             },
         );
-        for (id, delta) in &output.textures_delta.set {
-            self.ui.update_texture(
-                &self.surface.gpu.device,
-                &self.surface.gpu.queue,
-                *id,
-                delta,
-            );
-        }
+        let retired =
+            effects::upload_textures(&mut self.ui, &self.surface.gpu, output.textures_delta);
         let mut slot = None;
         let mut frame_presented = false;
         if let Some(frame) = measure(&mut sample, |s| &mut s.acquire, || self.surface.acquire())? {
@@ -458,7 +481,7 @@ impl Display {
                 .queue
                 .submit(command_buffers.into_iter().chain([encoder.finish()]));
             self.window.pre_present_notify();
-            frame.texture.present();
+            self.surface.gpu.queue.present(frame.texture);
             frame_presented = true;
             if let Some(sample) = &mut sample {
                 sample.presented = true;
@@ -470,12 +493,14 @@ impl Display {
                 self.pending_capture = Some(readback.map());
             }
         }
-        if !frame_presented {
+        if self.surface.occluded() {
+            self.repaint.surface_hidden(std::time::Instant::now());
+        } else if !frame_presented {
             self.context
                 .request_repaint_after(std::time::Duration::from_millis(33));
         }
-        for id in &output.textures_delta.free {
-            self.ui.free_texture(id);
+        for id in retired {
+            self.ui.free_texture(&id);
         }
         if let Some((profiler, sample)) = self.profiler.as_mut().zip(sample) {
             profiler.finish(slot, sample)?;

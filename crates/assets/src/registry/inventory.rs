@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use super::scanner::Changes;
 use super::supported;
-use crate::files::{is_ignored, portable_asset_path, relevant};
+use crate::files::{is_ignored, is_image, portable_asset_path, relevant};
+use crate::images;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Stamp {
@@ -132,6 +133,18 @@ pub(super) fn inventory(
             {
                 continue;
             }
+            // An external tool can remove or restore just the source image.
+            // Its sidecar then becomes or ceases to be an independent asset,
+            // even if the watcher reported no changes to the document itself.
+            if is_image(rel) && !images::is_document(rel) {
+                let doc = images::companion(rel);
+                if !paths.contains(&doc) {
+                    found.remove(&format!("{name}.pastrae"));
+                    if !root.join(rel).is_file() {
+                        pending.push(doc);
+                    }
+                }
+            }
             pending.push(rel.clone());
         }
     } else {
@@ -165,7 +178,7 @@ pub(super) fn inventory(
         let Some(name) = portable_asset_path(&rel) else {
             continue;
         };
-        if !m.is_file() || !supported(&name) {
+        if !m.is_file() || !supported(&name) || images::is_companion(root, &rel) {
             continue;
         }
         let stamp_before = stamp(&abs, &m)?;

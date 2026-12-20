@@ -50,6 +50,47 @@ pub(super) fn shortcuts(
     {
         editor.browser.visible = false;
     }
+    if let Some(id) = editor.images.active {
+        let command = |key| {
+            ctx.input_mut(|i| {
+                i.consume_key(Modifiers::COMMAND, key) || i.consume_key(Modifiers::CTRL, key)
+            })
+        };
+        if !egui::Popup::is_any_open(ctx) && !ctx.text_edit_focused() {
+            if clicked(Key::F5) {
+                let result = editor.toggle_play();
+                editor.report(result);
+                return;
+            }
+            if command(Key::W) {
+                editor.close_image(id);
+                return;
+            }
+            if command(Key::S) {
+                let result = editor.save_image(id, None);
+                editor.report(result);
+                return;
+            }
+            if command(Key::O) {
+                editor.browser.visible = true;
+                return;
+            }
+            if command(Key::Space) {
+                editor.browser.visible = !editor.browser.visible;
+                return;
+            }
+            if !editor.browser.visible && editor.images.current().is_some_and(|t| !t.editing) {
+                if clicked(Key::ArrowLeft) {
+                    editor.step_image(false);
+                } else if clicked(Key::ArrowRight) {
+                    editor.step_image(true);
+                }
+            }
+        }
+        if !editor.browser.visible {
+            return;
+        }
+    }
     if let Some(id) = editor.stories.active {
         if ctrl(Key::S) {
             let result = editor.save_story(id);

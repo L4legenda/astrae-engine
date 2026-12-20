@@ -18,11 +18,19 @@ impl Revision {
         Self::Content(content_digest(bytes))
     }
     pub fn read(path: &Path) -> io::Result<Self> {
-        match read_limited(path, 512 * 1024 * 1024) {
-            Ok(bytes) => Ok(Self::of(&bytes)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::Missing),
-            Err(error) => Err(error),
+        let file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::Missing),
+            Err(error) => return Err(error),
+        };
+        // Layered animation files can exceed the scene reader's allocation
+        // limit. A version check needs only a streaming digest.
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Expected a regular file"));
         }
+        let mut hash = blake3::Hasher::new();
+        hash.update_reader(file)?;
+        Ok(Self::Content(*hash.finalize().as_bytes()))
     }
 }
 
@@ -82,7 +90,7 @@ fn acquire_lock(path: &Path, parent: &Path) -> io::Result<fs::File> {
 
 fn staged_write(
     path: &Path,
-    bytes: &[u8],
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
     verify: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let parent = parent_of(path);
@@ -91,7 +99,7 @@ fn staged_write(
         .write(true)
         .create_new(true)
         .open(&stage.0)?;
-    file.write_all(bytes)?;
+    write(&mut file)?;
     if let Ok(metadata) = fs::metadata(path) {
         if metadata.permissions().readonly() {
             return Err(io::Error::new(
@@ -120,21 +128,33 @@ pub fn atomic_write(path: &Path, bytes: &[u8], expected: Revision) -> io::Result
     if Revision::read(path)? != expected {
         return Err(changed());
     }
-    staged_write(path, bytes, || {
-        if Revision::read(path)? != expected {
-            return Err(changed());
-        }
-        Ok(())
-    })?;
+    staged_write(
+        path,
+        |file| file.write_all(bytes),
+        || {
+            if Revision::read(path)? != expected {
+                return Err(changed());
+            }
+            Ok(())
+        },
+    )?;
     Ok(Revision::of(bytes))
 }
 
 /// Atomically replace a file without a revision precondition. Used for editor
 /// metadata and auxiliary files that keep their own consistency rules.
 pub fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = parent_of(path);
-    fs::create_dir_all(parent)?;
-    staged_write(path, bytes, || Ok(()))
+    atomic_replace_with(path, |file| file.write_all(bytes))
+}
+
+/// Stream a derived file into a temporary sibling. Publish it only after the
+/// producer has succeeded and the file has been flushed to disk.
+pub fn atomic_replace_with(
+    path: &Path,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    fs::create_dir_all(parent_of(path))?;
+    staged_write(path, write, || Ok(()))
 }
 
 /// Atomically create a new file, failing if the destination already exists.

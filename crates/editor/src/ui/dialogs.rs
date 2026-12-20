@@ -18,6 +18,7 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor) {
         return;
     };
     let keep = match &mut dialog {
+        Dialog::Image(spec) => Some(image_dialog(ctx, editor, spec)),
         Dialog::Folder { name, focus, error } => {
             Some(folder_dialog(ctx, editor, name, focus, error))
         }
@@ -42,22 +43,28 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor) {
         return;
     }
     let title = match dialog {
-        Dialog::Save { .. } | Dialog::ConfirmClose { .. } | Dialog::Folder { .. } => unreachable!(),
+        Dialog::Save { .. }
+        | Dialog::ConfirmClose { .. }
+        | Dialog::Folder { .. }
+        | Dialog::Image(_) => unreachable!(),
         Dialog::Move { .. } => "Переименование / перенос",
         Dialog::DeleteFile(_) => "Удалить файл",
         Dialog::Import(_) => "Импорт из Bevy",
-        Dialog::Report(_) => "Результат импорта",
+        Dialog::Report(_) => "Отчёт",
         Dialog::Rename { .. } => "Переименовать объект",
     };
     let mut keep = true;
-    let modal = Modal::new(egui::Id::new("editor_dialog"), 396.)
+    let modal = Modal::new(egui::Id::unique("editor_dialog"), 396.)
         .margin(12)
         .spacing(12.)
         .show(ctx, |ui| {
             ui.label(RichText::new(title).size(21.));
             let mut result = Ok(());
             match &mut dialog {
-                Dialog::Save { .. } | Dialog::ConfirmClose { .. } | Dialog::Folder { .. } => {
+                Dialog::Save { .. }
+                | Dialog::ConfirmClose { .. }
+                | Dialog::Folder { .. }
+                | Dialog::Image(_) => {
                     unreachable!()
                 }
                 Dialog::Move { old, path } => {
@@ -139,7 +146,7 @@ fn scene_modal<R>(
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::ModalResponse<R> {
     let content_width = ((ctx.content_rect().width() * 0.9).min(480.) - 48.).max(0.);
-    Modal::new(egui::Id::new(key), content_width)
+    Modal::new(egui::Id::unique(key), content_width)
         .spacing(16.)
         .show(ctx, contents)
 }
@@ -154,6 +161,7 @@ fn close_dialog(
     let Some(name) = editor
         .tab_index(request.tab())
         .map(|i| editor.tabs[i].document.name.as_str())
+        .or_else(|| editor.images.get(request.tab())?.path.file_name()?.to_str())
         .or_else(|| {
             editor
                 .stories
@@ -229,7 +237,7 @@ fn save_dialog(
                 .color(MUTED),
         );
         let mut field = TextInput::new(path, "")
-            .id(egui::Id::new("save_scene_path_field"))
+            .id(egui::Id::unique("save_scene_path_field"))
             .show(ui);
         let response = (*field.response).clone().labelled_by(caption.id);
         if *focus && !ui.is_sizing_pass() {
@@ -278,7 +286,7 @@ fn folder_dialog(
     focus: &mut bool,
     error: &mut Option<String>,
 ) -> bool {
-    let id = egui::Id::new("create_folder");
+    let id = egui::Id::unique("create_folder");
     let width = (ctx.content_rect().width() * 0.9).min(440.);
     let modal = Modal::new(id, (width - 46.).max(0.))
         .margin(22)
@@ -338,6 +346,56 @@ fn folder_dialog(
                     .ctx
                     .memory_mut(|memory| memory.request_focus(id.with("name")));
             }
+        }
+    }
+    true
+}
+
+fn image_dialog(
+    ctx: &egui::Context,
+    editor: &mut Editor,
+    spec: &mut crate::editor::images::NewImage,
+) -> bool {
+    let modal = scene_modal(ctx, "new_image", |ui| {
+        ui.label(RichText::new("Новое изображение").size(21.));
+        ui.label(RichText::new(crate::browser_ui::asset_location(&spec.folder)).color(MUTED));
+        let mut name = TextInput::new(&mut spec.name, "Название").show(ui);
+        if spec.focus && !ui.is_sizing_pass() {
+            focus::select_all(ctx, &mut name, spec.name.chars().count());
+            spec.focus = false;
+            ctx.request_repaint();
+        }
+        ui.horizontal(|ui| {
+            ui.label("Ширина");
+            ui.add(
+                egui::DragValue::new(&mut spec.width)
+                    .range(1..=8192)
+                    .suffix(" px"),
+            );
+            ui.label("Высота");
+            ui.add(
+                egui::DragValue::new(&mut spec.height)
+                    .range(1..=8192)
+                    .suffix(" px"),
+            );
+        });
+        if let Some(error) = &spec.error {
+            ui.colored_label(ERROR, error);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let create = ui.add(Button::dialog("Создать", true)).clicked();
+            let cancel = ui.add(Button::dialog("Отмена", false)).clicked();
+            (create, cancel)
+        })
+        .inner
+    });
+    if modal.inner.1 || modal.should_close() {
+        return false;
+    }
+    if modal.inner.0 || ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        match editor.create_picture(spec) {
+            Ok(()) => return false,
+            Err(e) => spec.error = Some(format!("{e:#}")),
         }
     }
     true

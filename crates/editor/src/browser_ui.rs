@@ -236,6 +236,9 @@ enum Action {
     Expand(PathBuf),
     Choose(PathBuf),
     Open(PathBuf),
+    EditPicture(PathBuf),
+    NewPicture(PathBuf),
+    Build,
     Drag(PathBuf),
     Move(PathBuf),
     DropIn(PathBuf, PathBuf),
@@ -264,8 +267,18 @@ impl Action {
                 }
             }
             Self::Choose(path) => editor.browser.selected = Some(path),
+            Self::NewPicture(folder) => editor.new_picture(folder),
+            Self::Build => {
+                let result = editor.build_images(None);
+                editor.report(result);
+            }
+            Self::EditPicture(path) => {
+                let result = editor.open_image(path, true);
+                editor.report(result);
+            }
             Self::Open(path) => {
                 if astrae_assets::files::is_scene_path(&path)
+                    || astrae_assets::files::is_image(&path)
                     || astrae_assets::files::is_narrative(&path)
                 {
                     let result = editor.open(path);
@@ -309,6 +322,11 @@ impl Action {
 }
 
 fn folder_drop(response: &egui::Response, folder: &Path, action: &mut Option<Action>) -> bool {
+    if response.contains_pointer() {
+        response
+            .ctx
+            .data_mut(|d| d.insert_temp(egui::Id::unique("import-folder"), folder.to_owned()));
+    }
     let accepts = |path: &Path| !folder.starts_with(path) && path.parent() != Some(folder);
     let hovered = response
         .dnd_hover_payload::<PathBuf>()
@@ -342,7 +360,8 @@ mod drag_tests {
                     modifiers: egui::Modifiers::NONE,
                 },
             ];
-            let _ = ctx.run_ui(
+            crate::checks::ui_frame(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 240.))),
                     events,
@@ -351,7 +370,7 @@ mod drag_tests {
                 |ui| {
                     let response = ui.interact(
                         Rect::from_min_size(egui::Pos2::ZERO, vec2(112., 48.)),
-                        ui.id().with("folder"),
+                        ui.scope_id().with("folder"),
                         Sense::click(),
                     );
                     folder_drop(&response, Path::new("Archive"), action);
@@ -375,6 +394,11 @@ mod drag_tests {
 }
 
 impl Drawer {
+    #[cfg(test)]
+    pub(crate) fn preview_finished(&self, path: &Path) -> bool {
+        self.thumbnails.dimensions(path).is_some() || self.thumbnails.failed(path)
+    }
+
     pub fn suspend_thumbnails(&mut self) {
         self.thumbnails.suspend();
     }
@@ -388,6 +412,8 @@ impl Drawer {
         editor.browser.hovered_inside = ui
             .input(|input| input.pointer.hover_pos())
             .is_some_and(|point| rect.contains(point));
+        ui.ctx()
+            .data_mut(|d| d.remove::<PathBuf>(egui::Id::unique("import-folder")));
         let now = ui.input(|input| input.time);
         let overlays = editor.deletion.overlays(now);
         let hidden_path = editor.deletion.hidden_path().map(ToOwned::to_owned);
@@ -459,7 +485,7 @@ impl Drawer {
             filter,
             &mut editor.browser.query,
             "Поиск файлов и папок…",
-            ui.id().with("asset_search"),
+            ui.scope_id().with("asset_search"),
             SearchStyle::Compact,
         );
 
@@ -528,7 +554,11 @@ impl Drawer {
                 Layout::top_down(Align::Min),
             );
             grid.spacing_mut().item_spacing = Vec2::splat(GAP);
-            let background = grid.interact(grid_rect, grid.id().with("empty_area"), Sense::click());
+            let background = grid.interact(
+                grid_rect,
+                grid.scope_id().with("empty_area"),
+                Sense::click(),
+            );
             menu(&background, &path, None, &mut action);
             let columns = ((grid_rect.width() + GAP) / (CARD + GAP)).floor().max(1.) as usize;
             egui::ScrollArea::vertical()
@@ -608,7 +638,7 @@ impl Drawer {
                     .find(|entry| &entry.path == selected)
             });
             let info = detail.map_or_else(
-                || "Перетащите модель в сцену · ПКМ — создать папку".to_owned(),
+                || "Перетащите модели и изображения сюда · ПКМ — создать папку".to_owned(),
                 |entry| {
                     format!(
                         "{}    {}",
@@ -637,6 +667,22 @@ impl Drawer {
             ));
             bar.add_space(6.);
             bar.add(egui::Label::new(RichText::new(info).size(11.).color(MUTED)).truncate());
+        }
+        if editor.browser.hovered_inside {
+            let files = ui.input(|i| {
+                i.raw
+                    .dropped_files
+                    .iter()
+                    .map(|f| f.path().to_owned())
+                    .collect::<Vec<_>>()
+            });
+            if !files.is_empty() {
+                let folder = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<PathBuf>(egui::Id::unique("import-folder")))
+                    .unwrap_or_else(|| editor.browser.folder.clone());
+                editor.import_pictures(folder, files);
+            }
         }
         editor.note_browser_card_rects(&tracked_rects);
         editor.browser.hovered = hovered_path;
@@ -668,6 +714,7 @@ fn menu(
         menu::header(ui, &heading);
         if let Some((path, directory)) = entry {
             if (directory
+                || astrae_assets::files::is_image(path)
                 || astrae_assets::files::is_narrative(path)
                 || astrae_assets::files::is_scene_path(path)
                 || astrae_assets::files::is_model(path))
@@ -678,6 +725,12 @@ fn menu(
                 } else {
                     Action::Open(path.to_owned())
                 });
+            }
+            if !directory
+                && crate::editor::images::editable(path)
+                && menu::item(ui, Icon::Pencil, "Редактировать изображение", "")
+            {
+                *action = Some(Action::EditPicture(path.into()));
             }
             if menu::item(ui, Icon::Pencil, "Переименовать / переместить…", "")
             {
@@ -697,6 +750,14 @@ fn menu(
         }
         if menu::item(ui, Icon::Layer, "Создать сцену", "") {
             *action = Some(Action::NewScene);
+        }
+        if menu::item(ui, Icon::Picture, "Создать изображение…", "") {
+            *action = Some(Action::NewPicture(
+                entry.filter(|e| e.1).map_or(folder, |e| e.0).into(),
+            ));
+        }
+        if menu::item(ui, Icon::Box, "Собрать ресурсы", "") {
+            *action = Some(Action::Build);
         }
         if menu::item(ui, Icon::Dialogue, "Создать диалог", "") {
             *action = Some(Action::NewStory(false));
@@ -719,7 +780,7 @@ fn stem(path: &Path) -> std::borrow::Cow<'_, str> {
     path.file_stem().unwrap_or_default().to_string_lossy()
 }
 
-fn file_size(bytes: u64) -> String {
+pub(crate) fn file_size(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} Б")
     } else if bytes < 1024 * 1024 {
@@ -727,4 +788,16 @@ fn file_size(bytes: u64) -> String {
     } else {
         format!("{:.1} МБ", bytes as f64 / (1024. * 1024.))
     }
+}
+
+pub(crate) fn images_in_view(browser: &Browser) -> Vec<PathBuf> {
+    let mut listing = Listing::default();
+    listing.update(browser);
+    listing
+        .entries
+        .into_iter()
+        .map(|i| &browser.entries[i])
+        .filter(|entry| !entry.directory && astrae_assets::files::is_image(&entry.path))
+        .map(|entry| entry.path.clone())
+        .collect()
 }

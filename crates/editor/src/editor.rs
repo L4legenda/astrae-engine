@@ -1,5 +1,6 @@
 mod browser;
 pub(crate) mod deletion;
+pub mod images;
 mod lifecycle;
 pub mod narrative;
 mod player;
@@ -75,6 +76,7 @@ pub enum Dialog {
         path: String,
     },
     DeleteFile(PathBuf),
+    Image(images::NewImage),
     Import(String),
     Report(Vec<String>),
 }
@@ -85,6 +87,7 @@ pub struct Editor {
     manifest_path: PathBuf,
     pub tabs: Vec<Tab>,
     pub stories: narrative::Workspace,
+    pub images: images::Workspace,
     pub active: usize,
     model_return: Option<usize>,
     next_tab: u64,
@@ -155,6 +158,7 @@ impl Editor {
             manifest_path: project.manifest_path.clone(),
             tabs: Vec::new(),
             stories: Default::default(),
+            images: Default::default(),
             active: 0,
             model_return: None,
             next_tab: 0,
@@ -180,7 +184,7 @@ impl Editor {
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {
-        if self.stories.active.is_some() {
+        if self.stories.active.is_some() || self.images.active.is_some() {
             return None;
         }
         self.tabs.get(self.active)
@@ -195,6 +199,7 @@ impl Editor {
             self.model_return = Some(self.active);
         }
         self.stories.active = None;
+        self.images.active = None;
         self.active = index;
     }
 
@@ -231,6 +236,7 @@ impl Editor {
     }
     fn push(&mut self, document: Document, path: Option<PathBuf>, revision: Option<Revision>) {
         self.stories.active = None;
+        self.images.active = None;
         self.active = self.tabs.len();
         self.tabs
             .push(Tab::new(self.next_tab, document, path, revision));
@@ -238,6 +244,9 @@ impl Editor {
     }
 
     pub fn open(&mut self, path: PathBuf) -> Result<()> {
+        if project_files::is_image(&path) {
+            return self.open_image(path, false);
+        }
         if project_files::is_narrative(&path) {
             return self.open_story(path);
         }
@@ -384,6 +393,9 @@ impl Editor {
     }
 
     pub fn save_before_close(&mut self, request: CloseRequest) -> Result<()> {
+        if self.images.get(request.tab()).is_some() {
+            return self.save_image(request.tab(), Some(request));
+        }
         if self.stories.get(request.tab()).is_some() {
             self.save_story(request.tab())?;
             self.continue_close(request);
@@ -546,7 +558,14 @@ impl Editor {
                 tab.path.display()
             );
         }
+        ensure!(
+            !self.images.reading_or_saving(old),
+            "Дождитесь завершения операции с изображением"
+        );
         lock.execute(old, new)?;
+        for tab in &mut self.images.tabs {
+            tab.path = files::mapped(&tab.path, old, new);
+        }
         self.stories.remap(&self.root, old, new);
         let scan = scan_transfer(&mut self.scanner.lock().unwrap(), old, new);
         for tab in &mut self.tabs {
@@ -587,6 +606,10 @@ impl Editor {
         ensure!(absolute.is_file(), "Выберите файл для удаления");
         let index = registry::index(&self.root)?;
         let mut references = Vec::new();
+        ensure!(
+            !self.images.tabs.iter().any(|t| t.path == path),
+            "Изображение открыто в редакторе"
+        );
         for tab in &self.stories.tabs {
             if tab.path == path || tab.content.clone().remap(path, path) {
                 references.push(format!("открытая вкладка «{}»", tab.content.title()));
@@ -609,7 +632,11 @@ impl Editor {
             "Файл используется: {}",
             references.join(", ")
         );
-        std::fs::remove_file(&absolute)?;
+        if project_files::is_image(path) {
+            files::trash::remove(&self.root, path)?;
+        } else {
+            std::fs::remove_file(&absolute)?;
+        }
         if self.browser.selected.as_deref() == Some(path) {
             self.browser.selected = None;
         }
@@ -675,27 +702,86 @@ impl Editor {
 
     pub fn playing(&self) -> bool {
         self.play.is_some()
+            || self
+                .images
+                .cooking
+                .as_ref()
+                .is_some_and(|(_, id)| id.is_some())
     }
 
     pub fn toggle_play(&mut self) -> Result<()> {
-        if self.play.take().is_none() {
-            let process = {
-                let tab = self.active_scene().context("Сцена не открыта")?;
-                let scene = self.play_scene_path(tab);
-                let player = match &self.player {
-                    Some(player) => player.clone(),
-                    None => {
-                        let player = crate::launch::default_player()?;
-                        match Manifest::read(&self.manifest_path)?.game {
-                            Some(id) => astrae_assets::project::game_player(&player, &id)?,
-                            None => player,
-                        }
-                    }
-                };
-                PreviewProcess::start(&player, &self.root, &tab.document, scene.as_deref())?
-            };
-            self.play = Some(process);
+        if self.play.take().is_some() {
+            return Ok(());
         }
+        if let Some((_, id)) = &mut self.images.cooking {
+            if id.take().is_some() {
+                self.status = "Запуск отменён".into();
+                return Ok(());
+            }
+            anyhow::bail!("Дождитесь сборки ресурсов");
+        }
+        let id = self
+            .active_scene()
+            .or_else(|| {
+                self.images.active?;
+                self.tabs
+                    .get(self.active)
+                    .filter(|t| !t.is_model)
+                    .or_else(|| self.tabs.get(self.model_return?).filter(|t| !t.is_model))
+            })
+            .context("Сцена не открыта")?
+            .id;
+        self.build_images(Some(id))
+    }
+
+    pub fn build_images(&mut self, run: Option<u64>) -> Result<()> {
+        ensure!(self.images.cooking.is_none(), "Сборка уже выполняется");
+        ensure!(
+            !self
+                .images
+                .tabs
+                .iter()
+                .any(|tab| tab.saving() || tab.dirty()),
+            "Сохраните изменённые изображения перед сборкой"
+        );
+        let root = self.root.clone();
+        let cook = move || {
+            let _lock = transfer::Lock::idle(&root)?;
+            astrae_assets::images::cook_assets(&root)
+        };
+        if let Some(ctx) = &self.images.wake {
+            self.images.cooking = Some((images::Task::spawn(Some(ctx), cook), run));
+            self.status = "Сборка ресурсов…".into();
+        } else {
+            cook()?;
+            if let Some(id) = run {
+                self.start_player(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn start_player(&mut self, id: u64) -> Result<()> {
+        let process = {
+            let tab = self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == id && !tab.is_model)
+                .context("Сцена закрыта")?;
+            let scene = self.play_scene_path(tab);
+            let player = match &self.player {
+                Some(player) => player.clone(),
+                None => {
+                    let player = crate::launch::default_player()?;
+                    match Manifest::read(&self.manifest_path)?.game {
+                        Some(id) => astrae_assets::project::game_player(&player, &id)?,
+                        None => player,
+                    }
+                }
+            };
+            PreviewProcess::start(&player, &self.root, &tab.document, scene.as_deref())?
+        };
+        self.play = Some(process);
         Ok(())
     }
 

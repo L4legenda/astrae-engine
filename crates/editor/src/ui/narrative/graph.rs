@@ -280,7 +280,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         .input(|i| i.pointer.hover_pos())
         .filter(|_| ui.is_enabled() && ui.rect_contains_pointer(rect));
     let mut actions = Vec::new();
-    let key = ui.id().with(("graph-motion", tab.id));
+    let key = ui.scope_id().with(("graph-motion", tab.id));
     let mut motion =
         ui.data_mut(|data| std::mem::take(data.get_temp_mut_or_default::<Motion>(key)));
     let pitch = motion.spacing(d);
@@ -408,7 +408,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
     }
     // A click latches the source and offers actions. A drag only shows the
     // moving wire, never a second trace through the destination's old links.
-    let base_id = ui.id();
+    let base_id = ui.scope_id();
     let dragged = ui.ctx().dragged_id().or_else(|| ui.ctx().drag_stopped_id());
     let is_drag = |(node, index)| {
         let source = base_id.with(("card", node)).with(("out", index));
@@ -425,7 +425,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         && let Some(focus) = ui.memory(|m| m.focused())
     {
         for node in &d.nodes {
-            let key = ui.id().with(("card", node.id));
+            let key = ui.scope_id().with(("card", node.id));
             if key.with("in") == focus {
                 trace.hovered = Some(Port::Input(node.id));
                 break;
@@ -493,7 +493,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         if !rect.intersects(card.rect.expand(18.)) {
             continue;
         }
-        let id = ui.id().with(("card", n.id));
+        let id = ui.scope_id().with(("card", n.id));
         let mut controls = cards::Controls {
             ui,
             id,
@@ -529,9 +529,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
                 dragging && trace.drop == Some(n.id),
             );
             let name = format!("Вход ноды #{}", n.id);
-            r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), &name)
-            });
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), &name));
             if r.on_hover_text(name).clicked()
                 && let Some((from, i)) = tab.link.take()
             {
@@ -570,7 +568,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
                 "Нажмите для выбора действия или потяните к входу ноды"
             };
             r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), description)
+                egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), description)
             });
             r.on_hover_cursor(egui::CursorIcon::Crosshair)
                 .on_hover_text(description);
@@ -683,7 +681,7 @@ fn hint(
     );
     let _shield = ui.interact(
         area,
-        ui.id().with("hint-background"),
+        ui.scope_id().with("hint-background"),
         Sense::CLICK | Sense::DRAG,
     );
     widgets::gradient(ui, area, 10., theme::CHROME_STOPS);
@@ -700,7 +698,7 @@ fn hint(
     );
     let cancel = ui.interact(
         top.with_min_x(top.right() - 30.),
-        ui.id().with("hint-close"),
+        ui.scope_id().with("hint-close"),
         Sense::click(),
     );
     widgets::glyph(ui, &cancel, Icon::Close, "Отмена · Esc", false, 1.);

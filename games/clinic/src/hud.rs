@@ -162,7 +162,7 @@ impl HudState {
             Rect::from_min_size(point(x, y), Vec2::new(w * scale, h * scale))
         };
         // Keep the full-screen HUD below interactive dialogue and report panels.
-        egui::Area::new(egui::Id::new("hud_overlay"))
+        egui::Area::new(egui::Id::unique("hud_overlay"))
             .order(egui::Order::Middle)
             .fixed_pos(Pos2::ZERO)
             .interactable(false)
@@ -295,7 +295,7 @@ pub fn travel_hint(ctx: &egui::Context, text: &str) {
     let screen = ctx.content_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
-        egui::Id::new("travel_hint"),
+        egui::Id::unique("travel_hint"),
     ));
     let scale = (screen.width() / 1920.0).min(screen.height() / 1080.0);
     if scale <= 0.0 {

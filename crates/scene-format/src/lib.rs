@@ -5,7 +5,9 @@ mod packed;
 mod resolve;
 mod source;
 mod validation;
-pub use files::{Revision, atomic_create, atomic_replace, atomic_write, read_limited};
+pub use files::{
+    Revision, atomic_create, atomic_replace, atomic_replace_with, atomic_write, read_limited,
+};
 pub use packed::{EntityView, PackedScene, ResourceView, compress, cook, decompress};
 pub use resolve::{
     Dependency, ResolveLimits, ResolvedScene, SceneLoader, resolve, resolve_with_limits,

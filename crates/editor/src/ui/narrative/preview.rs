@@ -182,7 +182,7 @@ pub(super) fn show(
             }
             widgets::divider(ui);
             let history = state.history();
-            let key = ui.id().with("preview-drawer");
+            let key = ui.scope_id().with("preview-drawer");
             let mut open = ui.data(|d| d.get_temp::<u8>(key)).unwrap_or_default();
             let mut restart = false;
             ui.horizontal_wrapped(|ui| {
@@ -317,7 +317,7 @@ fn test_values(
                                 );
                                 r.widget_info(|| {
                                     egui::WidgetInfo::selected(
-                                        egui::WidgetType::Checkbox,
+                                        egui::Role::CheckBox,
                                         r.enabled(),
                                         b,
                                         &var.name,
@@ -333,7 +333,7 @@ fn test_values(
                                 let rect = ui.allocate_space(vec2(116., 36.)).1;
                                 let field = widgets::field(
                                     ui,
-                                    ui.id().with("number"),
+                                    ui.scope_id().with("number"),
                                     rect,
                                     input,
                                     "0",
@@ -442,6 +442,6 @@ fn answer(ui: &mut Ui, number: Option<usize>, title: &str, tight: bool) -> bool 
         galley,
         TEXT,
     );
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), text));
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), text));
     r.clicked()
 }

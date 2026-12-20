@@ -1235,7 +1235,7 @@ impl Game {
                 // Paint the stopper ring without creating a pointer-catching UI area.
                 ctx.layer_painter(egui::LayerId::new(
                     egui::Order::Foreground,
-                    egui::Id::new("vial_stopper_guide"),
+                    egui::Id::unique("vial_stopper_guide"),
                 ))
                 .add(guide);
             }
@@ -1244,7 +1244,7 @@ impl Game {
             draw_ending(ctx, ending.elapsed);
         }
         if let Some(error) = &self.last_error {
-            egui::Area::new(egui::Id::new("game_error"))
+            egui::Area::new(egui::Id::unique("game_error"))
                 .order(egui::Order::Tooltip)
                 .anchor(egui::Align2::CENTER_BOTTOM, [0.0, -24.0])
                 .show(ctx, |ui| {
@@ -1615,7 +1615,7 @@ pub(crate) fn draw_loading(ctx: &egui::Context, percent: u8) {
     let screen = ctx.content_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::new("loading_screen"),
+        egui::Id::unique("loading_screen"),
     ));
     painter.rect_filled(screen, 0.0, egui::Color32::BLACK);
     painter.text(
@@ -1632,7 +1632,7 @@ fn draw_ending(ctx: &egui::Context, elapsed: f32) {
     let alpha = (elapsed / 3.0).clamp(0.0, 1.0);
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
-        egui::Id::new("chapter_ending"),
+        egui::Id::unique("chapter_ending"),
     ));
     painter.rect_filled(
         screen,
@@ -2757,9 +2757,10 @@ mod tests {
                 events: vec![egui::Event::PointerMoved(pos)],
                 ..Default::default()
             };
-            let output = context.run_ui(raw, |ui| {
+            let mut output = context.run_ui(raw, |ui| {
                 game.ui(ui.ctx(), &mut UiActions::default(), &mut Vec::new());
             });
+            output.textures_delta.clear();
             assert!(
                 output.shapes.iter().any(|s| s.shape == guide),
                 "missing vial ring"

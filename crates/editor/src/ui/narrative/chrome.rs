@@ -256,9 +256,7 @@ pub(super) fn footer(
         12.,
         ink,
     );
-    status.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, status.enabled(), &note)
-    });
+    status.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, status.enabled(), &note));
     let tooltip = if issues.is_empty() {
         "Найти ноду в графе · Ctrl+F".to_owned()
     } else {

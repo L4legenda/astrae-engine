@@ -90,11 +90,7 @@ pub fn paint_delete_blocked(ui: &Ui, rect: Rect, age: f32, opacity: f32) {
     let painter = ui.painter_at(rect);
     painter.add(Callback::new_paint_callback(
         rect,
-        Blocked {
-            rect,
-            age,
-            opacity,
-        },
+        Blocked { rect, age, opacity },
     ));
     let color = TEXT.gamma_multiply(opacity);
     painter.text(
@@ -104,12 +100,12 @@ pub fn paint_delete_blocked(ui: &Ui, rect: Rect, age: f32, opacity: f32) {
         FontId::proportional(13.),
         color,
     );
-    for (index, line) in ["Сначала закройте", "вкладку файла"].into_iter().enumerate() {
+    for (index, line) in ["Сначала закройте", "вкладку файла"]
+        .into_iter()
+        .enumerate()
+    {
         painter.text(
-            Pos2::new(
-                rect.center().x,
-                rect.center().y + 35. + index as f32 * 14.,
-            ),
+            Pos2::new(rect.center().x, rect.center().y + 35. + index as f32 * 14.),
             Align2::CENTER_CENTER,
             line,
             FontId::proportional(11.5),
@@ -210,14 +206,14 @@ impl CallbackTrait for BlackHole {
         let effect = resources
             .get_mut::<BlackHolePipeline>()
             .expect("installed black hole effect");
-        effect.entries.retain(|_, entry| {
-            self.frame.saturating_sub(entry.last_frame) <= 90
-        });
+        effect
+            .entries
+            .retain(|_, entry| self.frame.saturating_sub(entry.last_frame) <= 90);
         if !effect.entries.contains_key(&self.id) {
             let layout = effect.pipeline.get_bind_group_layout(0);
             let image = &self.snapshot;
-            let width = image.size[0].max(1) as u32;
-            let height = image.size[1].max(1) as u32;
+            let width = image.width().max(1) as u32;
+            let height = image.height().max(1) as u32;
             let format = if effect.srgb {
                 wgpu::TextureFormat::Rgba8UnormSrgb
             } else {

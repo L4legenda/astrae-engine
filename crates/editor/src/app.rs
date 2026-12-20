@@ -23,6 +23,8 @@ mod card_capture;
 mod display;
 mod profile;
 mod repaint;
+#[cfg(any(windows, target_os = "macos", test))]
+mod tablet;
 
 use profile::ProfileLog;
 
@@ -219,7 +221,18 @@ impl ApplicationHandler<Wake> for App {
             astrae_platform::window::round_corners(&display.window);
         }
         display.scene_input.event(&event);
+        #[cfg(target_os = "macos")]
+        let first = display.input.egui_input_mut().events.len();
         let response = display.input.on_window_event(&display.window, &event);
+        #[cfg(target_os = "macos")]
+        if matches!(mode, Mode::Workspace(workspace) if workspace.editor.images.current().is_some_and(|t| t.editing))
+        {
+            display
+                .tablet
+                .annotate(display.input.egui_input_mut(), first);
+        } else {
+            display.tablet.reset();
+        }
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
             display.window.request_redraw();
         }

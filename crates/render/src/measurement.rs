@@ -189,7 +189,7 @@ fn read_mapped<T>(gpu: &Gpu, buffer: &wgpu::Buffer, read: impl FnOnce(&[u8]) -> 
     });
     gpu.wait(None)?;
     receive.try_recv().context("missing buffer map result")??;
-    let data = slice.get_mapped_range();
+    let data = slice.get_mapped_range()?;
     let result = read(&data);
     drop(data);
     buffer.unmap();

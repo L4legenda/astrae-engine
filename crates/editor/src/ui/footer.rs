@@ -19,11 +19,11 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor) {
         pos2(rect.left(), rect.top() + 1.),
         vec2(230., rect.height() - 1.),
     );
-    let toggle = ui.interact(browser, ui.id().with("browser_toggle"), Sense::click())
+    let toggle = ui.interact(browser, ui.scope_id().with("browser_toggle"), Sense::click())
         .on_hover_text("Ctrl+Space · Открыть или свернуть ассеты проекта.\nВерхний край панели можно перетаскивать.");
     toggle.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::Button,
+            egui::Role::Button,
             true,
             editor.browser.visible,
             "Файловый менеджер · Ctrl+Space",
@@ -65,7 +65,7 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor) {
     );
     ui.interact(
         generation,
-        ui.id().with("generation_unavailable"),
+        ui.scope_id().with("generation_unavailable"),
         Sense::hover(),
     )
     .on_hover_text("3D-генерация пока недоступна в Astrae");
@@ -83,6 +83,7 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor) {
         .active_scene()
         .map(|t| t.dirty_for_display())
         .or_else(|| editor.stories.current().map(|t| t.dirty()))
+        .or_else(|| editor.images.current().map(|t| t.dirty()))
     {
         let (state, color) = if dirty {
             ("Изменено", AMBER)

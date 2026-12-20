@@ -381,7 +381,7 @@ fn section(
         .corner_radius(6.)
         .stroke(Stroke::new(1.0_f32, EDGE))
         .show(ui, |ui| {
-            let id = ui.id().with(name);
+            let id = ui.scope_id().with(name);
             let mut open = ui
                 .ctx()
                 .data(|data| data.get_temp::<bool>(id))

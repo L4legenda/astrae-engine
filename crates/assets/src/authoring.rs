@@ -423,7 +423,12 @@ impl Document {
         let mut objects = Vec::new();
         for node in &self.nodes {
             let (matrix, visible) = poses[&node.id];
-            if !visible {
+            if !visible
+                || node
+                    .mesh
+                    .as_deref()
+                    .is_some_and(crate::files::is_image_reference)
+            {
                 continue;
             }
             let Some(mesh) = node.load_mesh(root, assets)? else {

@@ -3,6 +3,7 @@
 //! Deleted files stay inside the project until the editor exits, so Ctrl+Z can
 //! restore them and a crash cannot silently destroy user data. The trash lives
 //! under the ignored `.astrae-engine` directory and is removed on normal exit.
+use astrae_assets::images::{companion, is_document};
 use std::{
     fs, io,
     path::{Component, Path, PathBuf},
@@ -142,6 +143,72 @@ fn trash_directory(root: &Path, create: bool) -> io::Result<PathBuf> {
     }
 }
 
+const PAIR: &str = ".astrae-engine/image-trash.json";
+
+/// A crash between the two renames must never leave an image separated
+/// from its layers. The payload is committed last and decides the outcome.
+pub(super) fn recover(root: &Path) -> io::Result<()> {
+    let marker = root.join(PAIR);
+    if !marker.try_exists()? {
+        return Ok(());
+    }
+    let (relative, slot): (PathBuf, String) =
+        serde_json::from_slice(&bevy_scene_format::read_limited(&marker, 64 << 10)?)?;
+    relative_file(&relative)?;
+    if !astrae_assets::files::is_image(&relative)
+        || is_document(&relative)
+        || slot.is_empty()
+        || !slot.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        return Err(invalid("Недопустимое имя в журнале корзины"));
+    }
+    let folder = checked_directory(root, relative.parent().unwrap_or(Path::new("")))?;
+    let image = folder.join(
+        relative
+            .file_name()
+            .ok_or_else(|| invalid("Нет имени изображения"))?,
+    );
+    let trash = trash_directory(root, false)?.join(slot);
+    if !trash.symlink_metadata()?.is_dir() {
+        return Err(invalid("Повреждена запись корзины"));
+    }
+    let (original, stored) = (companion(&image), trash.join("payload.pastrae"));
+    match (image.try_exists()?, trash.join("payload").try_exists()?) {
+        (true, false) => {
+            if !original.try_exists()? && stored.symlink_metadata()?.is_file() {
+                fs::rename(stored, &original)?;
+            }
+            if !original.symlink_metadata()?.is_file() {
+                return Err(invalid("Файл слоёв недоступен"));
+            }
+        }
+        (false, true) => {
+            if !stored.try_exists()? && original.symlink_metadata()?.is_file() {
+                fs::rename(original, &stored)?;
+            }
+            if !stored.symlink_metadata()?.is_file() {
+                return Err(invalid("Файл слоёв недоступен"));
+            }
+        }
+        _ => return Err(invalid("Конфликт путей в корзине")),
+    }
+    fs::remove_file(marker)
+}
+
+fn move_pair(root: &Path, relative: &Path, slot: &Path, from: &Path, to: &Path) -> io::Result<()> {
+    let pending = serde_json::to_vec(&(relative, slot.file_name().unwrap().to_string_lossy()))?;
+    bevy_scene_format::atomic_create(&root.join(PAIR), &pending)?;
+    let result = (|| {
+        if to.try_exists()? || companion(to).try_exists()? {
+            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+        }
+        fs::rename(companion(from), companion(to))?;
+        fs::rename(from, to)
+    })();
+    recover(root)?;
+    result
+}
+
 /// Move a file into the session trash. The original path is validated so the
 /// operation can never escape the asset root or follow a symlink.
 pub fn remove(root: &Path, relative: &Path) -> io::Result<TrashedFile> {
@@ -170,7 +237,15 @@ pub fn remove(root: &Path, relative: &Path) -> io::Result<TrashedFile> {
             slot.join("original-path.txt"),
             relative.to_string_lossy().as_bytes(),
         )?;
-        fs::rename(&source, &stored)?;
+        if astrae_assets::files::is_image(relative)
+            && !is_document(relative)
+            && companion(&source).try_exists()?
+        {
+            checked_file(&root, &companion(relative))?;
+            move_pair(&root, relative, &slot, &source, &stored)?;
+        } else {
+            fs::rename(&source, &stored)?;
+        }
         let stored = stored
             .strip_prefix(&root)
             .map_err(|_| invalid("Корзина должна находиться внутри проекта"))?
@@ -180,7 +255,11 @@ pub fn remove(root: &Path, relative: &Path) -> io::Result<TrashedFile> {
             stored,
         })
     })();
-    if result.is_err() {
+    if result.is_err()
+        && !root.join(PAIR).exists()
+        && !stored.exists()
+        && !companion(&stored).exists()
+    {
         let _ = fs::remove_dir_all(&slot);
     }
     result
@@ -206,6 +285,24 @@ pub fn restore(root: &Path, file: &TrashedFile) -> io::Result<()> {
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Не указано имя файла"))?,
     );
+    if astrae_assets::files::is_image(&file.original) && super::images::occupied(&destination) {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    if astrae_assets::files::is_image(&file.original)
+        && !is_document(&file.original)
+        && companion(&source).try_exists()?
+    {
+        if !companion(&source).symlink_metadata()?.is_file() {
+            return Err(invalid("Повреждена пара в корзине"));
+        }
+        return move_pair(
+            &root,
+            &file.original,
+            source.parent().unwrap(),
+            &source,
+            &destination,
+        );
+    }
     fs::hard_link(&source, &destination)?;
     // The destination already owns the bytes. A locked trash link may be
     // cleaned on the next attempt without turning a successful restore into an
@@ -242,6 +339,9 @@ fn empty_directory(path: &Path, boundary: &Path) -> io::Result<()> {
 /// Remove only the dedicated trash directory under this asset root.
 pub fn empty(root: &Path) -> io::Result<()> {
     let root = root.canonicalize()?;
+    if root.join(PAIR).exists() {
+        return Err(invalid("Корзина ожидает восстановления"));
+    }
     let trash = match trash_directory(&root, false) {
         Ok(trash) => trash,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),

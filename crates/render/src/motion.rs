@@ -81,18 +81,7 @@ impl MotionPass {
                     module: shader,
                     entry_point: Some("vs_motion"),
                     compilation_options: Default::default(),
-                    buffers: &[
-                        wgpu::VertexBufferLayout {
-                            array_stride: size_of::<astrae_assets::model::ModelVertex>() as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &MODEL_VERTEX_ATTRS,
-                        },
-                        wgpu::VertexBufferLayout {
-                            array_stride: size_of::<InstanceData>() as u64,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &INSTANCE_ATTRS,
-                        },
-                    ],
+                    buffers: &MODEL_BUFFERS,
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: shader,
@@ -437,7 +426,7 @@ mod tests {
             });
             gpu.wait(Some(submission)).unwrap();
             receive.recv().unwrap().unwrap();
-            let bytes = slice.get_mapped_range();
+            let bytes = slice.get_mapped_range().unwrap();
             let pixel = |channel: usize| {
                 half::f16::from_le_bytes([bytes[channel * 2], bytes[channel * 2 + 1]]).to_f32()
             };

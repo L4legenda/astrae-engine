@@ -104,7 +104,7 @@ impl Display {
         )?;
         self.surface.gpu.queue.submit([encoder.finish()]);
         self.window.pre_present_notify();
-        frame.texture.present();
+        self.surface.gpu.queue.present(frame.texture);
         if frame.suboptimal {
             self.surface.reconfigure();
         }

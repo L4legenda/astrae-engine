@@ -82,7 +82,7 @@ fn entries(assets: &mut Assets, dialogue: bool, selected: Option<&str>) -> Vec<E
 }
 
 fn anchor_key(id: u32) -> Id {
-    Id::new(("story-picker-anchor", id))
+    Id::unique(("story-picker-anchor", id))
 }
 pub(super) fn anchor(ui: &Ui, id: u32, r: Rect) {
     let key = anchor_key(id);
@@ -117,7 +117,7 @@ pub(super) fn show(ui: &Ui, tab: &mut StoryTab, assets: &mut Assets) -> Option<P
         tab.popup = None;
         return None;
     };
-    let key = ui.id().with(("picker", tab.id, popup));
+    let key = ui.scope_id().with(("picker", tab.id, popup));
     let now = ui.input(|i| i.time);
     let dialogue = matches!(popup, Popup::Dialogue(_));
     let selected = if dialogue {
@@ -330,7 +330,7 @@ pub(super) fn show(ui: &Ui, tab: &mut StoryTab, assets: &mut Assets) -> Option<P
                                     }
                                     r.widget_info(|| {
                                         egui::WidgetInfo::selected(
-                                            egui::WidgetType::SelectableLabel,
+                                            egui::Role::Button,
                                             r.enabled(),
                                             active,
                                             &label,
@@ -477,7 +477,7 @@ pub(super) fn show(ui: &Ui, tab: &mut StoryTab, assets: &mut Assets) -> Option<P
                             );
                             r.widget_info(|| {
                                 egui::WidgetInfo::selected(
-                                    egui::WidgetType::SelectableLabel,
+                                    egui::Role::Button,
                                     r.enabled(),
                                     entry.selected,
                                     &entry.name,

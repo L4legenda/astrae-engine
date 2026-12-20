@@ -29,7 +29,11 @@ pub(super) fn card(
 ) -> egui::Response {
     let model = !entry.directory && astrae_assets::files::is_model(&entry.path);
     let (rect, _) = ui.allocate_exact_size(vec2(CARD, CARD_HEIGHT), Sense::hover());
-    let response = ui.interact(rect, ui.id().with(&entry.path), Sense::click_and_drag());
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with(&entry.path),
+        Sense::click_and_drag(),
+    );
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -112,9 +116,15 @@ pub(super) fn card(
         )
     };
     painter.rect_filled(inner, top_corners, WELL);
+    if picture {
+        egui::Image::new((thumbnails.checker(ui.ctx()), inner.size()))
+            .uv(Rect::from_min_size(egui::Pos2::ZERO, inner.size() / 32.))
+            .corner_radius(top_corners)
+            .paint_at(ui, inner);
+    }
     let thumb = preview.and_then(|kind| thumbnails.image(ui.ctx(), root, &entry.path, kind));
     if let Some(thumb) = thumb {
-        let size = thumb.size_vec2();
+        let size = thumb.resolution_vec2();
         let area = if picture {
             let factor = (inner.width() / size.x).min(inner.height() / size.y);
             Rect::from_center_size(inner.center(), size * factor)
@@ -130,11 +140,22 @@ pub(super) fn card(
             .corner_radius(rounded)
             .paint_at(ui, area);
     } else {
+        let icon = if picture && thumbnails.failed(&entry.path) {
+            Icon::File
+        } else {
+            icon
+        };
         let size = if entry.directory { 57. } else { 47. };
         icon::paint(
             ui,
             icon,
-            if entry.directory { GOLD } else { accent },
+            if entry.directory {
+                GOLD
+            } else if picture && thumbnails.failed(&entry.path) {
+                MUTED
+            } else {
+                accent
+            },
             inner.center(),
             size,
         );
@@ -153,6 +174,13 @@ pub(super) fn card(
             );
         }
     }
+    let label = if picture && let Some(size) = thumbnails.dimensions(&entry.path) {
+        format!("{extension} · {} × {}", size.x as u32, size.y as u32)
+    } else if picture && thumbnails.failed(&entry.path) {
+        format!("{extension} · Нет превью")
+    } else {
+        label
+    };
     painter.hline(
         inner.x_range(),
         inner.bottom(),
@@ -198,6 +226,32 @@ pub(super) fn card_action(
     entry: &Entry,
     action: &mut Option<Action>,
 ) {
+    if !entry.directory
+        && crate::editor::images::editable(&entry.path)
+        && ui.is_rect_visible(response.rect)
+    {
+        let rect = Rect::from_min_size(
+            response.rect.min + vec2(CARD - 31., PREVIEW - 31.),
+            vec2(26., 26.),
+        );
+        let edit = ui.interact(rect, response.id.with("edit-image"), Sense::click());
+        ui.painter()
+            .rect_filled(rect, 6., if edit.hovered() { ACTIVE } else { WELL });
+        icon::paint(
+            ui,
+            Icon::Pencil,
+            if edit.hovered() { GOLD } else { TEXT },
+            rect.center(),
+            15.,
+        );
+        paint_button_fx(ui, &edit, 0.75, 6.);
+        let clicked = edit.clicked();
+        edit.on_hover_text("Редактировать изображение");
+        if clicked {
+            *action = Some(Action::EditPicture(entry.path.clone()));
+            return;
+        }
+    }
     if entry.directory && folder_drop(&response, &entry.path, action) {
         ui.painter().rect_stroke(
             response.rect,
@@ -209,7 +263,8 @@ pub(super) fn card_action(
     if response.drag_started_by(egui::PointerButton::Primary) {
         response.dnd_set_drag_payload(entry.path.clone());
         if !entry.directory
-            && (astrae_assets::files::is_model(&entry.path)
+            && (astrae_assets::files::is_image(&entry.path)
+                || astrae_assets::files::is_model(&entry.path)
                 || astrae_assets::authoring::native::is_source(&entry.path))
         {
             *action = Some(Action::Drag(entry.path.clone()));

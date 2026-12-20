@@ -10,6 +10,7 @@ use astrae_assets::{
 };
 use bevy_scene_format::Revision;
 
+pub mod images;
 pub mod operations;
 pub mod transfer;
 pub mod trash;
@@ -33,6 +34,9 @@ impl Entry {
 pub fn scan(root: &Path) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     project_files::visit_project_entries(root, usize::MAX, |path, entry, kind| {
+        if kind.is_file() && astrae_assets::images::is_companion(root, path) {
+            return Ok(());
+        }
         entries.push(Entry {
             path: path.to_owned(),
             directory: kind.is_dir(),
@@ -144,6 +148,22 @@ fn validate_move(source: &Path, target: &Path, old: &Path, new: &Path) -> Result
         "нельзя переместить папку внутрь себя"
     );
     if source.is_file() {
+        if project_files::is_image(old) || project_files::is_image(new) {
+            ensure!(
+                !images::occupied(target),
+                "В папке назначения уже есть изображение или файл слоёв"
+            );
+            ensure!(
+                astrae_assets::images::canonical_card(source) == source,
+                "Переместите изображение вместе со слоями"
+            );
+            ensure!(
+                old.extension()
+                    .zip(new.extension())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)),
+                "Сохраните расширение изображения"
+            );
+        }
         ensure!(
             project_files::is_character(old) == project_files::is_character(new)
                 && project_files::is_dialogue(old) == project_files::is_dialogue(new),

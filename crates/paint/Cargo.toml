@@ -1,0 +1,25 @@
+[package]
+name = "astrae-paint"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+astrae-assets.workspace = true
+anyhow.workspace = true
+blake3 = "1.8"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "ico", "tga"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+zip = { version = "9.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+photocraft-geom = { path = "../vendor/photocraft/crates/geom" }
+photocraft-color = { path = "../vendor/photocraft/crates/color" }
+photocraft-raster = { path = "../vendor/photocraft/crates/raster" }
+photocraft-doc = { path = "../vendor/photocraft/crates/doc" }
+photocraft-paint = { path = "../vendor/photocraft/crates/paint" }
+photocraft-format = { path = "../vendor/photocraft/crates/format" }
+photocraft-engine = { path = "../vendor/photocraft/crates/engine" }
+photocraft-compose = { path = "../vendor/photocraft/crates/compose" }
+
+[dev-dependencies]
+tempfile = "3"
