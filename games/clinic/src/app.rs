@@ -671,6 +671,11 @@ pub(crate) fn render_game_frame(
     if let Some(info) = game.prepare_frame(aspect, &mut objects) {
         renderer.use_environment_maps(gpu, info.environment_maps.as_ref());
         let viewport = [width as f32, height as f32];
+        let mut post = info.post;
+        post.reveal = game
+            .arrival
+            .as_ref()
+            .map(|arrival| arrival.reveal(info.player_objects.clone()));
         let pbr = PbrFrame {
             view_projection: info.view_projection,
             camera_position: info.camera_position,
@@ -681,7 +686,7 @@ pub(crate) fn render_game_frame(
             viewport,
             clip_plane: [0.0, 0.0, 0.0, 1.0],
             time: info.time,
-            post: info.post,
+            post,
             environment: info.environment,
         };
         render_scene(
@@ -833,6 +838,7 @@ mod tests {
         assert!(loading.is_none());
         assert_eq!(warms, 1);
         assert!(full >= 7);
+        assert_eq!(game.arrival.as_ref().unwrap().reveal(0..1).progress, 0.0);
         for _ in 0..150 {
             advance_game(&mut game, &mut loading, &input, 1.0 / 60.0);
         }
@@ -856,7 +862,7 @@ mod tests {
             context
                 .run_ui(input, |ui| {
                     hud.update(1.0 / 60.0, 20, 5000, false);
-                    hud.show(ui.ctx(), false, 3);
+                    hud.show(ui.ctx(), false, 3, 1.0);
                     examination.show(ui.ctx(), &root, true);
                 })
                 .drop_without_applying_deltas();

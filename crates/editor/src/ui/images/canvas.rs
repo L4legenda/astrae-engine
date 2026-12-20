@@ -9,6 +9,8 @@ pub(super) struct View {
     /// Physical display pixels per image pixel, independent of GUI scaling.
     zoom: Option<f32>,
     pub density: f32,
+    /// Space reserved for the controls only while fitting the document.
+    pub fit_margins: egui::epaint::MarginF32,
     pan: Vec2,
     pub backdrop: u32,
     panning: bool,
@@ -25,12 +27,16 @@ impl View {
     pub fn picture(&self, canvas: Rect, dims: Vec2) -> Rect {
         let density = if self.density > 0. { self.density } else { 1. };
         let native = dims / density;
-        let fit = ((canvas.size() - vec2(40., 40.)).max(Vec2::splat(1.))
-            / native.max(Vec2::splat(1.)))
-        .min_elem()
-        .min(1.);
+        let available = canvas - self.fit_margins;
+        let fit = (available.size().max(Vec2::splat(1.)) / native.max(Vec2::splat(1.)))
+            .min_elem()
+            .min(1.);
         let size = native * self.zoom.unwrap_or(fit);
-        let origin = canvas.center() + self.pan - size * 0.5;
+        let mut origin = canvas.center() - size * 0.5;
+        if self.zoom.is_none() {
+            origin = origin.clamp(available.min, (available.max - size).max(available.min));
+        }
+        origin += self.pan;
         Rect::from_min_size(
             (origin.to_vec2() * density).round().to_pos2() / density,
             size,
@@ -188,6 +194,8 @@ impl View {
             ui.scope_id().with("navigator"),
             Sense::click_and_drag(),
         );
+        keyboard_ring(ui, &r);
+        identify(&r, "Навигатор холста", false);
         if (r.clicked() || r.dragged())
             && let Some(pos) = r.interact_pointer_pos()
         {
@@ -202,6 +210,7 @@ pub(super) struct Image {
     pub gpu: Option<photo::Canvas>,
     revision: Option<Keyframe>,
     selection: Option<Surface>,
+    selection_bounds: Region,
     pending: Option<(Keyframe, Task<Rgba8Image>)>,
     dimensions: [u32; 2],
 }
@@ -234,6 +243,9 @@ impl Image {
         } {
             return;
         }
+        self.selection_bounds = selection
+            .as_ref()
+            .map_or(Region::EMPTY, Surface::content_bounds);
         self.selection = selection.clone();
         if let Some(gpu) = &self.gpu {
             gpu.selection(selection.as_ref().map(|s| {
@@ -241,6 +253,32 @@ impl Image {
                     .to_interleaved(Region::from_size(doc.size()))
             }));
         }
+    }
+    /// Anchor actions outside the selected pixels. Fall back to the toolbar
+    /// when zoom, panning or a small viewport leaves no clear strip.
+    pub fn selection_bar(&self, canvas: Rect, picture: Rect, dims: Vec2) -> Option<Rect> {
+        let b = self.selection_bounds;
+        if self.selection.is_none() || b.is_empty() {
+            return None;
+        }
+        let selected = Rect::from_min_max(
+            position(picture, dims, pos2(b.x0 as f32, b.y0 as f32)),
+            position(picture, dims, pos2(b.x1 as f32, b.y1 as f32)),
+        )
+        .intersect(canvas);
+        let size = vec2(378., 40.);
+        let safe = canvas.shrink(8.);
+        if !selected.is_positive() || safe.width() < size.x {
+            return None;
+        }
+        let x = (selected.center().x - size.x * 0.5).clamp(safe.left(), safe.right() - size.x);
+        [selected.bottom() + 12., selected.top() - size.y - 12.]
+            .into_iter()
+            .map(|y| Rect::from_min_size(pos2(x, y), size))
+            .find(|r| {
+                safe.contains_rect(*r)
+                    && (r.right() < canvas.right() - 32. || r.top() > canvas.top() + 38.)
+            })
     }
     /// The transform worker already produced the composite. Avoid a second
     /// full-document render and supersede an older background update.

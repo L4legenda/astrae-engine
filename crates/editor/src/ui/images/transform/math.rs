@@ -30,7 +30,7 @@ pub fn handles(quad: [Vec2; 4], scale: f32) -> [Vec2; 9] {
         (quad[2] + quad[3]) * 0.5,
         quad[3],
         (quad[3] + quad[0]) * 0.5,
-        top + outward * 24.0 / scale.max(0.0001),
+        top + outward * super::ROTATION_ARM / scale.max(0.0001),
     ]
 }
 pub fn hit(quad: [Vec2; 4], point: Vec2, scale: f32) -> Option<usize> {

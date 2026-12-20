@@ -5,6 +5,7 @@ pub(super) struct Tools {
     pub tool: Tool,
     pub colors: [[f32; 4]; 2],
     pub capture: bool,
+    pub focus_hint: Option<&'static str>,
     pub opacity: f32,
     pub radial: bool,
     pub reverse: bool,
@@ -26,6 +27,7 @@ pub(super) struct Tools {
     presets: HashMap<usize, f32>,
     samples: HashMap<usize, egui::TextureHandle>,
     picker: Option<palette::Picker>,
+    restore_swatch: Option<usize>,
     slider_offset: Option<f32>,
     recent: Vec<[f32; 4]>,
 }
@@ -59,6 +61,7 @@ pub(super) fn option(ui: &mut Ui, text: &str, active: bool) -> Response {
         .painter()
         .layout_no_wrap(text.to_owned(), FontId::proportional(13.), TEXT);
     let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 20., 28.), Sense::click());
+    identify(&response, text, active);
     if ui.is_rect_visible(rect) {
         if active {
             ui.painter().rect_filled(rect, 6., ACTIVE);
@@ -68,6 +71,16 @@ pub(super) fn option(ui: &mut Ui, text: &str, active: bool) -> Response {
         }
         ui.painter()
             .galley(rect.center() - galley.size() * 0.5, galley, TEXT);
+        if active {
+            ui.painter()
+                .rect_stroke(rect, 6., Stroke::new(1., FOCUS), StrokeKind::Inside);
+            ui.painter().hline(
+                rect.center().x - 7. ..=rect.center().x + 7.,
+                rect.bottom() - 2.,
+                Stroke::new(2., FOCUS),
+            );
+        }
+        keyboard_ring(ui, &response);
     }
     response
 }
@@ -92,6 +105,7 @@ impl Default for Tools {
             drawing: Tool::Brush,
             colors: INITIAL,
             capture: false,
+            focus_hint: None,
             opacity: 1.,
             hardness: 0.86,
             sizes: [24., 1., 24., 1.],
@@ -112,6 +126,7 @@ impl Default for Tools {
             presets: Default::default(),
             samples: Default::default(),
             picker: None,
+            restore_swatch: None,
             slider_offset: None,
             recent: samples(),
         }
@@ -237,7 +252,10 @@ impl Tools {
             self.choose(Tool::Move);
             return;
         }
-        if press(Key::Enter) && transform.active() {
+        if press(Key::Enter)
+            && transform.active()
+            && !(crate::theme::focus_from_keyboard(ui) && ui.memory(|m| m.focused().is_some()))
+        {
             transform.apply(doc, notice);
             return;
         }
@@ -297,7 +315,15 @@ impl Tools {
         doc: &mut PhotoDocument,
         mut drop: Option<&mut gesture::ColorDrop>,
     ) {
-        let defaults = Rect::from_min_size(rail.left_bottom() + vec2(8., -65.), vec2(17., 17.));
+        // egui excludes the previous modal's background for one more pass.
+        if self.restore_swatch.is_some()
+            && ui.memory(|m| m.top_modal_layer().is_none())
+            && let Some(index) = self.restore_swatch.take()
+            && crate::theme::focus_from_keyboard(ui)
+        {
+            ui.memory_mut(|m| m.request_focus(ui.scope_id().with(("swatch", index))));
+        }
+        let [defaults, swap, front, back] = layout::colors(rail);
         let reset = ui.interact(defaults, ui.scope_id().with("reset-color"), Sense::click());
         for i in [1, 0] {
             ui.painter().rect(
@@ -311,12 +337,14 @@ impl Tools {
                 StrokeKind::Inside,
             );
         }
+        keyboard_ring(ui, &reset);
+        identify(&reset, "Чёрный и белый · D", false);
         if reset.on_hover_text("Чёрный и белый · D").clicked() {
             self.colors = INITIAL;
         }
         if glyph(
             ui,
-            defaults.translate(vec2(21., 0.)),
+            swap,
             "swap-color",
             Icon::Refresh,
             "Поменять цвета · X",
@@ -327,10 +355,7 @@ impl Tools {
             self.colors.swap(0, 1);
         }
         for i in [1, 0] {
-            let rect = Rect::from_min_size(
-                rail.left_bottom() + vec2(9., -46.) + Vec2::splat(i as f32 * 14.),
-                Vec2::splat(22.),
-            );
+            let rect = [front, back][i];
             let r = ui.interact(
                 rect,
                 ui.scope_id().with(("swatch", i)),
@@ -350,13 +375,15 @@ impl Tools {
             if clicked {
                 self.picker = Some(palette::Picker::new(i, self.colors[i]));
             }
+            let name = if i == 0 {
+                "Основной цвет"
+            } else {
+                "Фоновый цвет"
+            };
+            keyboard_ring(ui, &r);
+            identify(&r, name, false);
             if !r.is_pointer_button_down_on() && !drop.as_ref().is_some_and(|d| d.active()) {
-                let name = if i == 0 {
-                    "Основной цвет"
-                } else {
-                    "Фоновый цвет"
-                };
-                r.on_hover_text(format!("{name}. Нажмите, чтобы выбрать цвет. Удерживайте и перетащите на изображение для заливки. Esc — отменить."));
+                r.on_hover_text(format!("{name}. Щелчок открывает палитру. Перетащите цвет на рисунок для заливки. Esc — отменить."));
             }
         }
         doc.set_tool_colors(self.colors[0], self.colors[1]);
@@ -366,7 +393,6 @@ impl Tools {
         &mut self,
         ui: &mut Ui,
         rail: Rect,
-        context: Rect,
         doc: &mut PhotoDocument,
         transform: &mut transform::Transform,
         notice: &mut Option<String>,
@@ -374,19 +400,8 @@ impl Tools {
         crate::theme::gradient(ui.painter(), rail, crate::theme::CHROME_STOPS);
         ui.painter()
             .vline(rail.right(), rail.y_range(), Stroke::new(1.0_f32, EDGE));
-        let side = if rail.height() < 416. { 28. } else { 34. };
-        let gap = if side < 32. { 3. } else { 8. };
-        let slot = |i: usize| {
-            Rect::from_center_size(
-                pos2(
-                    rail.center().x,
-                    rail.top() + 8. + side / 2. + i as f32 * (side + gap),
-                ),
-                Vec2::splat(side),
-            )
-        };
         let mut chosen = None;
-        for (i, (tool, value, hint)) in [
+        let tools = [
             (Tool::Move, Icon::Move, "Перемещение · V / Рука · H"),
             (
                 Tool::Select(self.selection),
@@ -413,16 +428,37 @@ impl Tools {
                 Icon::Gradient,
                 "Градиент · U / Заливка · G / Пипетка · I",
             ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        self.focus_hint = None;
+        if crate::theme::focus_from_keyboard(ui) && !egui::Popup::is_any_open(ui.ctx()) {
+            let focused = ui.memory(|m| m.focused());
+            if let Some(i) = tools
+                .iter()
+                .position(|(_, _, hint)| Some(ui.scope_id().with(*hint)) == focused)
+            {
+                let step = ui.input_mut(|input| {
+                    let mut take = |key| input.consume_key(egui::Modifiers::NONE, key);
+                    if take(Key::ArrowDown) || take(Key::ArrowRight) {
+                        1
+                    } else if take(Key::ArrowUp) || take(Key::ArrowLeft) {
+                        tools.len() - 1
+                    } else {
+                        0
+                    }
+                });
+                if step != 0 {
+                    let target = ui.scope_id().with(tools[(i + step) % tools.len()].2);
+                    ui.memory_mut(|m| m.request_focus(target));
+                }
+            }
+        }
+        for (i, (tool, value, hint)) in tools.into_iter().enumerate() {
             let current = match (i, self.tool) {
                 (0, Tool::Hand) => Tool::Hand,
                 (5, Tool::Fill | Tool::Eyedropper) => self.tool,
                 _ => tool,
             };
-            let rect = slot(i);
+            let rect = layout::tool(rail, i);
             let response = glyph(
                 ui,
                 rect,
@@ -436,6 +472,10 @@ impl Tools {
                 hint,
                 self.tool == current,
             );
+            if crate::theme::keyboard_focused(ui, &response) {
+                lock_arrows(ui, &response);
+                self.focus_hint = Some(hint);
+            }
             if i == 1 || i >= 3 {
                 let end = rect.right_bottom() - vec2(4., 4.);
                 ui.painter().add(egui::Shape::convex_polygon(
@@ -502,47 +542,132 @@ impl Tools {
             }
         }
         history_buttons(ui, rail, doc);
+    }
+
+    pub fn tool_options(
+        &mut self,
+        ui: &mut Ui,
+        context: Rect,
+        floating: bool,
+        doc: &mut PhotoDocument,
+        transform: &mut transform::Transform,
+        notice: &mut Option<String>,
+    ) {
         if self.sizeable() {
             self.brush_button(ui, context);
+            if let Some(target) = mask_label(doc) {
+                let rect = context.with_min_x(context.left() + 166.);
+                let text = rect.with_max_x((rect.left() + 220.).min(rect.right()));
+                crate::components::text::paint(
+                    ui,
+                    text,
+                    &target,
+                    13.,
+                    FOCUS,
+                    crate::components::text::TextWrap::SingleLine,
+                );
+                ui.interact(text, ui.scope_id().with("mask-target"), Sense::hover())
+                    .on_hover_text(target);
+            }
         } else {
             row(ui, context, "image-options", |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt(std::mem::discriminant(&self.tool))
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                    .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 3.;
-                        match self.tool {
-                            Tool::Select(selection) => {
-                                self.selection_options(ui, selection, doc, notice)
-                            }
-                            Tool::Transform => transform.toolbar(ui, doc, notice),
-                            Tool::Gradient => {
-                                if option(ui, "Линейный", !self.radial).clicked() {
-                                    self.radial = false;
-                                }
-                                if option(ui, "Радиальный", self.radial).clicked() {
-                                    self.radial = true;
-                                }
-                                if option(ui, "Инверсия", self.reverse).clicked() {
-                                    self.reverse ^= true;
-                                }
-                                if option(ui, "К прозрачному", self.transparent).clicked()
-                                {
-                                    self.transparent ^= true;
-                                }
-                            }
-                            _ => {
-                                ui.label(match self.tool {
-                                    Tool::Fill => "Заливка",
-                                    Tool::Eyedropper => "Пипетка",
-                                    Tool::Hand => "Рука",
-                                    _ => "Перемещение",
-                                });
-                            }
+                ui.spacing_mut().item_spacing.x = 3.;
+                match self.tool {
+                    Tool::Select(selection) => {
+                        self.selection_options(ui, selection, floating, doc, transform, notice)
+                    }
+                    Tool::Transform => transform.toolbar(ui, doc, notice),
+                    Tool::Gradient => {
+                        if option(ui, "Линейный", !self.radial).clicked() {
+                            self.radial = false;
                         }
-                    });
+                        if option(ui, "Радиальный", self.radial).clicked() {
+                            self.radial = true;
+                        }
+                        if option(ui, "Инверсия", self.reverse).clicked() {
+                            self.reverse ^= true;
+                        }
+                        if option(ui, "К прозрачному", self.transparent).clicked() {
+                            self.transparent ^= true;
+                        }
+                    }
+                    _ => {
+                        ui.label(match self.tool {
+                            Tool::Fill => "Заливка",
+                            Tool::Eyedropper => "Пипетка",
+                            Tool::Hand => "Рука",
+                            Tool::Move if doc.document.selection.is_some() => {
+                                "Перемещение · Фрагмент"
+                            }
+                            Tool::Move if doc.mask_target => "Перемещение · Маска",
+                            Tool::Move if doc.selected.len() > 1 => "Перемещение · Слои",
+                            _ => "Перемещение · Слой",
+                        });
+                    }
+                }
             });
+        }
+    }
+
+    pub fn fragment_actions(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        doc: &mut PhotoDocument,
+        transform: &mut transform::Transform,
+        notice: &mut Option<String>,
+    ) {
+        let wide = area.width() >= 345.;
+        let tiny = area.width() < 260.;
+        let clear = area.with_min_x(area.right() - 61.);
+        let drag = area.with_max_x(area.left() + if wide { 169. } else { 90. });
+        let scale = Rect::from_min_max(
+            drag.right_top() + vec2(4., 0.),
+            clear.left_bottom() - vec2(4., 0.),
+        );
+        let can_move = doc.movable() && !doc.filter_target;
+        ui.add_enabled_ui(can_move, |ui| {
+            let move_fragment = button(
+                ui,
+                drag,
+                "move-fragment",
+                if wide {
+                    "Сдвинуть фрагмент · V"
+                } else {
+                    "Сдвиг · V"
+                },
+                true,
+            )
+            .on_hover_text("Переместить выделенные пиксели · V")
+            .on_disabled_hover_text("Выберите слой, доступный для перемещения");
+            if move_fragment.clicked() {
+                self.choose(Tool::Move);
+            }
+            let resize = if tiny {
+                glyph(
+                    ui,
+                    scale,
+                    "transform-fragment",
+                    Icon::Scale,
+                    "Преобразовать · Ctrl+T",
+                    false,
+                )
+            } else {
+                button(ui, scale, "transform-fragment", "Преобразовать", false)
+                    .on_hover_text("Преобразовать выделение · Ctrl+T")
+            };
+            if resize.clicked() {
+                transform.start(doc, notice);
+                if transform.active() {
+                    self.choose(Tool::Transform);
+                }
+            }
+        });
+        if button(ui, clear, "clear-fragment", "Снять", false)
+            .on_hover_text("Снять выделение · Ctrl+D")
+            .clicked()
+        {
+            *notice = doc.layer_command("select.deselect", json!({})).err();
         }
     }
 
@@ -550,18 +675,89 @@ impl Tools {
         &mut self,
         ui: &mut Ui,
         selection: Select,
+        floating: bool,
         doc: &mut PhotoDocument,
+        transform: &mut transform::Transform,
         notice: &mut Option<String>,
     ) {
-        use crate::components::button::Button;
-        for (mode, name) in ["Новое", "Добавить", "Вычесть", "Пересечь"]
-            .iter()
-            .enumerate()
-        {
-            if option(ui, name, self.combine == mode).clicked() {
-                self.combine = mode;
+        const MODES: [&str; 4] = ["Новое", "Добавить", "Вычесть", "Пересечь"];
+        let area = ui.max_rect();
+        let docked = !floating && doc.document.selection.is_some();
+        let advanced = matches!(selection, Select::Wand | Select::Quick | Select::Object);
+        let compact = docked || area.width() < if advanced { 975. } else { 580. };
+        if compact {
+            let modes = option(ui, MODES[self.combine], true).on_hover_text("Режим выделения");
+            dropdown_menu(ui, &modes).show(|ui| {
+                for (mode, name) in MODES.iter().enumerate() {
+                    if ui
+                        .selectable_value(&mut self.combine, mode, *name)
+                        .clicked()
+                    {
+                        ui.close();
+                    }
+                }
+            });
+            if advanced || doc.document.selection.is_some() {
+                let more = option(ui, if area.width() < 445. { "…" } else { "Ещё" }, false)
+                    .on_hover_text("Команды выделения и настройки");
+                dropdown_menu(ui, &more)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height((ui.ctx().content_rect().height() - 110.).max(120.))
+                            .show(ui, |ui| {
+                                ui.set_min_width(190.);
+                                ui.vertical(|ui| {
+                                    if advanced {
+                                        self.selection_settings(ui, selection);
+                                    }
+                                    if doc.document.selection.is_some() {
+                                        if advanced {
+                                            ui.separator();
+                                        }
+                                        self.selection_commands(ui, selection, doc, notice, true);
+                                    }
+                                });
+                            });
+                    });
+                if docked {
+                    let left = more.rect.right() + 8.;
+                    let width = (area.right() - left).min(368.);
+                    let bar =
+                        Rect::from_min_size(pos2(left, area.center().y - 15.), vec2(width, 30.));
+                    self.fragment_actions(ui, bar, doc, transform, notice);
+                }
             }
+            if !docked {
+                if option(ui, "Всё", false).on_hover_text("Ctrl+A").clicked() {
+                    *notice = doc.layer_command("select.all", json!({})).err();
+                }
+                if option(ui, "Инверсия", false)
+                    .on_hover_text("Ctrl+I")
+                    .clicked()
+                {
+                    *notice = doc.layer_command("select.inverse", json!({})).err();
+                }
+            }
+        } else {
+            for (mode, name) in MODES.into_iter().enumerate() {
+                if option(ui, name, self.combine == mode).clicked() {
+                    self.combine = mode;
+                }
+            }
+            self.selection_commands(ui, selection, doc, notice, false);
         }
+    }
+
+    fn selection_commands(
+        &mut self,
+        ui: &mut Ui,
+        selection: Select,
+        doc: &mut PhotoDocument,
+        notice: &mut Option<String>,
+        in_menu: bool,
+    ) {
+        use crate::components::button::Button;
         for (name, key, command) in [
             ("Всё", "Ctrl+A", "select.all"),
             ("Снять", "Ctrl+D", "select.deselect"),
@@ -569,6 +765,9 @@ impl Tools {
         ] {
             if option(ui, name, false).on_hover_text(key).clicked() {
                 *notice = doc.layer_command(command, json!({})).err();
+                if in_menu {
+                    ui.close();
+                }
             }
         }
         let can_flip = doc.document.selection.is_some()
@@ -587,18 +786,31 @@ impl Tools {
                 "edit.transform.flipVertical",
             ),
         ] {
-            if ui
-                .add_enabled(
+            let clicked = if in_menu {
+                ui.add_enabled(can_flip, Button::menu(icon, name, ""))
+                    .clicked()
+            } else {
+                ui.add_enabled(
                     can_flip,
                     Button::flat_icon(icon, name)
                         .size(Vec2::splat(28.))
                         .icon_size(16.),
                 )
                 .clicked()
-            {
+            };
+            if clicked {
                 *notice = doc.layer_command(command, json!({})).err();
+                if in_menu {
+                    ui.close();
+                }
             }
         }
+        if !in_menu {
+            self.selection_settings(ui, selection);
+        }
+    }
+
+    fn selection_settings(&mut self, ui: &mut Ui, selection: Select) {
         if matches!(selection, Select::Wand | Select::Quick | Select::Object)
             && option(ui, "Все слои", self.sample_all).clicked()
         {
@@ -609,30 +821,34 @@ impl Tools {
                 if option(ui, "Смежные", self.contiguous).clicked() {
                     self.contiguous ^= true;
                 }
-                if option(ui, "−", false).clicked() {
-                    self.tolerance = (self.tolerance - 4).max(0);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut self.tolerance)
-                        .range(0..=255)
-                        .prefix("Допуск "),
-                );
-                if option(ui, "+", false).clicked() {
-                    self.tolerance = (self.tolerance + 4).min(255);
-                }
+                ui.horizontal(|ui| {
+                    if option(ui, "−", false).clicked() {
+                        self.tolerance = (self.tolerance - 4).max(0);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut self.tolerance)
+                            .range(0..=255)
+                            .prefix("Допуск "),
+                    );
+                    if option(ui, "+", false).clicked() {
+                        self.tolerance = (self.tolerance + 4).min(255);
+                    }
+                });
             }
             Select::Quick => {
-                if option(ui, "Кисть −", false).clicked() {
-                    self.quick = (self.quick - 5).max(1);
-                }
-                ui.add(
-                    egui::DragValue::new(&mut self.quick)
-                        .range(1..=256)
-                        .suffix(" px"),
-                );
-                if option(ui, "Кисть +", false).clicked() {
-                    self.quick = (self.quick + 5).min(256);
-                }
+                ui.horizontal(|ui| {
+                    if option(ui, "Кисть −", false).clicked() {
+                        self.quick = (self.quick - 5).max(1);
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut self.quick)
+                            .range(1..=256)
+                            .suffix(" px"),
+                    );
+                    if option(ui, "Кисть +", false).clicked() {
+                        self.quick = (self.quick + 5).min(256);
+                    }
+                });
             }
             _ => {}
         }
@@ -660,6 +876,8 @@ impl Tools {
             vec2(if self.pixel() { 154. } else { 128. }, area.height()),
         );
         let r = ui.interact(rect, ui.scope_id().with("presets"), Sense::click());
+        identify(&r, name, false);
+        keyboard_ring(ui, &r);
         let c = if r.hovered() { FOCUS } else { TEXT };
         icon::paint(ui, shape, c, rect.left_center() + vec2(14., 0.), 15.);
         label(
@@ -677,7 +895,7 @@ impl Tools {
         } else {
             264.
         };
-        menu::popup(&r)
+        dropdown_menu(ui, &r)
             .width(width)
             .gap(4.)
             .frame(
@@ -783,7 +1001,9 @@ impl Tools {
                                 12.,
                                 TEXT,
                             );
-                            r.clicked()
+                            identify(&r, name, on);
+                            keyboard_ring(ui, &r);
+                            r.on_hover_text(name).clicked()
                         };
                         for (i, title) in library.categories.iter().enumerate() {
                             if item(ui, category_label(title), self.category == i) {
@@ -814,10 +1034,14 @@ impl Tools {
                                 vec2(ui.available_width(), 66.),
                                 Sense::click(),
                             );
+                            let active = self.preset == Some(id);
+                            identify(&r, &preset.name, active);
                             if !ui.is_rect_visible(rect) {
+                                if r.gained_focus() {
+                                    r.scroll_to_me(None);
+                                }
                                 continue;
                             }
-                            let active = self.preset == Some(id);
                             ui.painter().rect_filled(
                                 rect,
                                 4.,
@@ -862,7 +1086,8 @@ impl Tools {
                                     Color32::WHITE,
                                 );
                             }
-                            if r.clicked() {
+                            keyboard_ring(ui, &r);
+                            if r.on_hover_text(&preset.name).clicked() {
                                 self.preset = Some(id);
                                 self.set_size(
                                     self.presets.get(&id).copied().unwrap_or(preset.diameter),
@@ -875,23 +1100,57 @@ impl Tools {
         });
     }
     pub fn rail_rect(&self, canvas: Rect) -> Rect {
+        if canvas.height() < 168. {
+            return Rect::from_min_size(
+                canvas.min + vec2(8., 4.),
+                vec2(76., (canvas.height() - 8.).max(1.)),
+            );
+        }
         Rect::from_center_size(
             pos2(canvas.left() + 31.4, canvas.center().y),
-            vec2(46.8, (canvas.height() * 0.68).min(391.)),
+            vec2(
+                46.8,
+                (canvas.height() * 0.72)
+                    .clamp(100., 391.)
+                    .min(canvas.height() - 8.),
+            ),
         )
     }
     pub fn sliders(&mut self, ui: &mut Ui, canvas: Rect) {
         let rail = self.rail_rect(canvas);
         let p = ui.painter_at(canvas);
         photo::controls::brush(&p, rail, 0, 0.);
-        let height = (rail.height() / 2. - 44.).max(12.);
+        // In a shallow canvas the two tracks share the available height.
+        let inline = rail.width() > 60.;
+        let cell = if inline {
+            rail.size() / vec2(2., 1.)
+        } else {
+            rail.size() / vec2(1., 2.)
+        };
+        let height = (cell.y - 47.).max(1.);
         let mut capture = false;
         for (i, what) in ["Размер кисти", "Непрозрачность"].iter().enumerate()
         {
-            let center = rail.center() + vec2(0., (i as f32 - 0.5) * rail.height() / 2.);
+            let origin = rail.min
+                + if inline {
+                    vec2(cell.x * i as f32, 0.)
+                } else {
+                    vec2(0., cell.y * i as f32)
+                };
+            let center = origin + cell * 0.5 + vec2(0., 8.);
+            let top = origin + vec2(cell.x / 2., 13.);
+            if i == 0 {
+                p.circle_filled(top, 5., TEXT);
+                p.circle_stroke(top, 7., Stroke::new(1., MUTED));
+            } else {
+                p.circle_stroke(top, 6., Stroke::new(1.5, TEXT));
+                let half =
+                    p.with_clip_rect(Rect::from_min_max(top - vec2(6., 6.), top + vec2(0., 6.)));
+                half.circle_filled(top, 5., TEXT);
+            }
             let track = Rect::from_center_size(center, vec2(14., height));
             let r = ui.interact(
-                track.expand2(vec2(12., 11.)),
+                track.expand2(vec2(if inline { 10. } else { 12. }, 11.)),
                 ui.scope_id().with(what),
                 Sense::click_and_drag(),
             );
@@ -899,6 +1158,7 @@ impl Tools {
                 r.request_focus();
             }
             if r.has_focus() {
+                lock_arrows(ui, &r);
                 let change = ui.input(|i| {
                     let plus = i.key_pressed(Key::ArrowUp) || i.key_pressed(Key::ArrowRight);
                     let minus = i.key_pressed(Key::ArrowDown) || i.key_pressed(Key::ArrowLeft);
@@ -941,7 +1201,15 @@ impl Tools {
                     }
                 }
             }
-            let active = r.hovered() || r.is_pointer_button_down_on();
+            let value = if i == 0 {
+                self.size()
+            } else {
+                self.opacity * 100.
+            };
+            r.widget_info(|| egui::WidgetInfo::slider(r.enabled(), f64::from(value), what));
+            let active = r.hovered()
+                || r.is_pointer_button_down_on()
+                || crate::theme::keyboard_focused(ui, &r);
             let emphasis = ui
                 .ctx()
                 .animate_bool_with_time(r.id.with("hover"), active, 0.12);
@@ -968,13 +1236,29 @@ impl Tools {
                 1,
                 emphasis,
             );
+            keyboard_ring(ui, &r);
             if active {
                 let readout = if i == 0 {
-                    format!("{:.0} px", self.size())
+                    format!("Размер · {value:.0} px")
                 } else {
-                    format!("{:.0} %", 100. * self.opacity)
+                    format!("Непрозрачность · {value:.0}%")
                 };
-                let badge = Rect::from_center_size(tip + vec2(60., 0.), vec2(64., 26.));
+                let readout = if canvas.width() < 256. && i == 1 {
+                    format!("Альфа · {value:.0}%")
+                } else {
+                    readout
+                };
+                let size = vec2(
+                    crate::components::text::size(ui, &readout, 12.).x + 16.,
+                    26.,
+                );
+                let badge = Rect::from_min_size(
+                    pos2(
+                        (rail.right() + 4.).min(canvas.right() - size.x - 2.),
+                        tip.y - 13.,
+                    ),
+                    size,
+                );
                 p.rect(
                     badge,
                     5.,
@@ -987,10 +1271,12 @@ impl Tools {
                     badge.center(),
                     Align2::CENTER_CENTER,
                     &readout,
-                    13.,
+                    12.,
                     TEXT,
                 );
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                if r.hovered() || r.is_pointer_button_down_on() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                }
             }
         }
         self.capture = capture && ui.input(|i| i.pointer.primary_down());
@@ -1003,9 +1289,23 @@ impl Tools {
         if let Some(picker) = &mut self.picker
             && picker.show(ui.ctx(), &mut self.colors, &mut self.recent)
         {
+            self.restore_swatch = Some(picker.target);
             self.picker = None;
+            ui.ctx().request_repaint();
         }
     }
+}
+
+pub(super) fn mask_label(doc: &PhotoDocument) -> Option<String> {
+    if !doc.mask_target {
+        return None;
+    }
+    let kind = if doc.filter_target {
+        "Маска фильтра"
+    } else {
+        "Маска"
+    };
+    Some(format!("{kind} · {}", doc.active_layer()?.name))
 }
 
 fn category_label(name: &str) -> &str {
@@ -1033,29 +1333,23 @@ fn category_label(name: &str) -> &str {
 }
 
 pub(super) fn history_buttons(ui: &mut Ui, rail: Rect, doc: &mut PhotoDocument) {
-    let bottom = rail.bottom();
-    if rail.height() > 332. {
-        for (i, hint, value) in [
-            (0, "Отменить · Ctrl+Z", Icon::Undo),
-            (1, "Повторить · Ctrl+Shift+Z", Icon::Redo),
-        ] {
-            let rect = Rect::from_center_size(
-                pos2(rail.center().x, bottom - 119. + i as f32 * 34.),
-                vec2(30., 29.),
-            );
-            ui.add_enabled_ui(
-                if i == 0 {
-                    doc.can_undo()
-                } else {
-                    doc.can_redo()
-                },
-                |ui| {
-                    if glyph(ui, rect, hint, value, hint, false).clicked() {
-                        if i == 0 { doc.undo() } else { doc.redo() }
-                    }
-                },
-            );
-        }
+    for (i, hint, value) in [
+        (0, "Отменить · Ctrl+Z", Icon::Undo),
+        (1, "Повторить · Ctrl+Shift+Z", Icon::Redo),
+    ] {
+        let rect = layout::history(rail, i);
+        ui.add_enabled_ui(
+            if i == 0 {
+                doc.can_undo()
+            } else {
+                doc.can_redo()
+            },
+            |ui| {
+                if glyph(ui, rect, hint, value, hint, false).clicked() {
+                    if i == 0 { doc.undo() } else { doc.redo() }
+                }
+            },
+        );
     }
 }
 #[cfg(test)]

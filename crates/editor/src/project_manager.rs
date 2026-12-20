@@ -15,6 +15,7 @@ use std::{
 use anyhow::{Result, ensure};
 use projects::{Recents, Sort};
 
+pub(crate) use native::reveal as reveal_folder;
 pub use projects::{Project, Store};
 
 pub enum Action {

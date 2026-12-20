@@ -1,4 +1,4 @@
-//! The filmstrip floats above the canvas. A single worker precomposes
+//! The filmstrip sits below the canvas. A single worker precomposes
 //! nearby frames, keeping the amount of queued full-size pixel data bounded.
 use super::*;
 
@@ -25,9 +25,16 @@ pub struct Timeline {
 }
 
 pub fn panel(canvas: Rect) -> Rect {
-    let size = vec2(520_f32.min(canvas.width() * 0.92), 143.);
+    let (height, inset) = if canvas.height() < 270. {
+        (86., 4.)
+    } else if canvas.height() < 490. {
+        (110., 8.)
+    } else {
+        (143., 16.)
+    };
+    let size = vec2((canvas.width() - 8.).min(520.), height);
     Rect::from_min_size(
-        canvas.center_bottom() - vec2(size.x / 2., size.y + 16.),
+        canvas.center_bottom() - vec2(size.x / 2., size.y + inset),
         size,
     )
 }
@@ -190,10 +197,18 @@ impl Timeline {
             ui.ctx()
                 .animate_bool_with_time(ui.scope_id().with("running"), self.playing, 0.18);
         photo::controls::timeline(&p, rect, false, playing, self.travel);
-        let compact = rect.width() < 447.;
+        let position = format!("{} / {}", book.current() + 1, book.count());
+        let counter_width = crate::components::text::size(ui, &position, 12.).x + 10.;
+        // Reserve the counter and duplicate button before fitting translated
+        // labels. The counter grows from 1 / 1 up to 4096 / 4096.
+        let compact = rect.width() < 442. + counter_width;
+        let tiny = rect.width() < 232. + counter_width;
+        let short = rect.height() < 100.;
         let mut action = None;
-        let header = rect.min + vec2(11., 10.);
-        let play = Rect::from_min_size(header, vec2(if compact { 38. } else { 148. }, 30.));
+        let margin = if tiny { 4. } else { 10. };
+        let icon_size = if tiny { 28. } else { 32. };
+        let header = rect.min + vec2(margin, if short { 4. } else { 10. });
+        let play = Rect::from_min_size(header, vec2(if compact { icon_size } else { 140. }, 30.));
         ui.add_enabled_ui(book.count() > 1, |ui| {
             let r = box_at(ui, play, "play-frames", self.playing);
             icon::paint(
@@ -204,7 +219,7 @@ impl Timeline {
                     Icon::Play
                 },
                 TEXT,
-                play.left_center() + vec2(17., 0.),
+                play.left_center() + vec2(if compact { icon_size * 0.5 } else { 17. }, 0.),
                 14.,
             );
             if !compact {
@@ -221,15 +236,22 @@ impl Timeline {
                     TEXT,
                 );
             }
-            if r.clicked() {
+            let hint = if self.playing {
+                "Пауза"
+            } else {
+                "Воспроизвести"
+            };
+            identify(&r, hint, self.playing);
+            if r.on_hover_text(hint).clicked() {
                 self.playing ^= true;
                 self.next = ui.input(|i| i.time) + 1. / book.fps() as f64;
                 ui.ctx().request_repaint();
             }
         });
+        let width = if compact { icon_size } else { 134. };
         let add = Rect::from_min_size(
-            rect.right_top() + vec2(if compact { -52. } else { -145. }, 10.),
-            vec2(if compact { 41. } else { 134. }, 30.),
+            pos2(rect.right() - width - margin, header.y),
+            vec2(width, 30.),
         );
         if button(
             ui,
@@ -242,18 +264,64 @@ impl Timeline {
             },
             false,
         )
+        .on_hover_text("Добавить пустой кадр")
         .clicked()
         {
             action = Some(Action::New(false));
         }
-        let options = button(
-            ui,
-            Rect::from_min_size(add.min - vec2(110., 0.), vec2(104., 30.)),
-            "options",
-            "Параметры",
-            false,
+        let options_rect = Rect::from_min_size(
+            add.min - vec2(if tiny { icon_size + 4. } else { 110. }, 0.),
+            vec2(if tiny { icon_size } else { 104. }, 30.),
         );
-        menu::popup(&options).show(|ui| {
+        let options = if tiny {
+            glyph(
+                ui,
+                options_rect,
+                "options",
+                Icon::More,
+                "Параметры анимации",
+                false,
+            )
+        } else {
+            button(ui, options_rect, "options", "Параметры", false)
+        };
+        let mut end = options_rect.left();
+        let duplicate_step = icon_size + if tiny { 4. } else { 6. };
+        if end - play.right() >= duplicate_step + counter_width {
+            let duplicate = Rect::from_min_size(
+                options_rect.min - vec2(duplicate_step, 0.),
+                vec2(icon_size, 30.),
+            );
+            if glyph(
+                ui,
+                duplicate,
+                "duplicate-frame",
+                Icon::Copy,
+                "Дублировать кадр",
+                false,
+            )
+            .clicked()
+            {
+                action = Some(Action::New(true));
+            }
+            end = duplicate.left();
+        }
+        let counter = Rect::from_min_max(play.right_top(), pos2(end, play.bottom()));
+        let short_label =
+            (counter.width() < counter_width).then(|| (book.current() + 1).to_string());
+        label(
+            &p,
+            counter.center(),
+            Align2::CENTER_CENTER,
+            short_label.as_deref().unwrap_or(&position),
+            12.,
+            TEXT,
+        );
+        if short_label.is_some() {
+            ui.interact(counter, ui.scope_id().with("frame-number"), Sense::hover())
+                .on_hover_text(&position);
+        }
+        dropdown_menu(ui, &options).show(|ui| {
             menu::header(ui, "Скорость, кадров в секунду");
             ui.horizontal(|ui| {
                 for fps in [4, 8, 12, 18, 24] {
@@ -278,9 +346,12 @@ impl Timeline {
                 }
             });
         });
-        let film = Rect::from_min_max(header + vec2(0., 38.), rect.max - vec2(11., 11.));
+        let film = Rect::from_min_max(
+            header + vec2(0., if short { 33. } else { 38. }),
+            rect.max - vec2(10., if short { 3. } else { 9. }),
+        );
         photo::controls::timeline(&p, film, true, playing, self.travel);
-        let inner = film.shrink2(vec2(12., 9.));
+        let inner = film.shrink2(vec2(12., if short { 6. } else { 9. }));
         let mut visible = 0..0;
         self.marker = None;
         ui.scope_builder(
@@ -293,7 +364,8 @@ impl Timeline {
                         ui.horizontal_centered(|ui| {
                             let size = book.live.size();
                             let [width, _] = thumbnail_size(size.width, size.height);
-                            let tile_size = vec2((width as f32 + 6.).max(26.), 46.);
+                            let tile_size =
+                                vec2((width as f32 + 6.).max(26.), (inner.height() - 4.).min(46.));
                             let step = tile_size.x + 5.;
                             let (_, strip) = ui
                                 .allocate_space(vec2(step * book.count() as f32 - 5., tile_size.y));
@@ -345,7 +417,9 @@ impl Timeline {
                                         tex.id(),
                                         Rect::from_center_size(
                                             tile.center(),
-                                            tex.resolution_vec2(),
+                                            tex.resolution_vec2()
+                                                * ((tile_size.y - 6.) / tex.resolution_vec2().y)
+                                                    .min(1.),
                                         ),
                                         Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
                                         Color32::WHITE,
@@ -363,7 +437,19 @@ impl Timeline {
                                 if r.clicked() {
                                     action = Some(Action::Select(i));
                                 }
-                                r.on_hover_text(format!("Кадр {}", i + 1));
+                                keyboard_ring(ui, &r);
+                                identify(&r, &format!("Кадр {}", i + 1), active);
+                                if r.secondary_clicked() {
+                                    self.stop();
+                                }
+                                menu::context(&r).show(|ui| {
+                                    if menu::item(ui, Icon::Copy, "Дублировать кадр", "")
+                                    {
+                                        action = Some(Action::Duplicate(i));
+                                        ui.close();
+                                    }
+                                });
+                                r.on_hover_text(format!("Кадр {} · ПКМ — дублировать", i + 1));
                             }
                         });
                     });
@@ -384,6 +470,7 @@ impl Timeline {
             self.stop();
             let result = match action {
                 Action::New(copy) => book.insert(copy),
+                Action::Duplicate(index) => book.select(index).and_then(|_| book.insert(true)),
                 Action::Delete => book.remove(),
                 Action::Select(i) => book.select(i),
             };
@@ -395,6 +482,7 @@ impl Timeline {
 
 enum Action {
     New(bool),
+    Duplicate(usize),
     Delete,
     Select(usize),
 }

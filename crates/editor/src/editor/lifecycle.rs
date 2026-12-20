@@ -30,7 +30,11 @@ impl Editor {
         }
         if matches!(
             self.dialog,
-            Some(Dialog::ConfirmClose { .. } | Dialog::Save { after: Some(_), .. })
+            Some(
+                Dialog::ConfirmClose { .. }
+                    | Dialog::Save { after: Some(_), .. }
+                    | Dialog::ImageCopy(_)
+            )
         ) {
             return;
         }

@@ -1,10 +1,10 @@
-//! Holding a foreground or background swatch owns the pointer until release.
+//! Dragging or holding either swatch owns the pointer until release.
 //! This state belongs to the image tab, just like a brush stroke.
 use super::*;
 use photo::controls::{DropEffect, color_drop};
 
 const HOLD: f64 = 0.28;
-const SLOP: f32 = 10.;
+const DRAG_DISTANCE: f32 = 6.;
 const OFFSET: Vec2 = vec2(19., -25.);
 
 struct Carry {
@@ -94,11 +94,22 @@ impl ColorDrop {
                 i.time,
                 i.pointer.primary_pressed(),
                 i.pointer.primary_released(),
-                i.pointer.press_origin(),
+                // A very quick flick can arrive entirely between two frames.
+                // On release egui has already cleared its press origin.
+                i.events.iter().find_map(|event| match event {
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        pos,
+                        ..
+                    } if r.rect.contains(*pos) => Some(*pos),
+                    _ => None,
+                }),
             )
         });
         if pressed
-            && r.is_pointer_button_down_on()
+            && r.enabled()
+            && (r.is_pointer_button_down_on() || released)
             && let Some(origin) = origin
         {
             self.feedback = None;
@@ -119,7 +130,14 @@ impl ColorDrop {
             return false;
         }
         match &self.carry {
-            Some(c) => c.lifted.is_none() && now - c.started < HOLD,
+            Some(c) => {
+                c.lifted.is_none()
+                    && now - c.started < HOLD
+                    && r.ctx.input(|input| {
+                        self.cursor(input)
+                            .is_some_and(|pos| pos.distance(c.origin) < DRAG_DISTANCE)
+                    })
+            }
             // If focus or the tab changed, egui may still deliver the old
             // release as a click. Accept only a new tap or keyboard activation.
             None => pressed || !released,
@@ -153,15 +171,18 @@ impl ColorDrop {
             return;
         };
         if carry.lifted.is_none() {
-            if cancel || pos.distance(carry.origin) > SLOP {
+            if cancel {
                 self.cancelled = down;
                 return;
             }
-            if !down {
-                return;
-            }
-            if now - carry.started >= HOLD {
+            if pos.distance(carry.origin) >= DRAG_DISTANCE {
+                // Follow the pointer immediately when dragged. The lift
+                // animation from the swatch is reserved for a stationary hold.
+                carry.lifted = Some(now - 0.12);
+            } else if down && now - carry.started >= HOLD {
                 carry.lifted = Some(now);
+            } else if released {
+                return;
             }
         }
         carry.move_to(pos, dt);

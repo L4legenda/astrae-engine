@@ -97,7 +97,7 @@ impl Default for Tree {
     }
 }
 
-pub(super) fn mark(value: doc::LabelColor) -> Color32 {
+fn mark(value: doc::LabelColor) -> Color32 {
     use doc::LabelColor::*;
     let [r, g, b] = match value {
         None => [102, 102, 102],
@@ -115,6 +115,36 @@ pub(super) fn mark(value: doc::LabelColor) -> Color32 {
     };
     Color32::from_rgb(r, g, b)
 }
+pub(super) fn color_button(ui: &mut Ui, value: doc::LabelColor, selected: bool) -> bool {
+    use doc::LabelColor::*;
+    let hint = match value {
+        None => "Без метки",
+        Red => "Красная метка",
+        Orange => "Оранжевая метка",
+        Yellow => "Жёлтая метка",
+        Green => "Зелёная метка",
+        Seafoam => "Бирюзовая метка",
+        Blue => "Синяя метка",
+        Indigo => "Метка индиго",
+        Magenta => "Пурпурная метка",
+        Fuchsia => "Розовая метка",
+        Violet => "Фиолетовая метка",
+        Gray => "Серая метка",
+    };
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(20.), Sense::click());
+    ui.painter().circle_filled(rect.center(), 6., mark(value));
+    if selected || r.hovered() {
+        ui.painter().circle_stroke(
+            rect.center(),
+            7.,
+            Stroke::new(if selected { 2. } else { 1. }, TEXT),
+        );
+    }
+    identify(&r, hint, selected);
+    keyboard_ring(ui, &r);
+    r.on_hover_text(hint).clicked()
+}
+
 fn lock(ui: &Ui, at: Pos2, color: Color32, locked: bool) {
     let p = ui.painter();
     let stroke = Stroke::new(1.5_f32, color);
@@ -149,6 +179,18 @@ fn diamond(ui: &Ui, point: Pos2, tint: Color32) {
     }
 }
 
+fn target_frame(ui: &Ui, rect: Rect) {
+    let p = ui.painter();
+    p.rect_stroke(rect, 3., Stroke::new(3.5, WELL), StrokeKind::Middle);
+    p.rect_stroke(rect, 3., Stroke::new(2., FOCUS), StrokeKind::Middle);
+    p.circle(
+        rect.right_bottom() - vec2(2., 2.),
+        3.5,
+        FOCUS,
+        Stroke::new(1., WELL),
+    );
+}
+
 fn little(
     ui: &mut Ui,
     rect: Rect,
@@ -168,6 +210,8 @@ fn little(
         rect.center(),
         16.,
     );
+    identify(&r, hint, on);
+    keyboard_ring(ui, &r);
     r.on_hover_text(hint)
 }
 
@@ -291,7 +335,11 @@ impl Inspector {
         notice: &mut Option<String>,
     ) -> Option<LayerAction> {
         let inner = panel.shrink2(vec2(13., 12.));
-        let mut top = panel.top() + 171.;
+        let mut top = if layout::navigator(panel) {
+            panel.top() + 171.
+        } else {
+            inner.top()
+        };
         let bottom = inner.bottom() - 41.;
         let search = Rect::from_min_size(pos2(inner.right() - 24., top), Vec2::splat(24.));
         if little(
@@ -331,7 +379,7 @@ impl Inspector {
                 "Фильтры",
                 false,
             );
-            menu::popup(&filter)
+            dropdown_menu(ui, &filter)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.checkbox(&mut self.filter.only_selected, "Только выбранные");
@@ -357,12 +405,10 @@ impl Inspector {
                             },
                         );
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.;
                         for value in doc::LabelColor::ALL {
-                            let (rect, r) =
-                                ui.allocate_exact_size(Vec2::splat(13.), Sense::click());
-                            ui.painter().circle_filled(rect.center(), 6., mark(value));
-                            if r.clicked() {
+                            if color_button(ui, value, self.filter.filter_label == Some(value)) {
                                 self.filter.filter_label = Some(value);
                             }
                         }
@@ -602,6 +648,8 @@ impl Inspector {
                 ui.scope_id().with((id, "row")),
                 Sense::click_and_drag(),
             );
+            identify(&r, &layer.name, selected);
+            keyboard_ring(ui, &r);
             hover = r.hovered();
             let p = ui.painter_at(text_rect);
             crate::components::text::paint(
@@ -764,19 +812,15 @@ impl Tree {
             let box_ = Rect::from_center_size(pos2(x + side * 0.5, y), Vec2::splat(side));
             let r = ui.interact(box_, ui.scope_id().with((id, "mask")), Sense::click());
             self.sample(ui, doc, layer, box_.shrink(2.), true);
-            ui.painter().rect_stroke(
-                box_,
-                3.,
-                Stroke::new(
-                    1.0_f32,
-                    if doc.mask_target && active {
-                        FOCUS
-                    } else {
-                        EDGE
-                    },
-                ),
-                StrokeKind::Inside,
-            );
+            let editing_mask = active && doc.mask_target && !doc.filter_target;
+            if editing_mask {
+                target_frame(ui, box_);
+            } else {
+                ui.painter()
+                    .rect_stroke(box_, 3., Stroke::new(1., EDGE), StrokeKind::Inside);
+            }
+            identify(&r, "Маска слоя", editing_mask);
+            keyboard_ring(ui, &r);
             if r.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
                     events.action = Some(MaskPreview(ui.input(|i| i.modifiers.shift)));
@@ -805,17 +849,17 @@ impl Tree {
             x += 22.;
             hit_x = x;
         }
-        if hit_x > left
-            && size > 0.
-            && ui
-                .interact(
-                    center(left + size / 2., size),
-                    ui.scope_id().with((id, "pixels")),
-                    Sense::click(),
-                )
-                .clicked()
-        {
-            events.action = Some(Select(index, false, false));
+        if hit_x > left && size > 0. {
+            let rect = center(left + size / 2., size);
+            let pixels = ui.interact(rect, ui.scope_id().with((id, "pixels")), Sense::click());
+            if active && !doc.mask_target {
+                target_frame(ui, rect);
+            }
+            identify(&pixels, "Пиксели слоя", active && !doc.mask_target);
+            keyboard_ring(ui, &pixels);
+            if pixels.on_hover_text("Пиксели слоя").clicked() {
+                events.action = Some(Select(index, false, false));
+            }
         }
         (hit_x, x)
     }
@@ -892,7 +936,7 @@ fn blend_and_lock(ui: &mut Ui, rect: Rect, layer: &Layer, events: &mut TreeEvent
             MUTED
         },
     );
-    menu::popup(&mix).show(|ui| {
+    dropdown_menu(ui, &mix).show(|ui| {
         egui::ScrollArea::vertical()
             .max_height(410.)
             .show(ui, |ui| {
@@ -907,6 +951,8 @@ fn blend_and_lock(ui: &mut Ui, rect: Rect, layer: &Layer, events: &mut TreeEvent
                 }
             });
     });
+    keyboard_ring(ui, &mix);
+    identify(&mix, "Режим наложения", false);
     mix.on_hover_text(format!("Наложение · {}", ux::blend(layer.blend)));
     let padlock = ui.interact(lock_rect, ui.scope_id().with((id, "lock")), Sense::click());
     lock(
@@ -919,6 +965,8 @@ fn blend_and_lock(ui: &mut Ui, rect: Rect, layer: &Layer, events: &mut TreeEvent
         },
         layer.locks.all,
     );
+    keyboard_ring(ui, &padlock);
+    identify(&padlock, "Блокировка слоя", layer.locks.all);
     if padlock.clicked() {
         events.action = Some(ToggleLock(id));
     }

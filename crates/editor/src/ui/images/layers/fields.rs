@@ -116,6 +116,14 @@ fn parameter(
     let (rect, r) = ui.allocate_exact_size(vec2(width, 18.), Sense::click_and_drag());
     let bar = rect.shrink2(vec2(7., 6.5));
     let span = (hi - lo).max(1e-7);
+    if r.has_focus() {
+        lock_arrows(ui, &r);
+        value += ui.input(|i| {
+            let plus = i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowUp);
+            let minus = i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown);
+            (f64::from(plus) - f64::from(minus)) * step * if i.modifiers.shift { 10. } else { 1. }
+        });
+    }
     if (r.is_pointer_button_down_on() || r.clicked() || r.drag_stopped())
         && let Some(pt) = r.interact_pointer_pos()
     {
@@ -173,6 +181,8 @@ fn parameter(
         WELL,
         Stroke::new(2.0_f32, if r.hovered() { TEXT } else { FOCUS }),
     );
+    r.widget_info(|| egui::WidgetInfo::slider(r.enabled(), value, name));
+    keyboard_ring(ui, &r);
     r.on_hover_text(ux::field_help(&field.key));
 }
 

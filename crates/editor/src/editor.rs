@@ -78,6 +78,7 @@ pub enum Dialog {
     },
     DeleteFile(PathBuf),
     Image(images::NewImage),
+    ImageCopy(images::ImageCopy),
     Import(String),
     Report(Vec<String>),
 }

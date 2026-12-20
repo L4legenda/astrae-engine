@@ -73,7 +73,8 @@ fn resolve(@builtin(position) position: vec4<f32>) -> TemporalOutput {
     let sample = compress(color.rgb);
     out.resolved = color;
     out.history = vec4<f32>(sample, 0.0);
-    if (z >= 1.0 || color.a < 0.99) {
+    // During a reveal alpha is a focus mask, not surface transparency.
+    if (z >= 1.0 || (temporal.current_eye.w == 0.0 && color.a < 0.99)) {
         return out;
     }
 

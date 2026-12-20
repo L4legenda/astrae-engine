@@ -1,0 +1,172 @@
+--- a/ai-tests/editor/checks/images.rs
++++ b/ai-tests/editor/checks/images.rs
+@@ -196,6 +196,7 @@
+                 .show(ui, |ui| {
+                     self.workspace = ui.available_rect_before_wrap();
+                     self.studio.show(ui, &mut self.editor, drawer);
++                crate::ui::dialogs::show(&self.ctx, &mut self.editor);
+                 });
+         });
+         self.updates
+@@ -1837,3 +1838,161 @@
+     assert_eq!(pixel(25, 35), [255, 0, 0, 255]);
+     assert_eq!(pixel(60, 30), [71, 188, 163, 255]);
+ }
++
++#[test]
++fn audit_extra() {
++    let mut render = image_renderer();
++    let mut h = Harness::new(640, 440, true);
++    let shot = |h: &mut Harness, r: &mut dyn FnMut(&mut Harness,&str,Vec<Event>)->image::RgbaImage, name: &str| {r(h,name,vec![]);};
++    h.idle();
++    h.studio.tools.colors = [[1.,0.,0.,1.],[1.;4]];
++    let target = pos2(480.,348.);
++    h.frame(vec![Event::PointerMoved(FRONT)]);
++    h.time += 0.8;
++    h.idle();
++    shot(&mut h,&mut render,"27-hint");
++    for wait_ms in [0,100,200,250,300,500] {
++        let original = h.book().live.revision;
++        h.begin_swatch(FRONT);
++        h.time += wait_ms as f64 / 1000.;
++        if wait_ms > 0 { h.frame(vec![]); }
++        h.frame(vec![Event::PointerMoved(FRONT+vec2(18.,-20.))]);
++        h.frame(vec![Event::PointerMoved(target)]);
++        h.frame(vec![pointer(target,false)]);
++        h.idle();
++        let filled = h.book().live.revision != original;
++        let modal=h.studio.tools.modal();
++        println!("DROPCHECK wait_ms={} changed={} picker={} notice={:?}",wait_ms,filled,modal,h.page().notice);
++        if wait_ms == 0 {shot(&mut h,&mut render,"28-fast");}
++        if wait_ms == 300 {shot(&mut h,&mut render,"29-held");}
++        if filled { h.key(Key::Z,Modifiers::COMMAND); }
++        if modal {h.key(Key::Escape,Modifiers::NONE);}
++        h.idle();
++    }
++    h.key(Key::M, Modifiers::NONE);
++    h.frame(vec![Event::PointerGone]);
++    shot(&mut h,&mut render,"30-select-before");
++    let start=pos2(391.,309.);
++    let end=pos2(504.,421.);
++    h.frame(vec![Event::PointerMoved(start)]);
++    h.frame(vec![pointer(start,true)]);
++    h.frame(vec![Event::PointerMoved(end)]);
++    h.frame(vec![pointer(end,false)]);
++    println!("SELECTED {}",h.book().live.document.selection.is_some());
++    shot(&mut h,&mut render,"31-select-after");
++    h.key(Key::V, Modifiers::NONE);
++    shot(&mut h,&mut render,"32-v-selected");
++    let before=h.book().live.revision;
++    h.frame(vec![Event::PointerMoved(pos2(450.,350.))]); h.frame(vec![pointer(pos2(450.,350.),true)]); h.frame(vec![Event::PointerMoved(pos2(600.,380.))]);
++    h.frame(vec![pointer(pos2(600.,380.),false)]);
++    h.idle();
++    shot(&mut h,&mut render,"33-moved");
++    println!("MOVE changed={}",h.book().live.revision!=before);
++    h.key(Key::Z,Modifiers::COMMAND);
++    println!("MOVE undo restored={}",h.book().live.revision==before);
++    h.key(Key::M,Modifiers::NONE);
++    h.click(pos2(637.,76.));
++    h.key(Key::V,Modifiers::NONE);
++    println!("DESELECTED {}",h.book().live.document.selection.is_none());
++    shot(&mut h,&mut render,"34-v-whole");
++    h.key(Key::B,Modifiers::NONE);
++    h.frame(vec![Event::PointerGone]);
++    h.dims=[1440,880];h.idle();
++    shot(&mut h,&mut render,"35-desktop");
++    h.dpi=1.5; h.idle();
++    shot(&mut h,&mut render,"36-zoom");
++    h.dpi=1.;h.dims=[740,510];h.idle();
++    shot(&mut h,&mut render,"37-min");
++    h.key(Key::M,Modifiers::NONE);
++    h.idle();
++    shot(&mut h,&mut render,"38-min-select");
++    h.key(Key::T,Modifiers::CTRL);
++    shot(&mut h,&mut render,"39-min-transform");
++    h.key(Key::Escape,Modifiers::NONE);
++    h.key(Key::B,Modifiers::NONE);
++    h.page().animation.toggle();
++    h.idle();
++    shot(&mut h,&mut render,"40-min-timeline");
++    h.page().animation.toggle();
++    h.dpi=1.5;h.idle();
++    shot(&mut h,&mut render,"41-min-zoom");
++    h.key(Key::M,Modifiers::NONE);h.idle();
++    shot(&mut h,&mut render,"42-min-zoom-select");
++    h.dpi=1.;h.dims=[1280,900];h.idle();
++    h.key(Key::B,Modifiers::NONE);
++    h.idle();
++    h.frame(vec![Event::PointerGone]);
++    shot(&mut h,&mut render,"43-tab-base");
++    for n in 1..=28 {
++        h.key(Key::Tab,Modifiers::NONE); h.idle();
++        if let Some(id)=h.ctx.memory(|m| m.focused()) {
++            let rect=h.ctx.read_response(id).map(|r|r.rect);
++            println!("FOCUS {} {:?} {:?}",n,id,rect);
++            if rect.is_some_and(|r|r.center().x<55. && r.center().y>95. && r.center().y<185.) || n==1 || n==4 {
++                shot(&mut h,&mut render,&format!("44-tab-{n:02}"));
++            }
++        } else {println!("FOCUS {} none",n);}
++    }
++    h.click(pos2(1124.,796.)); h.frame(vec![Event::PointerGone]);h.time+=0.4;
++    shot(&mut h,&mut render,"45-mask-choices");
++    h.key(Key::Escape,Modifiers::NONE);
++    h.book().live.layer_command("layer.layerMask.revealAll",json!({})).unwrap();
++    h.book().live.mask_target=true;
++    h.idle();
++    shot(&mut h,&mut render,"46-mask-target");
++    h.book().live.mask_target=false; h.idle();
++    shot(&mut h,&mut render,"47-layer-target");
++    h.click(pos2(1024.,116.));h.idle();
++    println!("COLLAPSED {}",h.studio.collapsed);
++    shot(&mut h,&mut render,"48-collapsed");
++    h.editor.close_image(h.id());h.idle();h.time+=0.3;
++    shot(&mut h,&mut render,"49-unsaved");
++    h.key(Key::Escape, Modifiers::NONE);
++    println!("CLOSE cancel={}",h.editor.dialog.is_none());
++    h.editor.new_picture(PathBuf::new()); h.idle();h.time+=0.3;
++    shot(&mut h,&mut render,"50-create");
++    h.key(Key::Escape,Modifiers::NONE);
++    println!("CREATE cancel={}",h.editor.dialog.is_none());
++    h.key(Key::S,Modifiers::COMMAND);h.ready();h.idle();
++    shot(&mut h,&mut render,"51-saved");
++    let path=h.editor.root.join("b-transparent.png");
++    println!("SAVE png={} companion={} reopened={} dirty={}",path.exists(),astrae_assets::images::companion(&path).exists(),Book::open(&path).is_ok(),h.book().dirty());
++}
++
++#[test]
++fn audit_extra_context() {
++    let mut render = image_renderer();
++    let mut h = Harness::new(512,512,true);
++    h.idle();
++    h.click(FRONT); h.idle();
++    h.dims=[740,510];h.dpi=1.5;h.idle();h.time+=0.4;
++    render(&mut h,"52-min-zoom-color",vec![]);
++    h.key(Key::Escape,Modifiers::NONE);
++    println!("PALETTE cancel={}", !h.studio.tools.modal());
++    h.dims=[1280,900];h.dpi=1.;h.idle();
++    h.frame(vec![Event::PointerMoved(pos2(85.,548.))]);h.time+=0.7;
++    render(&mut h,"53-slider",vec![]);
++    h.book().insert(true).unwrap();h.page().animation.toggle();h.idle();
++    h.click(pos2(609.,699.));h.time+=0.4;
++    render(&mut h,"54-fps",vec![]);
++    h.key(Key::Escape,Modifiers::NONE); h.idle();
++    h.page().animation.toggle();
++    h.click(pos2(1254.,313.));
++    h.idle();h.lift(FRONT);
++    let dest=pos2(523.,361.);
++    h.frame(vec![Event::PointerMoved(dest)]);
++    h.frame(vec![pointer(dest,false)]);
++    h.idle();
++    render(&mut h,"55-lock",vec![]);
++    println!("LOCKED {:?}",h.page().notice);
++    h.click(pos2(1254.,313.)); h.idle();
++    h.click(pos2(549.,343.));h.idle();
++    let file=h.editor.root.join("b-transparent.png");
++    fs::write(&file,b"external change").unwrap();
++    h.key(Key::S,Modifiers::CTRL); h.ready();
++    h.time+=0.4; h.idle();
++    render(&mut h,"56-error",vec![]);
++    println!("CONFLICT text={:?} unchanged={} dirty={}",h.editor.status.clone(),std::fs::read(&file).unwrap()==b"external change",h.editor.images.current().unwrap().dirty());
++    h.key(Key::Escape,Modifiers::NONE);h.idle();
++    println!("CONFLICT closed={}",h.editor.dialog.is_none());
++}

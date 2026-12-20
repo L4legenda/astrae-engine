@@ -145,6 +145,7 @@ impl Harness {
             .native_pixels_per_point = Some(self.dpi);
         self.editor.poll_images(&self.ctx);
         let mut frame = self.ctx.run_ui(input, |ui| {
+            theme::track_focus(&self.ctx);
             self.studio.begin_frame(&self.ctx, &mut self.editor);
             if self.editor.dialog.is_none() && !self.studio.modal(&self.editor) {
                 crate::ui::shortcuts(
@@ -197,6 +198,7 @@ impl Harness {
                     self.workspace = ui.available_rect_before_wrap();
                     self.studio.show(ui, &mut self.editor, drawer);
                 });
+            crate::ui::dialogs::show(&self.ctx, &mut self.editor);
         });
         self.updates
             .append(std::mem::take(&mut frame.textures_delta));
@@ -461,7 +463,9 @@ fn image_renderer() -> impl FnMut(&mut Harness, &str, Vec<Event>) -> image::Rgba
     crate::effects::install_stars(&mut renderer, &gpu.device, format);
     crate::effects::ui_material::install(&mut renderer, &gpu.device, format);
     photo::install(&mut renderer, &gpu.device, format);
-    let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/image-qa");
+    let directory = std::env::var_os("ASTRAE_IMAGE_QA_OUTPUT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/image-qa"));
     fs::create_dir_all(&directory).unwrap();
     move |h: &mut Harness, name: &str, events: Vec<Event>| {
         let size = h.dims;
@@ -779,8 +783,8 @@ fn gpu_image_workspace() {
         h.click(pos2(383., 792.));
         h.wait_for_model();
         render(&mut h, "13-posed", vec![]);
-        let wrist = pos2(587., 449.);
-        let target = pos2(648., 373.);
+        let (_, _, _, wrist) = h.pose_controls();
+        let target = wrist + vec2(61., -76.);
         let idle = h.book().live.revision;
         h.drag_reference(wrist, target);
         let moving = render(&mut h, "18-ik", vec![]);
@@ -1385,6 +1389,73 @@ fn creation_import_and_dirty_close_respect_pairs_and_name_collisions() {
 }
 
 #[test]
+fn save_conflict_recovers_a_new_pair_without_overwriting_either_file() {
+    use crate::editor::{CloseRequest, Dialog};
+    use astrae_assets::images::companion;
+
+    for replace_archive in [false, true] {
+        let mut h = Harness::new(48, 48, true);
+        let id = h.id();
+        h.book()
+            .live
+            .layer_command("layer.layerMask.revealAll", json!({}))
+            .unwrap();
+        h.book().insert(true).unwrap();
+        h.book().set_fps(18);
+        h.book().live.add_layer();
+        let path = h.editor.root.join("b-transparent.png");
+        let archive = companion(&path);
+        fs::write(
+            if replace_archive { &archive } else { &path },
+            b"external change",
+        )
+        .unwrap();
+        let before = [fs::read(&path).unwrap(), fs::read(&archive).unwrap()];
+        h.editor
+            .save_image(id, Some(CloseRequest::Tab(id)))
+            .unwrap();
+        h.ready();
+        h.idle();
+        assert!(matches!(h.editor.dialog, Some(Dialog::ImageCopy(_))));
+        h.key(Key::Escape, Modifiers::NONE);
+        assert!(h.editor.dialog.is_none());
+        assert!(h.book().dirty());
+        assert!(h.editor.save_image_copy(id, "../outside").is_err());
+        assert!(h.editor.save_image_copy(id, "b-transparent").is_err());
+        let taken = companion(&h.editor.root.join("taken.png"));
+        fs::write(&taken, b"another document").unwrap();
+        assert!(h.editor.save_image_copy(id, "taken").is_err());
+        assert_eq!(fs::read(&taken).unwrap(), b"another document");
+
+        h.editor.save_image(id, None).unwrap();
+        h.ready();
+        h.idle();
+        h.key(Key::Enter, Modifiers::NONE);
+        h.ready();
+        assert!(h.editor.dialog.is_none(), "{}", h.editor.status);
+        assert_eq!(h.id(), id);
+        let copy = h.editor.images.current().unwrap().path.clone();
+        assert_eq!(copy, Path::new("b-transparent — копия.png"));
+        let reopened = Book::open(&h.editor.root.join(&copy)).unwrap();
+        assert_eq!(
+            (reopened.count(), reopened.current(), reopened.fps()),
+            (2, 1, 18)
+        );
+        assert!(reopened.frame(0).layers[0].mask.is_some());
+        assert_eq!(reopened.frame(1).layers.len(), 2);
+        assert!(!h.book().dirty());
+        h.book().set_fps(24);
+        h.editor.save_image(id, None).unwrap();
+        h.ready();
+        assert_eq!(Book::open(&h.editor.root.join(&copy)).unwrap().fps(), 24);
+        assert_eq!(
+            [fs::read(path).unwrap(), fs::read(archive).unwrap()],
+            before
+        );
+    }
+}
+
+#[test]
 fn selection_toolbar_flips_only_selected_pixels_and_supports_undo() {
     let mut h = Harness::new(128, 128, true);
     h.idle();
@@ -1423,22 +1494,10 @@ impl Harness {
     fn picture(&mut self) -> Rect {
         let tab = self.editor.images.current().unwrap();
         let dims = tab.dimensions;
-        let (left, right) = if tab.editing {
-            (
-                TOOLS,
-                if self.studio.collapsed {
-                    0.
-                } else {
-                    self.studio.width
-                },
-            )
-        } else {
-            (0., 0.)
-        };
-        let canvas = Rect::from_min_max(
-            self.workspace.min + vec2(left, BAR),
-            self.workspace.max - vec2(right, INFO),
-        );
+        let mut canvas = self.workspace_layout().canvas;
+        if self.page().animation.visible {
+            canvas.max.y = timeline::panel(canvas).top() - 4.;
+        }
         self.page().view.picture(canvas, dims)
     }
 }
@@ -1666,12 +1725,12 @@ fn cancelled_color_drops_never_open_the_picker_or_leave_a_brush_mark() {
         assert!(!h.page().input.dragging(), "{action:?} at {dest:?}");
     }
     h.page().animation.visible = false;
-    // Moving out of the 10-point hold zone before the threshold abandons pickup.
+    // A fast drag can still be cancelled by moving back off the canvas.
     h.begin_swatch(FRONT);
     h.frame(vec![Event::PointerMoved(spot)]);
-    h.time += 0.4;
-    h.frame(vec![pointer(spot, false)]);
+    h.frame(vec![Event::PointerMoved(FRONT), pointer(FRONT, false)]);
     assert_eq!(h.book().live.revision, original);
+    assert!(!h.studio.tools.modal());
     assert!(!h.book().live.can_undo());
     h.book().live.visibility(0);
     let hidden = h.book().live.revision;
@@ -1692,6 +1751,56 @@ fn cancelled_color_drops_never_open_the_picker_or_leave_a_brush_mark() {
     assert_eq!(h.book().live.revision, changed);
     h.click(FRONT);
     assert!(h.studio.tools.modal());
+}
+
+#[test]
+fn immediate_swatch_drags_fill_once_even_when_events_are_coalesced() {
+    let mut h = Harness::new(640, 440, true);
+    h.idle();
+    let spot = pos2(480., 348.);
+    let original = h.book().live.revision;
+    h.studio.tools.colors = [[1., 0., 0., 1.], [0., 0., 1., 1.]];
+    for (index, swatch) in [FRONT, REAR].into_iter().enumerate() {
+        for frames in 1..=3 {
+            h.frame(vec![Event::PointerMoved(swatch)]);
+            let events = vec![
+                pointer(swatch, true),
+                Event::PointerMoved(spot),
+                pointer(spot, false),
+            ];
+            match frames {
+                1 => {
+                    h.frame(events);
+                }
+                2 => {
+                    h.frame(events[..1].to_vec());
+                    h.frame(events[1..].to_vec());
+                }
+                _ => {
+                    for event in events {
+                        h.frame(vec![event]);
+                    }
+                }
+            }
+            h.idle();
+            assert!(!h.studio.tools.modal());
+            assert!(!h.page().input.dragging());
+            assert_ne!(
+                h.book().live.revision,
+                original,
+                "swatch {index}, {frames} frames"
+            );
+            let image = h.book().live.preview();
+            let sample = |y: usize| &image.pixels[(y * 640 + 320) * 4..(y * 640 + 321) * 4];
+            assert_eq!(
+                sample(110),
+                h.studio.tools.colors[index].map(|v| (v * 255.) as u8)
+            );
+            assert_eq!(sample(330), [71, 188, 163, 175]);
+            h.key(Key::Z, Modifiers::COMMAND);
+            assert_eq!(h.book().live.revision, original);
+        }
+    }
 }
 
 #[test]
@@ -1837,3 +1946,5 @@ fn painting_uses_the_panned_picture_even_when_both_events_arrive_together() {
     assert_eq!(pixel(25, 35), [255, 0, 0, 255]);
     assert_eq!(pixel(60, 30), [71, 188, 163, 255]);
 }
+
+include!("images_ux.rs");

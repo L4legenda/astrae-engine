@@ -149,6 +149,26 @@ pub fn publish(root: &Path, path: &Path, old: Version, output: Prepared) -> Resu
     Ok(output.version)
 }
 
+/// Publish a recovery copy without replacing either half of an existing pair.
+pub fn publish_copy(root: &Path, path: &Path, output: Prepared) -> Result<Version> {
+    let _lock = Lock::idle(root)?;
+    ensure!(!occupied(&root.join(path)), "Имя изображения уже занято");
+    let pair = Pair {
+        source: path.to_owned(),
+        before: None,
+        layers_before: None,
+        after: output.version.source.context("Нет изображения")?,
+        layers_after: output.version.layers,
+    };
+    write_pair(
+        root,
+        pair,
+        &output.source.context("Нет первого кадра")?,
+        &output.layers,
+    )?;
+    Ok(output.version)
+}
+
 /// Called while holding the same project lock as rename, delete and save.
 pub fn copy(root: &Path, from: &Path, to: &Path) -> Result<()> {
     let source = fs::read(from)?;

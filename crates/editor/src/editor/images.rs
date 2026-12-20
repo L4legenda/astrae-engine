@@ -155,6 +155,20 @@ struct Loaded {
     bytes: u64,
 }
 
+pub struct ImageCopy {
+    pub tab: u64,
+    pub reason: String,
+    pub name: String,
+    pub focus: bool,
+    pub error: Option<String>,
+}
+
+struct Published {
+    save: Save,
+    version: Version,
+    path: PathBuf,
+}
+
 pub struct ImageTab {
     pub id: u64,
     pub path: PathBuf,
@@ -172,7 +186,8 @@ pub struct ImageTab {
     preview_bytes: usize,
     last_seen: Instant,
     opening: Option<Task<Loaded>>,
-    saving: Option<Task<(Save, Version)>>,
+    saving: Option<Task<Published>>,
+    explained_pair: bool,
     pub(crate) after: Option<CloseRequest>,
 }
 impl ImageTab {
@@ -348,6 +363,7 @@ impl Editor {
                 last_seen: Instant::now(),
                 opening: None,
                 saving: None,
+                explained_pair: false,
                 after: None,
             };
             tab.read(&self.root, self.images.wake.as_ref(), edit);
@@ -418,6 +434,31 @@ impl Editor {
     }
 
     pub fn save_image(&mut self, id: u64, after: Option<CloseRequest>) -> Result<()> {
+        self.write_image(id, after, None)
+    }
+
+    pub fn save_image_copy(&mut self, id: u64, name: &str) -> Result<()> {
+        let tab = self.images.get(id).context("Изображение закрыто")?;
+        ensure!(!tab.busy() && !tab.pending, "Дождитесь завершения операции");
+        let folder = tab.path.parent().context("Не удалось определить папку")?;
+        let path = self.new_png_path(folder, name)?;
+        ensure!(
+            self.images
+                .tabs
+                .iter()
+                .all(|t| t.path != path && t.path != images::companion(&path)),
+            "Файл с этим именем уже открыт"
+        );
+        self.write_image(id, None, Some(path))
+    }
+
+    fn write_image(
+        &mut self,
+        id: u64,
+        after: Option<CloseRequest>,
+        copy: Option<PathBuf>,
+    ) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         let tab = self
             .images
             .tabs
@@ -443,7 +484,7 @@ impl Editor {
             .book
             .as_mut()
             .context("Переключитесь в режим редактирования")?;
-        if !book.dirty() {
+        if !book.dirty() && copy.is_none() {
             if let Some(request) = after {
                 self.continue_close(request);
             }
@@ -451,18 +492,28 @@ impl Editor {
             return Ok(());
         }
         let snapshot = book.snapshot()?;
-        let path = tab.path.clone();
+        let is_copy = copy.is_some();
+        let path = copy.unwrap_or_else(|| tab.path.clone());
         let root = self.root.clone();
         let scanner = self.scanner.clone();
         tab.after = after;
         tab.saving = Some(Task::spawn(self.images.wake.as_ref(), move || {
-            let prepared = snapshot.prepare(&root.join(&path))?;
-            let version = crate::files::images::publish(&root, &path, snapshot.version, prepared)?;
+            let version = if is_copy {
+                let output = snapshot.prepare_copy(&path)?;
+                crate::files::images::publish_copy(&root, &path, output)?
+            } else {
+                let output = snapshot.prepare(&root.join(&path))?;
+                crate::files::images::publish(&root, &path, snapshot.version, output)?
+            };
             // Reconcile only this file. A failed scan can be retried independently.
             if let Ok(mut scan) = scanner.lock() {
-                let _ = scan.run(Some(&std::collections::BTreeSet::from([path])));
+                let _ = scan.run(Some(&std::collections::BTreeSet::from([path.clone()])));
             }
-            Ok((snapshot, version))
+            Ok(Published {
+                save: snapshot,
+                version,
+                path,
+            })
         }));
         self.status = "Сохранение изображения…".into();
         Ok(())
@@ -488,6 +539,8 @@ impl Editor {
         }
         self.images.poll_gallery(&self.root, ctx);
         let mut closes = Vec::new();
+        let mut copied = false;
+        let mut interrupted = false;
         for tab in &mut self.images.tabs {
             if let Some(result) = tab.opening.as_ref().and_then(Task::poll) {
                 tab.opening = None;
@@ -505,9 +558,16 @@ impl Editor {
                 tab.saving = None;
                 let after = tab.after.take();
                 match result {
-                    Ok((saved, version)) => {
+                    Ok(Published {
+                        save,
+                        version,
+                        path,
+                    }) => {
+                        let is_copy = tab.path != path;
+                        copied |= is_copy;
+                        tab.path = path;
                         if let Some(book) = tab.book.as_mut() {
-                            book.saved(&saved, version);
+                            book.saved(&save, version);
                         }
                         tab.bytes = self
                             .root
@@ -517,7 +577,28 @@ impl Editor {
                             .unwrap_or(0);
                         self.browser.update_file(tab.path.clone(), Some(tab.bytes));
                         self.changed_files.insert(tab.path.clone());
-                        self.status = "Изображение сохранено".into();
+                        let layered = tab.book.as_ref().is_some_and(|b| {
+                            b.count() > 1
+                                || b.live.document.layers.len() > 1
+                                || b.live
+                                    .document
+                                    .layers
+                                    .iter()
+                                    .any(|layer| layer.mask.is_some())
+                        });
+                        self.status = if is_copy
+                            || layered && !tab.explained_pair && !is_document(&tab.path)
+                        {
+                            tab.explained_pair = true;
+                            let name = tab.path.file_name().unwrap_or_default().to_string_lossy();
+                            if is_copy {
+                                format!("Копия сохранена · Слои и кадры в {name}.pastrae")
+                            } else {
+                                format!("Слои и кадры сохранены в {name}.pastrae")
+                            }
+                        } else {
+                            "Изображение сохранено".into()
+                        };
                         if let Some(req) = after {
                             if !tab.dirty() {
                                 closes.push(req);
@@ -531,16 +612,16 @@ impl Editor {
                         }
                     }
                     Err(e) => {
+                        interrupted |= after.is_some();
                         self.status = format!("Ошибка сохранения · {e:#}");
-                        self.dialog = Some(if let Some(request) = after {
-                            Dialog::ConfirmClose {
-                                request,
-                                focus: true,
-                                error: Some(self.status.clone()),
-                            }
-                        } else {
-                            Dialog::Report(vec![self.status.clone()])
-                        });
+                        let stem = tab.path.file_stem().unwrap_or_default().to_string_lossy();
+                        self.dialog = Some(Dialog::ImageCopy(ImageCopy {
+                            tab: tab.id,
+                            reason: format!("{e:#}"),
+                            name: format!("{stem} — копия"),
+                            focus: true,
+                            error: None,
+                        }));
                     }
                 }
             }
@@ -550,6 +631,12 @@ impl Editor {
             {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
+        }
+        if interrupted {
+            self.cancel_close();
+        }
+        if copied && let Err(e) = self.refresh_browser(None, true) {
+            self.status.push_str(&format!(" · {e:#}"));
         }
         for request in closes {
             self.continue_close(request);
@@ -657,23 +744,7 @@ impl Editor {
                 && u64::from(w) * u64::from(h) <= astrae_paint::MAX_PIXELS,
             "Укажите стороны от 1 до 8192 пикселей, общая площадь до 16 Мп"
         );
-        let name = spec
-            .name
-            .trim()
-            .strip_suffix(".png")
-            .unwrap_or(spec.name.trim());
-        ensure!(
-            !name.is_empty()
-                && !name.starts_with('.')
-                && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']),
-            "Недопустимое имя изображения"
-        );
-        let path = spec.folder.join(format!("{name}.png"));
-        let target = project_files::destination(&self.root, &path)?;
-        ensure!(
-            !crate::files::images::occupied(&target),
-            "Изображение с таким именем уже существует"
-        );
+        let path = self.new_png_path(&spec.folder, &spec.name)?;
         let root = self.root.clone();
         self.images.importing = Some(Task::spawn(self.images.wake.as_ref(), move || {
             let mut data = std::io::Cursor::new(Vec::new());
@@ -690,6 +761,27 @@ impl Editor {
         }));
         self.status = "Создание изображения…".into();
         Ok(())
+    }
+
+    fn new_png_path(&self, folder: &Path, name: &str) -> Result<PathBuf> {
+        let name = name.trim();
+        let name = match name.rsplit_once('.') {
+            Some((base, ext)) if ext.eq_ignore_ascii_case("png") => base.trim(),
+            _ => name,
+        };
+        ensure!(
+            !name.is_empty()
+                && !name.starts_with('.')
+                && !name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']),
+            "Недопустимое имя изображения"
+        );
+        let path = folder.join(format!("{name}.png"));
+        let target = project_files::destination(&self.root, &path)?;
+        ensure!(
+            !crate::files::images::occupied(&target),
+            "Изображение с таким именем уже существует"
+        );
+        Ok(path)
     }
 
     pub fn import_pictures(&mut self, folder: PathBuf, paths: Vec<PathBuf>) {

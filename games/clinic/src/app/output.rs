@@ -167,14 +167,15 @@ impl WindowBenchmark {
     }
 
     /// With automatic dialogue, measure the settled gameplay camera, including
-    /// the distant actor. Keep the default intro benchmark unchanged.
+    /// the distant actor. Never include the room reveal in steady-state timings.
     pub fn ready(&self, game: &crate::game::Game) -> anyhow::Result<bool> {
-        let ready = !self.auto_dialogue
-            || (!game.has_active_dialogue()
-                && (game.room != crate::rooms::Room::Office
-                    || game.office.as_ref().is_some_and(|office| {
-                        !office.flow.locks_controls() && office.camera.gameplay_ready()
-                    })));
+        let ready = game.arrival.is_none()
+            && (!self.auto_dialogue
+                || (!game.has_active_dialogue()
+                    && (game.room != crate::rooms::Room::Office
+                        || game.office.as_ref().is_some_and(|office| {
+                            !office.flow.locks_controls() && office.camera.gameplay_ready()
+                        }))));
         anyhow::ensure!(
             ready || self.start.elapsed().as_secs() < 45,
             "Window benchmark could not reach the gameplay camera"

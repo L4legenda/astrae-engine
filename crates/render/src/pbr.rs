@@ -185,6 +185,17 @@ pub enum AntiAliasing {
     Taa,
 }
 
+/// A spherical reveal measured in world units. The half-open object range
+/// stays visible from the start, using the same coverage mask as native detail.
+#[derive(Clone, Copy, Debug)]
+pub struct RadialReveal {
+    pub origin: Vec3,
+    pub extent: f32,
+    /// Normalized time, including the brief hold before the wave starts.
+    pub progress: f32,
+    pub subject: [u32; 2],
+}
+
 /// Post-processing settings for the PBR renderer. The defaults reproduce the
 /// previous in-shader ACES output (no bloom, no SSAO, neutral grading).
 #[derive(Clone, Copy, Debug)]
@@ -216,6 +227,8 @@ pub struct PostProcess {
     pub contact_shadows: Option<ContactShadows>,
     /// Blend the composite over the target using premultiplied scene coverage.
     pub transparent_background: bool,
+    /// Only opaque output has a spare alpha channel for the subject mask.
+    pub reveal: Option<RadialReveal>,
 }
 
 impl Default for PostProcess {
@@ -239,6 +252,7 @@ impl Default for PostProcess {
             deband_dither: false,
             contact_shadows: None,
             transparent_background: false,
+            reveal: None,
         }
     }
 }
@@ -386,6 +400,18 @@ struct CameraUniform {
 }
 
 impl PbrFrame<'_> {
+    pub(crate) fn reveal(&self) -> Option<RadialReveal> {
+        self.post.reveal.filter(|wave| {
+            !self.post.transparent_background
+                && wave.origin.is_finite()
+                && wave.extent.is_finite()
+                && wave.extent > 0.0
+                && (0.0..1.0).contains(&wave.progress)
+                && wave.subject[0] < wave.subject[1]
+                && wave.subject[1] as usize <= self.objects.len()
+        })
+    }
+
     fn active_contacts(&self, lit: bool) -> Option<ContactShadows> {
         self.post.contact_shadows.filter(|settings| {
             lit && settings.active()
@@ -430,7 +456,9 @@ impl CameraUniform {
             .to_cols_array_2d(),
             contact_shadows: contact_shadows.map_or([0.0; 4], ContactShadows::uniform),
             screen_uv: [1.0, 1.0, 0.0, 0.0],
-            focus: [0; 4],
+            focus: frame
+                .reveal()
+                .map_or([0; 4], |wave| [wave.subject[0], wave.subject[1], 0, 0]),
         }
     }
 }

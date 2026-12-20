@@ -1,9 +1,11 @@
 //! Image workspace. Per-document view state survives tab switches, while
 //! tools, colours, clipboard and inspector width follow the user.
 mod canvas;
+mod chrome;
 mod controls;
 mod gesture;
 mod layers;
+mod layout;
 mod palette;
 mod pose;
 mod timeline;
@@ -37,6 +39,7 @@ pub struct Studio {
     clipboard: layers::Clipboard,
     width: f32,
     collapsed: bool,
+    compact_layers: bool,
     resizing: Option<f32>,
 }
 
@@ -48,6 +51,7 @@ impl Default for Studio {
             clipboard: Default::default(),
             width: 248.,
             collapsed: false,
+            compact_layers: false,
             resizing: None,
         }
     }
@@ -67,6 +71,49 @@ struct Page {
 
 fn label(p: &Painter, at: Pos2, align: Align2, text: &str, size: f32, color: Color32) {
     p.text(at, align, text, FontId::proportional(size), color);
+}
+
+// Gold indicates the selected tool. Keep the keyboard cursor independent,
+// including on top of bright colour samples and thumbnails.
+fn keyboard_ring(ui: &Ui, r: &Response) {
+    if crate::theme::keyboard_focused(ui, r) {
+        let rect = r.rect.shrink(1.);
+        for (width, color) in [(4., WELL), (2., crate::theme::BLUE)] {
+            ui.painter()
+                .rect_stroke(rect, 4., Stroke::new(width, color), StrokeKind::Middle);
+        }
+        if r.gained_focus() {
+            r.scroll_to_me(None);
+        }
+    }
+}
+
+fn dropdown_menu<'a>(ui: &Ui, anchor: &'a Response) -> egui::Popup<'a> {
+    let popup = menu::popup(anchor);
+    if crate::theme::focus_from_keyboard(ui)
+        && ui.input(|i| i.key_pressed(Key::Escape))
+        && popup.is_open()
+    {
+        anchor.request_focus();
+    }
+    popup
+}
+
+fn lock_arrows(ui: &Ui, r: &Response) {
+    ui.memory_mut(|m| {
+        m.set_focus_lock_filter(
+            r.id,
+            egui::EventFilter {
+                vertical_arrows: true,
+                horizontal_arrows: true,
+                ..Default::default()
+            },
+        )
+    });
+}
+
+fn identify(r: &Response, name: &str, active: bool) {
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, r.enabled(), active, name));
 }
 
 fn box_at(ui: &mut Ui, rect: Rect, id: impl egui::AsIdSalt, active: bool) -> Response {
@@ -92,6 +139,7 @@ fn box_at(ui: &mut Ui, rect: Rect, id: impl egui::AsIdSalt, active: bool) -> Res
     if response.hovered() || response.is_pointer_button_down_on() {
         paint_button_fx(ui, &response, 0.75, 6.);
     }
+    keyboard_ring(ui, &response);
     response
 }
 
@@ -110,11 +158,13 @@ fn glyph(ui: &mut Ui, rect: Rect, id: &str, value: Icon, hint: &str, active: boo
         rect.center(),
         18.,
     );
+    identify(&response, hint, active);
     response.on_hover_text(hint)
 }
 
 fn button(ui: &mut Ui, rect: Rect, id: &str, text: &str, active: bool) -> Response {
     let response = box_at(ui, rect, id, active);
+    identify(&response, text, active);
     label(
         &ui.painter_at(rect),
         rect.center(),
@@ -211,35 +261,29 @@ impl Studio {
         let Some(tab) = editor.images.current_mut() else {
             return;
         };
-        let mut mode = None;
         let page = self.pages.entry(id).or_default();
         let area = ui.available_rect_before_wrap();
-        let toolbar = Rect::from_min_size(area.min, vec2(area.width(), BAR));
-        let status = Rect::from_min_size(
-            area.left_bottom() - vec2(0., INFO),
-            vec2(area.width(), INFO),
-        );
-        let body = Rect::from_min_max(toolbar.left_bottom(), status.right_top());
         let editing = tab.editing && tab.book.is_some();
-        let mut canvas = body;
-        let mut inspector = Rect::NOTHING;
-        if editing {
-            let width = if self.collapsed {
-                0.
-            } else {
-                self.width.clamp(220., 600.)
-            }
-            .min((body.width() - TOOLS - 320.).max(0.));
-            inspector = Rect::from_min_max(body.right_top() - vec2(width, 0.), body.max);
-            canvas.min.x += TOOLS;
-            canvas.max.x = inspector.left();
-        }
+        let layout::Workspace {
+            toolbar,
+            status,
+            body,
+            rail,
+            inspector,
+            mut canvas,
+        } = layout::Workspace::new(
+            area,
+            editing,
+            self.width,
+            self.collapsed,
+            self.compact_layers,
+        );
         page.view.density = ui.pixels_per_point();
         page.image.prepare(tab);
         if ui.input(|i| i.pointer.any_pressed()) {
             page.notice = None;
         }
-        ui.push_id(("image", id), |ui| {
+        let response = ui.push_id(("image", id), |ui| {
             let interactive = !blocked
                 && !tab.busy()
                 && !egui::Popup::is_any_open(ui.ctx())
@@ -259,114 +303,30 @@ impl Studio {
             p.rect_filled(body, 0., PANEL_BG);
             crate::theme::gradient(&p, status, crate::theme::CHROME_STOPS);
             p.hline(status.x_range(), status.top(), Stroke::new(1.0_f32, EDGE));
-            let switch = Rect::from_min_size(
-                toolbar.min + vec2(12., 6.),
-                vec2(if tab.editing { 136. } else { 96. }, 32.),
-            );
-            let r = box_at(ui, switch, "mode", false);
-            p.rect_filled(switch, 5., WELL);
-            label(
-                &p,
-                switch.left_center() + vec2(10., 0.),
-                Align2::LEFT_CENTER,
-                if tab.editing {
-                    "Редактирование"
-                } else {
-                    "Просмотр"
-                },
-                13.,
-                TEXT,
-            );
-            icon::paint(
-                ui,
-                Icon::Down,
-                TEXT,
-                switch.right_center() - vec2(16., 0.),
-                13.,
-            );
-            menu::popup(&r).show(|ui| {
-                if menu::item(ui, Icon::Visible, "Просмотр", "") {
-                    mode = Some(false);
-                    ui.close();
-                }
-                ui.add_enabled_ui(editable(&tab.path), |ui| {
-                    if menu::item(ui, Icon::Pencil, "Редактирование", "") {
-                        mode = Some(true);
-                        ui.close();
-                    }
-                });
-            });
-            let anim = Rect::from_min_size(switch.right_top() + vec2(12., 0.), vec2(102., 32.));
             // A smart object's contents have an independent canvas and history.
             // Switching frames here would implicitly close that nested document.
             let can_animate = editing && tab.book.as_ref().is_some_and(|b| !b.live.editing_smart());
-            if !can_animate && page.animation.visible {
-                page.animation.suspend();
+            let (context, mut mode) = chrome::header(ui, toolbar, tab, page, can_animate);
+            let film = (can_animate && page.animation.visible).then(|| timeline::panel(canvas));
+            if let Some(strip) = film {
+                canvas.max.y = strip.top() - 4.;
             }
-            ui.add_enabled_ui(can_animate, |ui| {
-                let r = box_at(ui, anim, "animation", can_animate && page.animation.visible);
-                let color = if can_animate {
-                    TEXT
-                } else {
-                    MUTED.gamma_multiply(0.5)
-                };
-                icon::paint(
-                    ui,
-                    Icon::Play,
-                    color,
-                    anim.left_center() + vec2(18., 0.),
-                    13.,
-                );
-                label(
-                    &p,
-                    anim.left_center() + vec2(30., 0.),
-                    Align2::LEFT_CENTER,
-                    "Анимация",
-                    13.,
-                    color,
-                );
-                if r.clicked() {
-                    page.animation.toggle();
+            let fold = Rect::from_min_size(canvas.right_top() + vec2(-30., 8.), Vec2::splat(28.));
+            // Keep the picture stationary while switching tools. Once the
+            // artist zooms or pans, they can still use the whole viewport.
+            page.view.fit_margins = if editing {
+                // The rotation handle extends above a full-canvas selection.
+                // Allow for its 9 pt hit radius and pixel rounding on both ends.
+                egui::epaint::MarginF32 {
+                    left: self.tools.rail_rect(canvas).right() - canvas.left() + 5.,
+                    right: canvas.right() - fold.left() + 5.,
+                    top: transform::ROTATION_ARM + 10.,
+                    bottom: 10.,
                 }
-            });
-            let show_bg = !editing || area.width() >= 1000.;
-            if show_bg {
-                let bg =
-                    Rect::from_min_size(toolbar.right_top() + vec2(-158., 6.), vec2(146., 32.));
-                let r = ui.interact(bg, ui.scope_id().with("backdrop"), Sense::click());
-                label(
-                    &p,
-                    bg.right_center() - vec2(9., 0.),
-                    Align2::RIGHT_CENTER,
-                    ["Фон: шахматный", "Фон: тёмный", "Фон: светлый"][page.view.backdrop as usize],
-                    13.,
-                    if r.hovered() { FOCUS } else { TEXT },
-                );
-                if r.clicked() {
-                    page.view.background();
-                }
-            }
-            let context = Rect::from_min_max(
-                anim.right_top() + vec2(10., 0.),
-                toolbar.right_bottom() - vec2(if show_bg { 163. } else { 8. }, 6.),
-            );
-            let info = format!(
-                "{} · {} · {} × {} px · {}{}",
-                tab.path.display(),
-                tab.path
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_uppercase(),
-                tab.dimensions.x as u32,
-                tab.dimensions.y as u32,
-                crate::browser_ui::file_size(tab.bytes),
-                if tab.book.is_none() && tab.dimensions.max_elem() > 4096. {
-                    " · Превью до 4096 px"
-                } else {
-                    ""
-                }
-            );
+            } else {
+                egui::epaint::MarginF32::same(20.)
+            };
+            let mut fold_focus = false;
             if let Some(error) = &tab.error {
                 label(
                     &p,
@@ -399,6 +359,7 @@ impl Studio {
             } else {
                 let mut hover = photo::Style::default();
                 let mut draw_overlay = false;
+                let mut selection_bar = None;
                 if tab.editing
                     && let Some(book) = tab.book.as_mut()
                 {
@@ -417,41 +378,54 @@ impl Studio {
                         } else {
                             page.animation.tick(ui, book, &mut page.notice);
                         }
-                        if pointer.is_some_and(|pt| timeline::panel(canvas).contains(pt)) {
-                            allow = false;
-                        }
                     }
-                    let fold =
-                        Rect::from_min_size(canvas.right_top() + vec2(-16., 14.), vec2(16., 18.));
                     let toggle = ui.interact(fold, ui.scope_id().with("collapse"), Sense::click());
                     if pointer.is_some_and(|pt| fold.contains(pt)) {
                         allow = false;
                     }
                     if toggle.clicked() && interactive {
-                        self.collapsed = !self.collapsed;
+                        if layout::compact(body) {
+                            self.compact_layers ^= true;
+                        } else {
+                            self.collapsed ^= true;
+                        }
+                        ui.ctx().request_repaint();
                     }
-                    toggle.on_hover_text(if self.collapsed {
+                    let hidden = inspector.width() == 0.;
+                    let hint = if hidden {
                         "Показать слои"
                     } else {
-                        "Свернуть панель"
-                    });
-                    let grip = Rect::from_min_size(inspector.min, vec2(6., inspector.height()));
-                    let resize = ui.interact(grip, ui.scope_id().with("resize"), Sense::drag());
-                    if inspector.width() > 0. && (resize.hovered() || resize.dragged()) {
-                        allow = false;
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                    }
-                    if resize.drag_started() {
-                        self.resizing = Some(inspector.width());
-                    }
-                    if resize.dragged()
-                        && let Some(width) = self.resizing
-                    {
-                        self.width = (width - resize.total_drag_delta().unwrap_or_default().x)
-                            .clamp(220., 600.);
-                    }
-                    if resize.drag_stopped() {
-                        self.resizing = None;
+                        "Свернуть слои"
+                    };
+                    identify(&toggle, hint, !hidden);
+                    fold_focus = crate::theme::keyboard_focused(ui, &toggle);
+                    toggle.on_hover_text(hint);
+                    if !hidden {
+                        let grip = Rect::from_min_size(inspector.min, vec2(6., inspector.height()));
+                        let resize = ui.interact(grip, ui.scope_id().with("resize"), Sense::drag());
+                        if resize.hovered() || resize.dragged() {
+                            allow = false;
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                        }
+                        if resize.drag_started() {
+                            self.resizing = Some(inspector.width());
+                        }
+                        if resize.dragged()
+                            && let Some(width) = self.resizing
+                        {
+                            self.width = (width - resize.total_drag_delta().unwrap_or_default().x)
+                                .clamp(220., 600.);
+                        }
+                        if resize.drag_stopped() {
+                            self.resizing = None;
+                        }
+                        crate::theme::gradient(&p, inspector, crate::theme::CHROME_STOPS);
+                        p.vline(inspector.left(), inspector.y_range(), Stroke::new(1., EDGE));
+                        p.rect_filled(
+                            Rect::from_center_size(grip.center(), vec2(2., 28.)),
+                            1.,
+                            if resize.hovered() { FOCUS } else { EDGE },
+                        );
                     }
                     let doc = &mut book.live;
                     if allow
@@ -473,9 +447,6 @@ impl Studio {
                             page.panels
                                 .keys(ui, doc, &mut self.clipboard, &mut page.notice);
                         }
-                    }
-                    if inspector.width() > 0. {
-                        crate::theme::gradient(&p, inspector, crate::theme::CHROME_STOPS);
                     }
                     ui.add_enabled_ui(
                         !page.animation.playing
@@ -499,17 +470,6 @@ impl Studio {
                     if model.is_none() {
                         page.pose.posing = false;
                     }
-                    p.vline(
-                        inspector.left(),
-                        inspector.y_range(),
-                        Stroke::new(1.0_f32, EDGE),
-                    );
-                    p.rect_filled(
-                        Rect::from_center_size(grip.center(), vec2(2., 28.)),
-                        1.,
-                        if resize.hovered() { FOCUS } else { EDGE },
-                    );
-                    let rail = Rect::from_min_max(body.min, canvas.left_bottom());
                     let can_drop = interactive
                         && model.is_none()
                         && !page.animation.playing
@@ -526,10 +486,32 @@ impl Studio {
                         page.pose
                             .toolbar(ui, rail, context, doc, model, &mut page.notice);
                     } else {
-                        self.tools.toolbar(
+                        if matches!(self.tools.tool, Tool::Select(_))
+                            && doc.document.selection.is_some()
+                            && !page.input.dragging()
+                            && !page.animation.playing
+                            && !page.transform.active()
+                        {
+                            selection_bar = page.image.selection_bar(
+                                canvas,
+                                page.view.picture(canvas, tab.dimensions),
+                                tab.dimensions,
+                            );
+                            if let Some(bar) = selection_bar
+                                && (pointer.is_some_and(|p| bar.contains(p))
+                                    || ui.input(|i| {
+                                        i.pointer.press_origin().is_some_and(|p| bar.contains(p))
+                                    }))
+                            {
+                                allow = false;
+                            }
+                        }
+                        self.tools
+                            .toolbar(ui, rail, doc, &mut page.transform, &mut page.notice);
+                        self.tools.tool_options(
                             ui,
-                            rail,
                             context,
+                            selection_bar.is_some(),
                             doc,
                             &mut page.transform,
                             &mut page.notice,
@@ -641,7 +623,7 @@ impl Studio {
                     hover.backdrop = page.view.backdrop;
                     hover.zoom = picture.width() * ui.pixels_per_point() / tab.dimensions.x.max(1.);
                     gpu.draw(&p, canvas, picture, hover);
-                    if editing && inspector.width() > 25. {
+                    if editing && layout::navigator(inspector) {
                         page.view
                             .overview(ui, canvas, inspector, tab.dimensions, gpu);
                     }
@@ -662,26 +644,45 @@ impl Studio {
                     } else if self.tools.tool == Tool::Transform {
                         page.transform.overlay(&clipped, picture, tab.dimensions);
                     }
+                    if let Some(bar) = selection_bar
+                        && matches!(self.tools.tool, Tool::Select(_))
+                        && book.live.document.selection.is_some()
+                        && !page.input.dragging()
+                    {
+                        p.rect(bar, 9., PANEL, Stroke::new(1., EDGE), StrokeKind::Inside);
+                        ui.add_enabled_ui(interactive, |ui| {
+                            self.tools.fragment_actions(
+                                ui,
+                                bar.shrink(5.),
+                                &mut book.live,
+                                &mut page.transform,
+                                &mut page.notice,
+                            );
+                        });
+                    }
                     if draw_overlay {
                         self.tools.sliders(ui, canvas);
                     }
-                    let fold =
-                        Rect::from_min_size(canvas.right_top() + vec2(-16., 14.), vec2(16., 18.));
-                    p.rect_filled(fold, 2., PANEL_BG);
+                    let hidden = inspector.width() == 0.;
+                    p.rect(
+                        fold,
+                        5.,
+                        CHROME,
+                        Stroke::new(
+                            if fold_focus { 2. } else { 1. },
+                            if fold_focus { crate::theme::BLUE } else { EDGE },
+                        ),
+                        StrokeKind::Inside,
+                    );
                     icon::paint(
                         ui,
-                        if self.collapsed {
-                            Icon::Forward
-                        } else {
-                            Icon::Back
-                        },
-                        MUTED,
+                        if hidden { Icon::Layer } else { Icon::Forward },
+                        if hidden { TEXT } else { MUTED },
                         fold.center(),
-                        10.,
+                        16.,
                     );
-                    if can_animate
+                    if let Some(strip) = film
                         && !book.live.editing_smart()
-                        && page.animation.visible
                         && !page.pose.pending()
                         && !page.transform.pending()
                     {
@@ -691,57 +692,17 @@ impl Studio {
                             && !page.input.dragging()
                             && !tab.deferred_save;
                         ui.add_enabled_ui(enabled, |ui| {
-                            page.animation.show(
-                                ui,
-                                timeline::panel(canvas),
-                                book,
-                                &mut page.notice,
-                            );
+                            page.animation.show(ui, strip, book, &mut page.notice);
                         });
                     }
                     self.tools.dialogs(ui, &mut page.notice);
                 }
             }
             tab.pending = page.pose.pending() || page.transform.pending() || page.input.pending();
-            let left = Rect::from_min_max(status.min, pos2(status.center().x, status.bottom()));
-            label(
-                &ui.painter_at(left),
-                left.left_center() + vec2(14., 0.),
-                Align2::LEFT_CENTER,
-                &info,
-                11.,
-                MUTED,
-            );
-            let advice = if tab.saving() {
-                "Сохранение…"
-            } else if editing
-                && tab
-                    .book
-                    .as_ref()
-                    .is_some_and(|book| page.pose.selected(&book.live))
-            {
-                page.pose.status_hint()
-            } else if editing && status.width() >= 1050. {
-                "Пробел или два пальца — панорама · Щипок — масштаб · Ctrl+Z — отменить · Ctrl+S — сохранить"
-            } else if editing {
-                "Пробел — панорама · Ctrl+Z — отменить · Ctrl+S — сохранить"
-            } else if status.width() >= 1050. {
-                "← → — листать · Два пальца — панорама · Щипок или колесо — масштаб · Ctrl+W — закрыть вкладку"
-            } else {
-                "← → — листать · Колесо — масштаб · Ctrl+W — закрыть вкладку"
-            };
-            let notice = page.notice.as_deref().unwrap_or(advice);
-            let right = Rect::from_min_max(pos2(left.right(), left.top()), status.max);
-            label(
-                &ui.painter_at(right),
-                status.right_center() - vec2(14., 0.),
-                Align2::RIGHT_CENTER,
-                notice,
-                11.,
-                if page.notice.is_some() { ERROR } else { MUTED },
-            );
+            chrome::status(ui, status, root, tab, page, &self.tools);
+            mode
         });
-        if let Some(edit) = mode {
+        if let Some(edit) = response.inner {
             editor.image_mode(edit);
         }
     }

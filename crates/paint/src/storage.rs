@@ -146,13 +146,19 @@ pub(crate) fn load(path: &Path) -> Result<Loaded> {
 }
 
 impl Save {
+    /// Rebuild a complete pair from the live document. A recovery copy must
+    /// not read or reuse anything from a possibly replaced source or archive.
+    pub fn prepare_copy(&self, path: &Path) -> Result<Prepared> {
+        encode(&self.frames, self.current, self.fps, None, Some(path), None)
+    }
+
     pub fn prepare(&self, path: &Path) -> Result<Prepared> {
         let native = companion(path);
-        let file = Archive::open(&native)?;
         ensure!(
             self.version.layers == digest(&native)?,
             "Слои изменены другим приложением"
         );
+        let file = Archive::open(&native)?;
         if let Some(expected) = self.version.source {
             ensure!(
                 digest(path)? == expected,

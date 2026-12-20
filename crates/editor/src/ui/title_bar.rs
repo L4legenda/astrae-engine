@@ -56,7 +56,7 @@ pub(super) fn title_contents(
     let brand = Rect::from_min_size(
         header.min,
         egui::vec2(
-            (controls.left() - header.left() - 65.).clamp(75., 190.),
+            (controls.left() - header.left() - 211.).clamp(75., 190.),
             header.height(),
         ),
     );
@@ -273,7 +273,12 @@ fn document_tab(
                         fonts.layout_no_wrap(name.to_owned(), font, TEXT).size().x
                     });
                     let (rect, open) = ui.allocate_exact_size(
-                        egui::vec2((width + 31.).clamp(120., 240.), 26.),
+                        egui::vec2(
+                            (width + 31.)
+                                .clamp(120., 240.)
+                                .min((ui.clip_rect().width() - 48.).max(100.)),
+                            26.,
+                        ),
                         egui::Sense::click(),
                     );
                     let (close_rect, close) =
@@ -291,6 +296,20 @@ fn document_tab(
                         egui::Sense::hover(),
                     );
                     let tab = open.union(close.clone()).union(background);
+                    // Reveal the active document on a switch or resize, then
+                    // leave horizontal scrolling under the user's control.
+                    if active {
+                        let key = egui::Id::unique("visible_document_tab");
+                        let state = (open.id, ui.clip_rect().width(), tab.rect.width());
+                        let changed = ui.data_mut(|d| {
+                            let previous = d.get_temp(key);
+                            d.insert_temp(key, state);
+                            previous != Some(state)
+                        });
+                        if changed {
+                            tab.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+                        }
+                    }
                     Surface::new(9.)
                         .effect(Effect::Editor { strength: 1. })
                         .paint(ui, &tab);

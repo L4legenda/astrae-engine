@@ -1,0 +1,52 @@
+running 2 tests
+test ui::images::tests::audit_extra ... DROPCHECK wait_ms=0 changed=false picker=false notice=None
+DROPCHECK wait_ms=100 changed=false picker=false notice=None
+DROPCHECK wait_ms=200 changed=false picker=false notice=None
+DROPCHECK wait_ms=250 changed=false picker=false notice=None
+DROPCHECK wait_ms=300 changed=true picker=false notice=None
+DROPCHECK wait_ms=500 changed=true picker=false notice=None
+SELECTED true
+MOVE changed=true
+MOVE undo restored=true
+DESELECTED true
+FOCUS 1 id_A016 Some([[218.0 12.0] - [338.0 38.0]])
+FOCUS 2 id_1E9D Some([[340.0 12.0] - [364.0 38.0]])
+FOCUS 3 id_A579 Some([[384.0 12.5] - [517.6 38.5]])
+FOCUS 4 id_B4C7 Some([[519.6 12.5] - [543.6 38.5]])
+FOCUS 5 id_6694 Some([[1233.0 10.0] - [1267.0 40.0]])
+FOCUS 6 id_D6A9 Some([[1197.0 10.0] - [1231.0 40.0]])
+FOCUS 7 id_327E Some([[1161.0 10.0] - [1195.0 40.0]])
+FOCUS 8 id_F0E1 Some([[0.0 867.0] - [230.0 900.0]])
+FOCUS 9 id_6C54 Some([[230.0 867.0] - [374.0 900.0]])
+FOCUS 10 id_C67E Some([[12.0 55.0] - [148.0 87.0]])
+FOCUS 11 id_166F Some([[160.0 55.0] - [262.0 87.0]])
+FOCUS 12 id_2139 Some([[1122.0 55.0] - [1268.0 87.0]])
+FOCUS 13 id_17AC Some([[1016.0 107.0] - [1032.0 125.0]])
+FOCUS 14 id_EC2C Some([[1032.0 93.0] - [1038.0 828.0]])
+FOCUS 15 id_DEB5 Some([[1243.0 264.0] - [1267.0 288.0]])
+FOCUS 16 id_DBEC Some([[1047.0 303.0] - [1069.0 329.0]])
+FOCUS 17 id_9B14 Some([[1211.0 303.0] - [1235.0 329.0]])
+FOCUS 18 id_E450 Some([[1241.0 303.0] - [1265.0 329.0]])
+FOCUS 19 id_70ED Some([[1072.0 295.0] - [1209.0 337.0]])
+FOCUS 20 id_D155 Some([[1046.5 782.5] - [1073.5 809.5]])
+FOCUS 21 id_CC47 Some([[1078.5 782.5] - [1105.5 809.5]])
+FOCUS 22 id_D75B Some([[1110.5 782.5] - [1137.5 809.5]])
+FOCUS 23 id_D7B3 Some([[1238.5 782.5] - [1265.5 809.5]])
+FOCUS 24 id_59A0 Some([[10.0 101.0] - [44.0 135.0]])
+FOCUS 25 id_103B Some([[10.0 143.0] - [44.0 177.0]])
+FOCUS 26 id_A482 Some([[10.0 185.0] - [44.0 219.0]])
+FOCUS 27 id_35FD Some([[10.0 227.0] - [44.0 261.0]])
+FOCUS 28 id_51DF Some([[10.0 269.0] - [44.0 303.0]])
+COLLAPSED true
+CLOSE cancel=true
+CREATE cancel=true
+SAVE png=true companion=true reopened=true dirty=false
+ok
+test ui::images::tests::audit_extra_context ... PALETTE cancel=true
+LOCKED Some("Для заливки выберите видимый незаблокированный слой")
+CONFLICT text="Ошибка сохранения · Оригинал изменён другим приложением" unchanged=true dirty=true
+CONFLICT closed=true
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 197 filtered out; finished in 0.82s
+

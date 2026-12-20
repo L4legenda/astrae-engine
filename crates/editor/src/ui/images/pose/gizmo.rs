@@ -36,6 +36,7 @@ struct Handle<'a> {
     joint: rig::Joint<'a>,
     at: Pos2,
     visible: bool,
+    head_detail: bool,
     color: Color32,
 }
 impl Handle<'_> {
@@ -75,6 +76,9 @@ impl Handle<'_> {
 }
 
 fn context_card(p: &Painter, canvas: Rect, active: Option<&Handle<'_>>) {
+    if canvas.width() < 640. || canvas.height() < 360. {
+        return;
+    }
     let (name, detail) = match active {
         Some(h) => (h.joint.label.as_str(), h.instruction()),
         None => ("Поза", "Тяните квадраты, чтобы двигать конечности и корпус. Выберите точку, чтобы повернуть сустав кольцом. Синие маркеры слева у модели, красные справа.".into()),
@@ -292,7 +296,7 @@ impl Projection {
         &self,
         source: &'a Source,
         value: &Reference,
-        digits: bool,
+        details: bool,
         selected: Option<&str>,
     ) -> Vec<Handle<'a>> {
         let matrix = source.matrix(value);
@@ -309,16 +313,27 @@ impl Projection {
                     Side::Right => Color32::from_rgb(255, 120, 92),
                 }
             };
-            let visible = digits
-                || !joint.part.is_digit()
+            // Hair, eyes and facial controls use very different naming schemes.
+            // Their shared head ancestor is stable across model exporters.
+            let head_detail = joint.parent.is_some_and(|i| {
+                let parent = &result[i];
+                parent.head_detail
+                    || parent.joint.part == rig::Part::Head
+                    || parent.joint.trunk == Some(Trunk::Head)
+            }) && joint.effector.is_none()
+                && joint.trunk.is_none();
+            let visible = details
                 || Some(joint.key) == selected
-                || joint
-                    .parent
-                    .is_some_and(|i| result[i].at.distance(at) > 60.);
+                || (!head_detail
+                    && (!joint.part.is_digit()
+                        || joint
+                            .parent
+                            .is_some_and(|i| result[i].at.distance(at) > 60.)));
             result.push(Handle {
                 joint,
                 at,
                 visible,
+                head_detail,
                 color,
             });
         }
@@ -336,6 +351,9 @@ fn over(handles: &[Handle<'_>], pos: Pos2) -> Option<usize> {
         .map(|p| p.0)
 }
 fn presets(canvas: Rect) -> Rect {
+    if canvas.width() < 334. || canvas.height() < 295. {
+        return Rect::from_min_size(canvas.left_bottom() + vec2(6., -38.), vec2(92., 34.));
+    }
     Rect::from_center_size(
         canvas.center_bottom() - vec2(0., 35.),
         vec2(710_f32.min(canvas.width() - 24.), 42.),
@@ -343,6 +361,46 @@ fn presets(canvas: Rect) -> Rect {
 }
 
 impl Pose {
+    #[cfg(test)]
+    pub(in crate::ui::images) fn test_controls(
+        &self,
+        doc: &PhotoDocument,
+        picture: Rect,
+    ) -> (usize, usize, Pos2, Pos2) {
+        let source = self.loaded.as_ref().unwrap();
+        let base = doc.active_layer().and_then(Reference::read).unwrap();
+        let handles = Projection::new(picture, doc).handles(
+            source,
+            &base,
+            self.details,
+            self.selected.as_deref(),
+        );
+        let head = handles
+            .iter()
+            .find(|h| h.joint.trunk == Some(Trunk::Head))
+            .unwrap();
+        let hand = handles
+            .iter()
+            .find(|h| h.joint.effector == Some(rig::Effector::Hand))
+            .unwrap();
+        let details = handles.iter().filter(|h| h.head_detail);
+        assert!(head.visible && hand.visible);
+        assert_eq!(
+            handles[over(&handles, head.at).unwrap()].joint.key,
+            head.joint.key
+        );
+        assert_eq!(
+            handles[over(&handles, hand.at).unwrap()].joint.key,
+            hand.joint.key
+        );
+        (
+            details.clone().count(),
+            details.filter(|h| h.visible).count(),
+            head.at,
+            hand.at,
+        )
+    }
+
     fn motion(
         &mut self,
         source: &Source,
@@ -354,11 +412,10 @@ impl Pose {
         let center = view.point(pos2(value.center[0], value.center[1]));
         let axes = orientation(value);
         if self.posing {
-            let handles = view.handles(source, value, self.digits, self.selected.as_deref());
+            let handles = view.handles(source, value, self.details, self.selected.as_deref());
             if let Some(i) = over(&handles, origin) {
                 let joint = &handles[i].joint;
-                self.selected = Some(joint.key.to_string());
-                self.paired = joint.side != Side::Center;
+                self.select_joint(joint);
                 if joint.trunk == Some(Trunk::Hips) {
                     return Some(Motion::Hips(source.rig.planted_feet(&value.joints)));
                 }
@@ -469,7 +526,7 @@ impl Pose {
                     return;
                 }
                 if press(Key::D) {
-                    self.digits ^= true;
+                    self.details ^= true;
                 }
             }
         }
@@ -594,7 +651,7 @@ impl Pose {
             Mode::Move | Mode::Scale => paint_axes(&p, center, self.mode == Mode::Scale),
             Mode::Pose => {
                 let handles =
-                    projection.handles(&source, &model, self.digits, self.selected.as_deref());
+                    projection.handles(&source, &model, self.details, self.selected.as_deref());
                 let active = handles
                     .iter()
                     .find(|h| Some(h.joint.key) == self.selected.as_deref());
@@ -617,7 +674,7 @@ impl Pose {
                     let selected = self.selected.as_deref() == Some(h.joint.key);
                     let radius = if selected || hover == Some(i) {
                         7.
-                    } else if h.joint.part.is_digit() {
+                    } else if h.head_detail || h.joint.part.is_digit() {
                         2.8
                     } else {
                         5.
@@ -650,7 +707,12 @@ impl Pose {
                     } else {
                         handles[i].hover_hint()
                     };
-                    let galley = p.layout_no_wrap(hint, FontId::proportional(11.), TEXT);
+                    let galley = p.layout(
+                        hint,
+                        FontId::proportional(11.),
+                        TEXT,
+                        (canvas.width() - 22.).max(1.),
+                    );
                     let size = galley.size() + vec2(14., 10.);
                     let mut pos = pt + vec2(12., 13.);
                     if pos.x + size.x > canvas.right() {
@@ -659,6 +721,7 @@ impl Pose {
                     if pos.y + size.y > canvas.bottom() {
                         pos.y = pt.y - size.y - 13.;
                     }
+                    pos = pos.max(canvas.min + Vec2::splat(3.));
                     let tag = Rect::from_min_size(pos, size);
                     p.rect_filled(tag, 4., WELL);
                     p.galley(tag.min + vec2(7., 5.), galley, TEXT);
@@ -674,13 +737,58 @@ impl Pose {
                 );
                 let compact = bar.width() < 650.;
                 row(ui, bar.shrink(5.), "pose-presets", |ui| {
+                    let tiny = bar.width() < 120.;
+                    let actions = |ui: &mut Ui, cmd: &mut Option<Edit>| {
+                        let mut command =
+                            |ui: &mut Ui, name: &str, edit: Edit, enabled, hint: &str| {
+                                if ui
+                                    .add_enabled(enabled, egui::Button::new(name))
+                                    .on_hover_text(hint)
+                                    .clicked()
+                                {
+                                    *cmd = Some(edit);
+                                    if tiny {
+                                        ui.close();
+                                    }
+                                }
+                            };
+                        command(ui, "Отразить", Edit::Mirror, true, "M");
+                        command(
+                            ui,
+                            if compact && !tiny {
+                                "Копия"
+                            } else {
+                                "На другую сторону"
+                            },
+                            Edit::Copy,
+                            active.is_some() && self.paired,
+                            "Shift+M",
+                        );
+                        command(
+                            ui,
+                            if compact && !tiny {
+                                "Сброс"
+                            } else if active.is_some() {
+                                "Сбросить сустав"
+                            } else {
+                                "Сбросить позу"
+                            },
+                            Edit::Reset,
+                            true,
+                            "Delete",
+                        );
+                    };
                     if compact {
-                        ui.menu_button("Пресеты", |ui| {
+                        ui.menu_button(if tiny { "Поза" } else { "Пресеты" }, |ui| {
                             for preset in Preset::ALL {
                                 if ui.button(preset.label()).clicked() {
                                     cmd = Some(Edit::Preset(preset));
                                     ui.close();
                                 }
+                            }
+                            if tiny {
+                                ui.separator();
+                                actions(ui, &mut cmd);
                             }
                         });
                     } else {
@@ -691,34 +799,8 @@ impl Pose {
                             }
                         }
                     }
-                    if ui.button("Отразить").on_hover_text("M").clicked() {
-                        cmd = Some(Edit::Mirror);
-                    }
-                    if ui
-                        .add_enabled(
-                            active.is_some() && self.paired,
-                            egui::Button::new(if compact {
-                                "Копия"
-                            } else {
-                                "На другую сторону"
-                            }),
-                        )
-                        .on_hover_text("Shift+M")
-                        .clicked()
-                    {
-                        cmd = Some(Edit::Copy);
-                    }
-                    if ui
-                        .button(if compact {
-                            "Сброс"
-                        } else if active.is_some() {
-                            "Сбросить сустав"
-                        } else {
-                            "Сбросить позу"
-                        })
-                        .clicked()
-                    {
-                        cmd = Some(Edit::Reset);
+                    if !tiny {
+                        actions(ui, &mut cmd);
                     }
                 });
                 if let Some(cmd) = cmd

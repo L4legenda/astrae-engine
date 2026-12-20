@@ -22,8 +22,11 @@ pub(super) fn parse(value: &str) -> Option<[f32; 3]> {
 }
 
 pub struct Picker {
-    target: usize,
+    pub(super) target: usize,
     original: [f32; 4],
+    // A sampled RGB value can sit exactly on an 8-bit rounding boundary.
+    // Convert back from HSV only after the user changes the HSV controls.
+    rgb: [f32; 3],
     h: f32,
     s: f32,
     v: f32,
@@ -32,10 +35,12 @@ pub struct Picker {
 
 impl Picker {
     pub fn new(target: usize, original: [f32; 4]) -> Self {
-        let (h, s, v) = hsv_from_rgb([original[0], original[1], original[2]]);
+        let rgb = [original[0], original[1], original[2]];
+        let (h, s, v) = hsv_from_rgb(rgb);
         Self {
             target,
             original,
+            rgb,
             h,
             s,
             v,
@@ -43,10 +48,11 @@ impl Picker {
         }
     }
     fn value(&self) -> [f32; 4] {
-        let [r, g, b] = rgb_from_hsv((self.h, self.s, self.v));
+        let [r, g, b] = self.rgb;
         [r, g, b, 1.]
     }
     fn set_rgb(&mut self, rgb: [f32; 3]) {
+        self.rgb = rgb;
         let (h, s, v) = hsv_from_rgb(rgb);
         if s > 0. {
             self.h = h;
@@ -57,12 +63,50 @@ impl Picker {
 
     fn spectrum(&mut self, ui: &mut Ui, square: Rect, hue: Rect) {
         let mut touched = false;
+        let mut focus = None;
         for (control, rect) in [square, hue].into_iter().enumerate() {
             let r = ui.interact(
                 rect,
                 ui.scope_id().with(("spectrum", control)),
                 Sense::click_and_drag(),
             );
+            let name = if control == 0 {
+                "Насыщенность и яркость"
+            } else {
+                "Цветовой тон"
+            };
+            r.widget_info(|| {
+                egui::WidgetInfo::slider(
+                    r.enabled(),
+                    if control == 0 {
+                        f64::from(self.s) * 100.
+                    } else {
+                        f64::from(self.h) * 360.
+                    },
+                    name,
+                )
+            });
+            if r.has_focus() {
+                lock_arrows(ui, &r);
+                let delta = ui.input(|i| {
+                    let step = if i.modifiers.shift { 0.1 } else { 0.01 };
+                    let axis = |a, b| f32::from(i.key_pressed(a)) - f32::from(i.key_pressed(b));
+                    vec2(
+                        axis(Key::ArrowRight, Key::ArrowLeft),
+                        axis(Key::ArrowUp, Key::ArrowDown),
+                    ) * step
+                });
+                if delta != Vec2::ZERO {
+                    if control == 0 {
+                        self.s = (self.s + delta.x).clamp(0., 1.);
+                        self.v = (self.v + delta.y).clamp(0., 1.);
+                    } else {
+                        self.h = (self.h + delta.x + delta.y).clamp(0., 1.);
+                    }
+                    touched = true;
+                }
+                focus = Some(r.clone());
+            }
             if (r.clicked() || r.is_pointer_button_down_on() || r.drag_stopped())
                 && let Some(point) = r.interact_pointer_pos()
             {
@@ -77,6 +121,7 @@ impl Picker {
             }
         }
         if touched {
+            self.rgb = rgb_from_hsv((self.h, self.s, self.v));
             self.code = hex(self.value());
         }
         let p = ui.painter();
@@ -116,6 +161,9 @@ impl Picker {
         let clip = ui.painter_at(square);
         clip.circle_stroke(at, 5., Stroke::new(3.0_f32, Color32::BLACK));
         clip.circle_stroke(at, 5., Stroke::new(1.0_f32, Color32::WHITE));
+        if let Some(focus) = &focus {
+            keyboard_ring(ui, focus);
+        }
     }
 
     fn fields(&mut self, ui: &mut Ui, origin: Pos2) {
@@ -157,6 +205,7 @@ impl Picker {
                         self.h = values[0] / 360.;
                         self.s = values[1] / 100.;
                         self.v = values[2] / 100.;
+                        self.rgb = rgb_from_hsv((self.h, self.s, self.v));
                     } else {
                         self.set_rgb(values.map(|n| n / 255.));
                     }
@@ -198,12 +247,19 @@ impl Picker {
     ) -> bool {
         let mut close = false;
         let mut accept = false;
-        let dialog = Modal::new(egui::Id::unique("image-picker"), 602.)
-            .margin(18)
+        let viewport = ctx.content_rect().size();
+        let compact = viewport.x < 658. || viewport.y < 370.;
+        let size = if compact {
+            (viewport - vec2(44., 40.)).clamp(vec2(344., 246.), vec2(480., 308.))
+        } else {
+            vec2(602., 316.)
+        };
+        let dialog = Modal::new(egui::Id::unique("image-picker"), size.x)
+            .margin(if compact { 12 } else { 18 })
             .spacing(0.)
             .backdrop_alpha(105)
             .show(ctx, |ui| {
-                let (panel, _) = ui.allocate_exact_size(vec2(602., 316.), Sense::hover());
+                let (panel, _) = ui.allocate_exact_size(size, Sense::hover());
                 let origin = panel.min;
                 let area = |x, y, w, h| Rect::from_min_size(origin + vec2(x, y), vec2(w, h));
                 label(
@@ -220,7 +276,7 @@ impl Picker {
                 );
                 if glyph(
                     ui,
-                    area(574., 0., 26., 26.),
+                    area(size.x - 28., 0., 26., 26.),
                     "close",
                     Icon::Close,
                     "Закрыть",
@@ -230,13 +286,38 @@ impl Picker {
                 {
                     close = true;
                 }
-                self.spectrum(ui, area(0., 42., 220., 220.), area(228., 42., 18., 220.));
-                self.fields(ui, origin + vec2(260., 129.));
+                let column = if compact { size.x - 158. } else { 260. };
+                let columns = if compact {
+                    ((column - 6.) / 28.).floor() as usize
+                } else {
+                    21
+                };
+                let rows = samples.len().div_ceil(columns);
+                let sample_y = if compact {
+                    size.y - 37. - 28. * rows as f32
+                } else {
+                    293.
+                };
+                let square = if compact {
+                    area(0., 38., column - 40., sample_y - 48.)
+                } else {
+                    area(0., 42., 220., 220.)
+                };
+                self.spectrum(
+                    ui,
+                    square,
+                    Rect::from_min_size(
+                        square.right_top() + vec2(8., 0.),
+                        vec2(18., square.height()),
+                    ),
+                );
+                let fields_y = if compact { size.y - 173. } else { 129. };
+                self.fields(ui, origin + vec2(column, fields_y));
                 for (i, (text, pixel)) in [("Новый", self.value()), ("Текущий", self.original)]
                     .into_iter()
                     .enumerate()
                 {
-                    let x = 260. + i as f32 * 80.;
+                    let x = column + i as f32 * 80.;
                     label(
                         ui.painter(),
                         origin + vec2(x, 42.),
@@ -245,7 +326,7 @@ impl Picker {
                         11.,
                         MUTED,
                     );
-                    let rect = area(x, 59., 72., 60.);
+                    let rect = area(x, 59., 72., fields_y - 69.);
                     ui.painter().rect(
                         rect,
                         3.,
@@ -253,35 +334,59 @@ impl Picker {
                         Stroke::new(1.0_f32, EDGE),
                         StrokeKind::Inside,
                     );
-                    if i == 1
-                        && ui
-                            .interact(rect, ui.scope_id().with("old"), Sense::click())
-                            .clicked()
-                    {
-                        *self = Self::new(self.target, self.original);
+                    if i == 1 {
+                        let reset = ui.interact(rect, ui.scope_id().with("old"), Sense::click());
+                        identify(&reset, "Вернуть исходный цвет", false);
+                        keyboard_ring(ui, &reset);
+                        if reset.on_hover_text("Вернуть исходный цвет").clicked()
+                        {
+                            *self = Self::new(self.target, self.original);
+                        }
                     }
                 }
-                let ok = area(455., 43., 124., 27.);
-                let r = ui.interact(ok, ui.scope_id().with("ok"), Sense::click());
-                ui.painter()
-                    .rect_filled(ok, 4., if r.hovered() { FOCUS } else { GOLD });
+                let action = |n: usize| {
+                    if compact {
+                        let width = (size.x - 16.) / 3.;
+                        area((2 - n) as f32 * (width + 8.), size.y - 29., width, 29.)
+                    } else {
+                        area(455., 43. + n as f32 * 36., 124., 27.)
+                    }
+                };
+                let ok = action(0);
+                let valid = parse(&self.code).is_some();
+                let r = ui
+                    .add_enabled_ui(valid, |ui| {
+                        ui.interact(ok, ui.scope_id().with("ok"), Sense::click())
+                    })
+                    .inner;
+                ui.painter().rect_filled(
+                    ok,
+                    4.,
+                    if !valid {
+                        EDGE
+                    } else if r.hovered() {
+                        FOCUS
+                    } else {
+                        GOLD
+                    },
+                );
+                identify(&r, "Выбрать цвет", false);
+                keyboard_ring(ui, &r);
                 label(
                     ui.painter(),
                     ok.center(),
                     Align2::CENTER_CENTER,
-                    "ОК",
+                    "Выбрать",
                     13.,
-                    WELL,
+                    if valid { WELL } else { MUTED },
                 );
                 if r.clicked() {
                     accept = true;
                 }
-                if button(ui, area(455., 79., 124., 27.), "cancel", "Отмена", false).clicked()
-                {
+                if button(ui, action(1), "cancel", "Отмена", false).clicked() {
                     close = true;
                 }
-                if button(ui, area(455., 115., 124., 27.), "add", "В образцы", false).clicked()
-                {
+                if button(ui, action(2), "add", "В образцы", false).clicked() {
                     let value = self.value();
                     samples.retain(|p| color(*p) != color(value));
                     samples.push(value);
@@ -289,16 +394,23 @@ impl Picker {
                         samples.remove(0);
                     }
                 }
-                label(
-                    ui.painter(),
-                    origin + vec2(0., 270.),
-                    Align2::LEFT_TOP,
-                    "Образцы",
-                    11.,
-                    MUTED,
-                );
+                if !compact {
+                    label(
+                        ui.painter(),
+                        origin + vec2(0., 270.),
+                        Align2::LEFT_TOP,
+                        "Образцы",
+                        11.,
+                        MUTED,
+                    );
+                }
                 for (i, pixel) in samples.iter().enumerate() {
-                    let rect = area(28. * i as f32, 293., 22., 22.);
+                    let rect = area(
+                        28. * (i % columns) as f32,
+                        sample_y + 28. * (i / columns) as f32,
+                        22.,
+                        22.,
+                    );
                     let r = ui.interact(rect, ui.scope_id().with(("sample", i)), Sense::click());
                     ui.painter().rect(
                         rect,
@@ -307,15 +419,23 @@ impl Picker {
                         Stroke::new(1.0_f32, if r.hovered() { FOCUS } else { EDGE }),
                         StrokeKind::Inside,
                     );
-                    if r.clicked() {
+                    keyboard_ring(ui, &r);
+                    r.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            r.enabled(),
+                            format!("Образец #{}", hex(*pixel)),
+                        )
+                    });
+                    if r.on_hover_text(format!("#{}", hex(*pixel))).clicked() {
                         self.set_rgb([pixel[0], pixel[1], pixel[2]]);
                         self.code = hex(self.value());
                     }
                 }
             });
-        if (accept || modal::key(ctx, &dialog, egui::Modifiers::NONE, Key::Enter))
-            && parse(&self.code).is_some()
-        {
+        let submit = (ctx.memory(|m| m.focused().is_none()) || ctx.text_edit_focused())
+            && modal::key(ctx, &dialog, egui::Modifiers::NONE, Key::Enter);
+        if (accept || submit) && parse(&self.code).is_some() {
             colors[self.target] = self.value();
             return true;
         }

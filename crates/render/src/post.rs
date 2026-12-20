@@ -24,6 +24,8 @@ struct PostUniform {
     inv_view_projection: [[f32; 4]; 4],
     detail_rect: [f32; 4],
     detail_output: [f32; 4],
+    reveal_sphere: [f32; 4],
+    reveal_screen: [f32; 4],
 }
 
 struct Targets {
@@ -43,6 +45,7 @@ pub(crate) struct PostProcessor {
     uniform_buffer: wgpu::Buffer,
     detail_buffer: wgpu::Buffer,
     frame_uniform: PostUniform,
+    stable_projection: Mat4,
     extract_pipeline: wgpu::RenderPipeline,
     ssao_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
@@ -62,7 +65,9 @@ impl PostProcessor {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("PBR post shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("post.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("post.wgsl"), "\n", include_str!("reveal.wgsl")).into(),
+            ),
         });
         let texture_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -246,6 +251,7 @@ impl PostProcessor {
             uniform_buffer,
             detail_buffer,
             frame_uniform: PostUniform::zeroed(),
+            stable_projection: Mat4::IDENTITY,
             composite_detail_pipeline,
             extract_pipeline,
             ssao_pipeline,
@@ -338,6 +344,7 @@ impl PostProcessor {
         size: [u32; 2],
         frame: &super::pbr::PbrFrame<'_>,
     ) -> Mat4 {
+        self.stable_projection = frame.view_projection;
         if frame.post.anti_aliasing != AntiAliasing::Taa || frame.post.transparent_background {
             self.reset_temporal_history();
             return frame.view_projection;
@@ -441,7 +448,7 @@ impl PostProcessor {
             post.ao_bias.max(0.0),
             frame.time,
         ];
-        let uniform = PostUniform {
+        let mut uniform = PostUniform {
             exposure_tonemap,
             grading,
             tint,
@@ -462,7 +469,22 @@ impl PostProcessor {
             inv_view_projection: frame.view_projection.inverse().to_cols_array_2d(),
             detail_rect: [0.0; 4],
             detail_output: [0.0; 4],
+            reveal_sphere: [0.0; 4],
+            reveal_screen: [0.0; 4],
         };
+        if let Some(wave) = frame.reveal() {
+            uniform.reveal_sphere = wave.origin.extend(wave.extent).to_array();
+            // World reconstruction uses the jittered depth projection, but
+            // screen-space particles must not follow the TAA sample pattern.
+            let clip = self.stable_projection * wave.origin.extend(1.0);
+            let ndc = clip.truncate() / clip.w.max(1e-5);
+            uniform.reveal_screen = [
+                0.5 + ndc.x * 0.5,
+                0.5 - ndc.y * 0.5,
+                wave.progress,
+                size[0] as f32 / size[1] as f32,
+            ];
+        }
         self.frame_uniform = uniform;
         gpu.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
@@ -606,6 +628,10 @@ impl PostProcessor {
             region.scale as f32,
         ];
         uniform.camera[3] = region.filter;
+        if uniform.reveal_sphere[3] > 0.0 {
+            // The native detail replay does not jitter its geometry.
+            uniform.inv_view_projection = self.stable_projection.inverse().to_cols_array_2d();
+        }
         gpu.queue
             .write_buffer(&self.detail_buffer, 0, bytemuck::bytes_of(&uniform));
         let group = self.bind_group(

@@ -150,7 +150,13 @@ impl HudState {
         1.0 - 0.005 * self.displayed
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, complete: bool, patient_count: usize) {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        complete: bool,
+        patient_count: usize,
+        opacity: f32,
+    ) {
         self.ensure_textures(ctx);
         let screen = ctx.content_rect();
         let scale = (screen.width() / 1920.0).min(screen.height() / 1080.0);
@@ -167,6 +173,7 @@ impl HudState {
             .fixed_pos(Pos2::ZERO)
             .interactable(false)
             .show(ctx, |ui| {
+                ui.multiply_opacity(opacity);
                 ui.set_min_size(screen.size());
                 ui.set_clip_rect(screen);
                 let painter = ui.painter().clone();
@@ -291,12 +298,13 @@ impl HudState {
     }
 }
 
-pub fn travel_hint(ctx: &egui::Context, text: &str) {
+pub fn travel_hint(ctx: &egui::Context, text: &str, opacity: f32) {
     let screen = ctx.content_rect();
-    let painter = ctx.layer_painter(egui::LayerId::new(
+    let mut painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Middle,
         egui::Id::unique("travel_hint"),
     ));
+    painter.set_opacity(opacity);
     let scale = (screen.width() / 1920.0).min(screen.height() / 1080.0);
     if scale <= 0.0 {
         return;

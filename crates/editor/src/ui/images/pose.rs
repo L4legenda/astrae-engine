@@ -160,7 +160,8 @@ pub struct Pose {
     paired: bool,
     layer: Option<LayerId>,
     drag: Option<Gesture>,
-    digits: bool,
+    details: bool,
+    joint_query: Option<String>,
     last: Option<Reference>,
 }
 
@@ -176,7 +177,7 @@ impl Pose {
             return "V — переместить · R — повернуть · S — масштаб · Пробел — панорама";
         }
         if self.selected.is_none() {
-            "Выберите сустав · Тяните квадраты для позирования · M — отразить позу · D — пальцы"
+            "Выберите сустав · Тяните квадраты для позирования · M — отразить позу · D — детали"
         } else if self.paired {
             "Кольцо — повернуть · Shift — шаг · Del — сбросить сустав · Shift+M — на другую сторону · Esc — снять выбор"
         } else {
@@ -198,6 +199,72 @@ impl Pose {
     pub fn selected(&self, doc: &PhotoDocument) -> bool {
         !doc.mask_target && doc.active_layer().and_then(Reference::read).is_some()
     }
+    fn select_joint(&mut self, joint: &rig::Joint<'_>) {
+        self.selected = Some(joint.key.into());
+        self.paired = joint.side != Side::Center;
+    }
+
+    /// Coincident controls such as the jaw and the base of the tongue
+    /// cannot always be separated by zooming in.
+    fn joint_picker(&mut self, ui: &mut Ui, source: &Source, model: &Reference) {
+        ui.set_width(242.);
+        let opening = self.joint_query.is_none();
+        let query = self.joint_query.get_or_insert_default();
+        let search = ui.add(
+            egui::TextEdit::singleline(query)
+                .desired_width(f32::INFINITY)
+                .hint_text("Найти сустав или кость"),
+        );
+        if opening {
+            search.request_focus();
+        }
+        let query = query.trim().to_lowercase();
+        let joints = source.rig.joints(&model.joints);
+        // Number repeated names before filtering so a particular spine bone
+        // has the same number in search results and in the complete list.
+        let mut names = HashMap::new();
+        for joint in &joints {
+            names.entry(&joint.label).or_insert((0, 0)).0 += 1;
+        }
+        let mut items = Vec::new();
+        for joint in &joints {
+            let (count, index) = names.get_mut(&joint.label).unwrap();
+            *index += 1;
+            let label = if *count > 1 {
+                format!("{} · {index}", joint.label)
+            } else {
+                joint.label.clone()
+            };
+            if query.is_empty()
+                || label.to_lowercase().contains(&query)
+                || joint.name.to_lowercase().contains(&query)
+            {
+                items.push((joint, label));
+            }
+        }
+        if items.is_empty() {
+            ui.weak("Сустав не найден");
+            return;
+        }
+        let enter = search.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let mut scroll = egui::ScrollArea::vertical()
+            .max_height((ui.ctx().content_rect().height() * 0.55).min(360.));
+        if search.changed() {
+            scroll = scroll.vertical_scroll_offset(0.);
+        }
+        scroll.show(ui, |ui| {
+            let single = items.len() == 1;
+            for (joint, label) in items {
+                let active = self.selected.as_deref() == Some(joint.key);
+                let item = egui::Button::selectable(active, label).truncate();
+                if ui.add(item).on_hover_text(joint.name).clicked() || (single && enter) {
+                    self.select_joint(joint);
+                    ui.close();
+                }
+            }
+        });
+    }
+
     fn mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.posing = mode == Mode::Pose;
@@ -487,8 +554,7 @@ impl Pose {
         .into_iter()
         .enumerate()
         {
-            let rect =
-                Rect::from_min_size(rail.min + vec2(10., 8. + 42. * i as f32), Vec2::splat(34.));
+            let rect = layout::tool(rail, i);
             ui.add_enabled_ui(mode != Mode::Pose || rigged, |ui| {
                 if glyph(ui, rect, name, icon, name, self.mode == mode).clicked() {
                     self.mode(mode);
@@ -511,6 +577,22 @@ impl Pose {
             return;
         };
         if self.posing {
+            row(ui, context, "pose-options", |ui| {
+                if controls::option(ui, "Детали · D", self.details)
+                    .on_hover_text("Показать мелкие суставы головы, волос и пальцев")
+                    .clicked()
+                {
+                    self.details ^= true;
+                }
+                if !self.details
+                    || ui
+                        .menu_button("Суставы", |ui| self.joint_picker(ui, &source, model))
+                        .inner
+                        .is_none()
+                {
+                    self.joint_query = None;
+                }
+            });
             return;
         }
         let mut value = self

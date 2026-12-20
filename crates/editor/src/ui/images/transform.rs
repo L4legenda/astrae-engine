@@ -10,6 +10,9 @@ use astrae_paint::{
 use glam::Vec2 as Point;
 use math::{TransformMode as Mode, frame_quad, handles, hit, transformed_quad};
 
+/// Keep the entire rotation target inside a fitted viewport.
+pub(super) const ROTATION_ARM: f32 = 24.;
+
 type Quad = [Point; 4];
 type Output = (Document, Rgba8Image, bool);
 #[derive(Default)]
@@ -242,9 +245,10 @@ impl Transform {
         if self.state.as_ref().is_some_and(|s| !s.current(doc)) {
             self.state = None;
         }
+        let area = ui.max_rect();
+        let compact = area.width() < 685.;
         let selected = MODES.iter().find(|v| v.0 == self.mode).unwrap().1;
-        use controls::option;
-        let dropdown = option(ui, &format!("{selected}     "), false);
+        let dropdown = controls::option(ui, &format!("{selected}     "), false);
         icon::paint(
             ui,
             Icon::Down,
@@ -252,13 +256,52 @@ impl Transform {
             dropdown.rect.right_center() - vec2(11., 0.),
             12.,
         );
-        menu::popup(&dropdown).show(|ui| {
+        dropdown_menu(ui, &dropdown).show(|ui| {
             for (mode, name) in MODES {
                 if ui.selectable_value(&mut self.mode, mode, name).clicked() {
                     ui.close();
                 }
             }
         });
+        if compact {
+            let more = controls::option(ui, if area.width() < 405. { "…" } else { "Ещё" }, false)
+                .on_hover_text("Отражение, поворот и параметры");
+            dropdown_menu(ui, &more)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.vertical(|ui| self.options(ui, true));
+                });
+        } else {
+            self.options(ui, false);
+        }
+        if self.state.is_some() {
+            let cancel =
+                Rect::from_center_size(area.right_center() - vec2(38., 0.), vec2(76., 30.));
+            let accept =
+                Rect::from_center_size(cancel.left_center() - vec2(53., 0.), vec2(96., 30.));
+            let apply =
+                button(ui, accept, "transform-apply", "Применить", true).on_hover_text("Enter");
+            let cancel =
+                button(ui, cancel, "transform-cancel", "Отмена", false).on_hover_text("Esc");
+            // A keyboard shortcut may start the transform while an unrelated
+            // tool still has focus. Enter should confirm the new operation.
+            if crate::theme::focus_from_keyboard(ui)
+                && ui.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::T))
+            {
+                apply.request_focus();
+            }
+            if apply.clicked() {
+                self.apply(doc, notice);
+            } else if cancel.clicked() {
+                self.cancel(doc);
+            }
+        } else if controls::option(ui, "Выбрать слой", false).clicked() {
+            self.start(doc, notice);
+        }
+    }
+
+    fn options(&mut self, ui: &mut Ui, full_names: bool) {
+        use controls::option;
         if option(ui, "Пропорции", !self.unlinked)
             .on_hover_text("Сохранять пропорции")
             .clicked()
@@ -271,36 +314,32 @@ impl Transform {
         {
             self.nearest ^= true;
         }
-        if let Some(state) = self.state.as_mut() {
-            for (axis, name, help) in [
-                (0, "↔", "Отразить по горизонтали"),
-                (1, "↕", "Отразить по вертикали"),
-                (2, "−90°", "Повернуть влево"),
-                (3, "+90°", "Повернуть вправо"),
-            ] {
-                if option(ui, name, false).on_hover_text(help).clicked() {
-                    let [a, b, c, d] = state.quad;
-                    let center = (a + b + c + d) * 0.25;
-                    state.quad = match axis {
-                        0 => [b, a, d, c],
-                        1 => [d, c, b, a],
-                        _ => state.quad.map(|p| {
-                            center + (p - center).perp() * if axis == 2 { -1. } else { 1. }
-                        }),
-                    };
-                }
-            }
-            if option(ui, "Применить", false)
-                .on_hover_text("Enter")
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        for (axis, name, help) in [
+            (0, "↔", "Отразить по горизонтали"),
+            (1, "↕", "Отразить по вертикали"),
+            (2, "−90°", "Повернуть влево"),
+            (3, "+90°", "Повернуть вправо"),
+        ] {
+            if option(ui, if full_names { help } else { name }, false)
+                .on_hover_text(help)
                 .clicked()
             {
-                self.apply(doc, notice);
+                let [a, b, c, d] = state.quad;
+                let center = (a + b + c + d) * 0.25;
+                state.quad = match axis {
+                    0 => [b, a, d, c],
+                    1 => [d, c, b, a],
+                    _ => state
+                        .quad
+                        .map(|p| center + (p - center).perp() * if axis == 2 { -1. } else { 1. }),
+                };
+                if full_names {
+                    ui.close();
+                }
             }
-            if option(ui, "Отмена", false).on_hover_text("Esc").clicked() {
-                self.cancel(doc);
-            }
-        } else if option(ui, "Выбрать слой", false).clicked() {
-            self.start(doc, notice);
         }
     }
     pub fn handle(

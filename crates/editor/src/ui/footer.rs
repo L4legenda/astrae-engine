@@ -44,6 +44,14 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
         }
     }
     paint_button_fx(ui, &toggle, 1., 0.);
+    if theme::keyboard_focused(ui, &toggle) {
+        painter.rect_stroke(
+            browser.shrink(2.),
+            3.,
+            Stroke::new(1., FOCUS),
+            egui::StrokeKind::Inside,
+        );
+    }
     let center = browser.center().y;
     let icon = Rect::from_center_size(pos2(browser.left() + 18., center), Vec2::splat(16.));
     icon::paint_rect(ui, Icon::Folder, theme::FOLDER, icon);
@@ -128,30 +136,6 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
             MUTED,
         );
     }
-    let mut end = sound.right();
-    if rect.width() >= 650. {
-        let generation = Rect::from_min_size(
-            pos2(sound.right() + 5., browser.top()),
-            vec2(127., browser.height()),
-        );
-        ui.interact(
-            generation,
-            ui.scope_id().with("generation_unavailable"),
-            Sense::hover(),
-        )
-        .on_hover_text("3D-генерация пока недоступна в Astrae");
-        let icon = Rect::from_center_size(pos2(generation.left() + 18., center), Vec2::splat(16.));
-        icon::paint_rect(ui, Icon::Box, FOCUS, icon);
-        painter.text(
-            pos2(icon.right() + 7., center),
-            Align2::LEFT_CENTER,
-            "3D генерация",
-            FontId::proportional(13.),
-            TEXT,
-        );
-        end = generation.right();
-    }
-
     let notice_right = if let Some(dirty) = editor
         .active_scene()
         .map(|t| t.dirty_for_display())
@@ -177,16 +161,17 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
         rect.right() - 8.
     };
     let notice = Rect::from_min_max(
-        pos2(end + 8., rect.top()),
+        pos2(sound.right() + 8., rect.top()),
         pos2(notice_right, rect.bottom()),
     );
     if !editor.status.is_empty() && notice.is_positive() {
-        painter.with_clip_rect(notice).text(
-            pos2(notice.right(), center),
-            Align2::RIGHT_CENTER,
-            &editor.status,
-            FontId::proportional(11.),
-            MUTED,
-        );
+        use crate::components::text::{self, TextWrap};
+        let width = text::size(ui, &editor.status, 11.).x;
+        let line = notice.with_min_x((notice.right() - width - 1.).max(notice.left()));
+        text::paint(ui, line, &editor.status, 11., MUTED, TextWrap::SingleLine);
+        if width > notice.width() {
+            ui.interact(notice, ui.scope_id().with("editor-status"), Sense::hover())
+                .on_hover_text(&editor.status);
+        }
     }
 }

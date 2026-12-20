@@ -420,6 +420,7 @@ fn lighting_settings(
         deband_dither: false,
         contact_shadows: None,
         transparent_background: false,
+        reveal: None,
     };
     (lights, ambient, post)
 }

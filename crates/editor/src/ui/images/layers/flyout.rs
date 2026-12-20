@@ -248,7 +248,12 @@ impl Inspector {
                             .is_some_and(|pt| !area.response.rect.contains(pt))
             }) {
                 next = Some(Cancel);
-            } else if !ctx.text_edit_focused() && form && ctx.input(|i| i.key_pressed(Key::Enter)) {
+            } else if next.is_none()
+                && !ctx.text_edit_focused()
+                && form
+                && !(crate::theme::focus_from_keyboard(ui) && ui.memory(|m| m.focused().is_some()))
+                && ctx.input(|i| i.key_pressed(Key::Enter))
+            {
                 next = Some(Apply);
             }
         }
@@ -479,17 +484,11 @@ impl Inspector {
             Command("layer.layerStyle.blendingOptions"),
             next,
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.;
             let mut set = None;
             for value in doc::LabelColor::ALL {
-                let (rect, response) = ui.allocate_exact_size(Vec2::splat(16.), Sense::click());
-                ui.painter()
-                    .circle_filled(rect.center(), 6., tree::mark(value));
-                if layer.label == value {
-                    ui.painter()
-                        .circle_stroke(rect.center(), 7., Stroke::new(1.0_f32, TEXT));
-                }
-                if response.clicked() {
+                if tree::color_button(ui, value, layer.label == value) {
                     set = Some(value);
                 }
             }

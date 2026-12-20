@@ -84,7 +84,7 @@ if ($env:ASTRAE_PICK_PROJECT_FILE -eq '1') {
     Ok((!path.is_empty()).then(|| PathBuf::from(path)))
 }
 
-pub(super) fn reveal(path: &Path) -> Result<()> {
+pub(crate) fn reveal(path: &Path) -> Result<()> {
     ensure!(path.is_dir(), "Папка {} недоступна", path.display());
     #[cfg(target_os = "macos")]
     let mut command = Command::new("/usr/bin/open");
