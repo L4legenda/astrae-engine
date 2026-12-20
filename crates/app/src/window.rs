@@ -18,7 +18,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::game_loop::{Controls, GameLoop};
 use crate::runtime::{CameraUpdate, Runtime};
-use crate::scene_renderer::SceneRenderer;
+use astrae_runtime::SceneRenderer;
 
 pub fn run(scene: Scene, assets: &mut Assets) -> Result<()> {
     run_runtime(Runtime::new(scene, assets), assets)

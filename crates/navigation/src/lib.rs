@@ -1,6 +1,12 @@
-//! Floor navigation and ray queries, independent of game levels and rendering.
-use glam::{Quat, Vec2, Vec3};
+//! Floor navigation, path following and ray queries, independent of game levels and rendering.
+mod movement;
+mod queries;
+pub use movement::{PathFollower, WalkProfile};
+pub use queries::{first_box_hit, hit_vertical_capsule, ray_box};
+
+use glam::Vec2;
 use std::collections::VecDeque;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect2 {
     pub min: Vec2,
@@ -228,54 +234,6 @@ impl NavGrid {
     }
 }
 
-/// Ray/oriented-box intersection in the box's local frame.
-pub fn ray_box(
-    origin: Vec3,
-    direction: Vec3,
-    center: Vec3,
-    half: Vec3,
-    rotation: Quat,
-    limit: f32,
-) -> Option<f32> {
-    let local_rotation = rotation.inverse();
-    let origin = local_rotation * (origin - center);
-    let direction = local_rotation * direction;
-    first_box_hit(
-        origin.to_array(),
-        direction.to_array(),
-        (-half).to_array(),
-        half.to_array(),
-        limit,
-    )
-}
-
-pub fn first_box_hit<const AXES: usize>(
-    origin: [f32; AXES],
-    direction: [f32; AXES],
-    min: [f32; AXES],
-    max: [f32; AXES],
-    limit: f32,
-) -> Option<f32> {
-    let mut enter = 0.0_f32;
-    let mut leave = limit;
-    for axis in 0..AXES {
-        if direction[axis].abs() <= f32::EPSILON {
-            if origin[axis] < min[axis] || origin[axis] > max[axis] {
-                return None;
-            }
-            continue;
-        }
-        let near = (min[axis] - origin[axis]) / direction[axis];
-        let far = (max[axis] - origin[axis]) / direction[axis];
-        enter = enter.max(near.min(far));
-        leave = leave.min(near.max(far));
-        if enter > leave {
-            return None;
-        }
-    }
-    Some(enter)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,20 +251,5 @@ mod tests {
         }
         assert_eq!(point, goal);
         assert!(NavGrid::new(Vec2::ZERO, Vec2::ONE, 0., vec![], vec![]).is_none());
-    }
-    #[test]
-    fn ray_distance_respects_rotation_and_limit() {
-        let hit = |limit| {
-            ray_box(
-                Vec3::ZERO,
-                Vec3::X,
-                Vec3::X * 5.,
-                Vec3::new(1., 1., 2.),
-                Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
-                limit,
-            )
-        };
-        assert!(hit(2.).is_none());
-        assert!((hit(10.).unwrap() - 3.).abs() < 1e-5);
     }
 }

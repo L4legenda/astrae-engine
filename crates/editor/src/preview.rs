@@ -438,6 +438,6 @@ mod tests {
 
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../ai-tests/editor/clinic_preview.rs"
+        "/../../ai-tests/editor/project_preview.rs"
     ));
 }

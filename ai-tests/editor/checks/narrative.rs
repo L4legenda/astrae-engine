@@ -396,12 +396,16 @@ fn malformed_story_never_replaces_the_active_tab() {
 }
 
 #[test]
-#[ignore = "set ASTRAE_CLINIC_ASSETS to the original project assets"]
-fn shipped_dialogues_can_be_edited_previewed_and_reopened_without_losing_metadata() {
-    let source = std::path::PathBuf::from(std::env::var_os("ASTRAE_CLINIC_ASSETS").unwrap());
+fn external_project_dialogues_keep_metadata_after_edit_and_preview() {
+    let fixture = super::external_project::fixture();
+    let source = &fixture.root;
+    let extension = &fixture.extension;
     let (temp, root) = project();
     let mut docs = Vec::new();
-    let mut folders = vec![std::path::PathBuf::from("dialogue")];
+    let mut folders = Vec::new();
+    if source.join("dialogue").is_dir() {
+        folders.push(std::path::PathBuf::from("dialogue"));
+    }
     while let Some(folder) = folders.pop() {
         fs::create_dir_all(root.join(&folder)).unwrap();
         for entry in fs::read_dir(source.join(&folder)).unwrap() {
@@ -424,12 +428,14 @@ fn shipped_dialogues_can_be_edited_previewed_and_reopened_without_losing_metadat
             fs::copy(source.join(file), root.join(file)).unwrap();
         }
     }
+    let mut manifest = crate::project_manifest::Manifest::new("Test".into());
+    manifest.game = extension.clone();
+    fs::write(
+        temp.path().join(crate::project_manifest::FILE_NAME),
+        manifest.bytes().unwrap(),
+    )
+    .unwrap();
     let mut editor = Editor::new(temp.path(), "player".into()).unwrap();
-    let manifest = temp.path().join("project.astraengine");
-    let mut config: serde_json::Value =
-        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-    config["game"] = "clinic".into();
-    fs::write(&manifest, serde_json::to_vec(&config).unwrap()).unwrap();
     let ctx = egui::Context::default();
     crate::theme::style(&ctx);
     let mut counts = (0, 0);
@@ -486,12 +492,16 @@ fn shipped_dialogues_can_be_edited_previewed_and_reopened_without_losing_metadat
         editor.close_story(id);
         let file = Content::read(&root, &path).unwrap();
         if is_dialogue {
-            let before: serde_json::Value =
-                serde_json::from_slice(&fs::read(source.join(&path)).unwrap()).unwrap();
+            let Content::Dialogue(before) = Content::read(source, &path).unwrap() else {
+                panic!()
+            };
             let Content::Dialogue(d) = file else { panic!() };
-            assert_eq!(d.extensions["clinic"], before["clinic"]);
+            assert_eq!(d.extensions, before.extensions);
             assert!(d.nodes.iter().any(|n| n.text.ends_with("[/i]")));
-            let mut library = astrae_dialogue::DialogueLibrary::new(&root).with_extension("clinic");
+            let mut library = astrae_dialogue::DialogueLibrary::new(&root);
+            if let Some(key) = extension {
+                library = library.with_extension(key);
+            }
             let data = library
                 .load(&path.to_string_lossy().replace('\\', "/"))
                 .unwrap();
@@ -507,7 +517,7 @@ fn shipped_dialogues_can_be_edited_previewed_and_reopened_without_losing_metadat
         "Reopened {} dialogues and {} characters",
         counts.0, counts.1
     );
-    assert!(counts.0 >= 10 && counts.1 >= 4);
+    assert!(counts.0 >= fixture.cases.min_dialogues && counts.1 >= fixture.cases.min_characters);
 }
 
 fn visible_picker_rows(out: &egui::FullOutput) -> Vec<egui::Rect> {

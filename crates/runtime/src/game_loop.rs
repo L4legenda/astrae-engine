@@ -1,0 +1,11 @@
+pub use astrae_clock::{FixedClock as GameLoop, STEP_SECONDS as STEP};
+use glam::Vec3;
+
+#[derive(Clone, Copy, Default)]
+pub struct Controls {
+    pub movement: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub fast: bool,
+    pub interact: bool,
+}

@@ -741,7 +741,7 @@ use anyhow::{Context, Result, bail};
 use runtime::DialogueData;
 
 /// Loads and caches dialogue documents by their logical id, e.g. `intro`,
-/// `cases/ayano_report` or a full asset path ending in `.dialog`.
+/// `chapter/intro` or a full asset path ending in `.dialog`.
 pub struct DialogueLibrary {
     extension: String,
     root: std::path::PathBuf,

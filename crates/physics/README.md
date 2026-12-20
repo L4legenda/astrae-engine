@@ -118,9 +118,3 @@ cargo astrae test --locked --release -p astrae-physics --features nedo --test ne
 ```
 
 Последняя команда требует Metal или Vulkan. Она сравнивает результат трёх итераций сети с эталоном, проверяет сброс после телепортации и затем рассчитывает 120 тиков ткани на движущихся креплениях. Чтобы воспроизвести эталон, запустите [nedo_reference.py](tests/nedo_reference.py) с путём к исходному файлу `2026-12-05.pt`. Только этому скрипту нужен NumPy.
-
-Отдельный [тест Clinic](../../games/clinic/src/character/garment_test.rs) запускает анимацию ходьбы, двигает капсулы ног и проверяет положение воротника и подола на протяжении 180 тиков. Ему нужны ресурсы соседнего проекта `Clinic-of-desires-astrae/assets`. Другой путь можно задать в переменной `CLINIC_ASSETS`. Сначала настройте общий каталог вывода по [инструкции Clinic](../../games/clinic/AGENTS.md).
-
-```sh
-cargo astrae test --locked --manifest-path games/clinic/Cargo.toml walking_character_drives_robe -- --nocapture
-```

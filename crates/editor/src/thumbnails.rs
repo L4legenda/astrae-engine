@@ -354,7 +354,7 @@ mod tests {
 
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../ai-tests/editor/clinic_thumbnails.rs"
+        "/../../ai-tests/editor/project_thumbnails.rs"
     ));
 
     #[test]

@@ -706,10 +706,8 @@ impl Display {
                 self.pending_capture = Some(readback.map());
             }
         }
-        if !frame_presented {
-            if let Some(shot) = shot {
-                shot.fail("Поверхность окна ещё не готова");
-            }
+        if !frame_presented && let Some(shot) = shot {
+            shot.fail("Поверхность окна ещё не готова");
         }
         if self.surface.occluded() {
             self.repaint.surface_hidden(std::time::Instant::now());

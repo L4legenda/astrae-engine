@@ -274,7 +274,7 @@ impl Smaa {
             (1, "SMAA weights", &t.weights, false),
             (output, "SMAA neighborhood blending", target, transparent),
         ] {
-            let stencil = (index < 2).then(|| wgpu::RenderPassDepthStencilAttachment {
+            let stencil = (index < 2).then_some(wgpu::RenderPassDepthStencilAttachment {
                 view: &t.stencil,
                 depth_ops: None,
                 stencil_ops: Some(wgpu::Operations {

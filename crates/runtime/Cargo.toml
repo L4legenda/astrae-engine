@@ -1,0 +1,14 @@
+[package]
+name = "astrae-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+astrae-assets.workspace = true
+astrae-ecs.workspace = true
+astrae-render.workspace = true
+glam.workspace = true
+astrae-clock.workspace = true
+wgpu.workspace = true

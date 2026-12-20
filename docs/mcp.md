@@ -125,7 +125,7 @@ args = ['--editor-project', 'G:\Astrae-engine']
 | `scene_select` | Версия и `targets` из числовых ID узлов, `"camera"` или `"environment"`. Пустой список сбрасывает выбор. `focus: true` наводит вид. |
 | `scene_edit` | Версия и `ops`. Возвращает списки созданных, затронутых и удалённых ID. |
 | `scene_view` | `tab_id`, свободная камера `position`, `target` или `focus`, режим `wire`, `solid`, `material` или `rendered`. Изменение ракурса не затрагивает камеру документа. |
-| `scene_play` | `tab_id` и `action` из `start`, `status`, `stop`. При запуске передайте `expected_revision`. F5 использует обычный плеер редактора. Источник указан в `source`. |
+| `scene_play` | `tab_id` и `action` из `start`, `status`, `stop`. При запуске передайте `expected_revision`. F5 использует обычный плеер редактора. Пока ресурсы готовятся, `playing` и `preparing` равны `true`. Команда `stop` отменяет отложенный запуск. После старта плеера `preparing` становится `false`. В обоих состояниях `source`, `tab_id` и `revision` относятся к исходной сцене. |
 
 Операции `scene_edit` включают `add_node`, `add_model` (GLB/FBX), `add_instance`, `add_light`, `add_camera`, `duplicate`, `delete`, `rename`, `set_transform`, `reparent`, `set_visibility`, `set_camera`, `set_light` и `set_environment`. Углы задаются в градусах, пространство преобразований — `local` или `world`. Для `reparent` укажите `inside`, `before` или `after` с `target_id` либо `root` без цели. По умолчанию редактор сохраняет мировую позу. Если она требует сдвиговой деформации, операция отклоняется. `keep_world: false` сохраняет локальное преобразование. Унаследованные узлы вложенной сцены редактируются в исходном документе.
 

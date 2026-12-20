@@ -4,6 +4,8 @@ use std::{fs, path::PathBuf};
 mod browser;
 #[path = "checks/deletion.rs"]
 mod deletion;
+#[path = "checks/external_project.rs"]
+pub(crate) mod external_project;
 #[path = "checks/import.rs"]
 mod import;
 #[path = "checks/narrative.rs"]

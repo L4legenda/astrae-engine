@@ -272,14 +272,14 @@ mod tests {
 
     #[test]
     fn game_field_is_optional_and_validated() {
-        let mut manifest = Manifest::new("Clinic".into());
+        let mut manifest = Manifest::new("Sample".into());
         let bytes = manifest.bytes().unwrap();
         assert!(!String::from_utf8_lossy(&bytes).contains("\"game\""));
-        manifest.game = Some("clinic".into());
+        manifest.game = Some("sample".into());
         let bytes = manifest.bytes().unwrap();
         let parsed: Manifest = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed.game.as_deref(), Some("clinic"));
-        for invalid in ["", "../escape", "clinic/desires", "clinic desires"] {
+        assert_eq!(parsed.game.as_deref(), Some("sample"));
+        for invalid in ["", "../escape", "sample/game", "sample game"] {
             manifest.game = Some(invalid.into());
             assert!(manifest.bytes().is_err(), "{invalid:?} must be rejected");
         }

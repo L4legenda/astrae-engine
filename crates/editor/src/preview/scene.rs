@@ -119,7 +119,6 @@ impl PreviewScene {
             .is_some_and(|path| files.contains(path))
             || (self.last_source.is_some()
                 && (files.contains(&root.join(SCENE_LIGHT_PROBE))
-                    || files.contains(&root.join(astrae_assets::authoring::LEGACY_LIGHT_PROBE))
                     || self
                         .legacy_lighting
                         .as_ref()

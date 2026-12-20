@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 import shutil
 import tempfile
 import subprocess
@@ -16,10 +17,11 @@ def metadata(manifest):
          "--locked", "--format-version", "1"], cwd=ROOT))
 
 
-def runtime_dependencies(package):
+def runtime_dependencies(package, *, workspace_only=True):
+    depth = ["--depth", "workspace"] if workspace_only else []
     # Cargo metadata lists optional dependencies even when their feature is off.
     tree = subprocess.check_output(
-        ["cargo", "tree", "--locked", "-p", package, "--depth", "workspace",
+        ["cargo", "tree", "--locked", "-p", package, *depth,
          "--edges", "normal,build", "--prefix", "none", "--format", "{p}"],
         cwd=ROOT, encoding="utf-8")
     return {line.split()[0] for line in tree.splitlines() if line.strip()} - {package}
@@ -33,6 +35,8 @@ def verify_build_guide(guide):
 
 
 def verify():
+    if (ROOT / "games").exists():
+        raise ValueError("Keep game projects outside the engine checkout")
     verify_build_guide(ROOT / "AGENTS.md")
     verify_build_guide(ROOT / "crates/editor/templates/project-agents.md")
     engine = metadata(ROOT / "Cargo.toml")
@@ -86,19 +90,67 @@ def verify():
             raise ValueError(f"{name} must use the shared protocol without importing {other}")
     if closure("astrae-editor-protocol"):
         raise ValueError("Editor protocol must remain independent of engine libraries")
-    for project in sorted((ROOT / "games").glob("*/")):
-        manifest = project / "Cargo.toml"
-        if not manifest.is_file() and not (project / "project.astraengine").is_file():
-            continue
-        verify_build_guide(project / "AGENTS.md")
-        if not manifest.is_file():
-            continue
-        game = metadata(manifest)
-        if Path(game["workspace_root"]).resolve() != manifest.parent.resolve():
-            raise ValueError(f"{manifest} must be an independent workspace")
-        print(f"{manifest.parent.name} is standalone")
+    # A tool must not depend on another executable to use its implementation.
+    for name in tools:
+        if coupled := closure(name) & tools:
+            raise ValueError(f"{name} imports applications {coupled}")
+    for name in ("astrae-runtime", "astrae-headless", "astrae-mcp"):
+        if attached := closure(name) & {"astrae-platform", "astrae-paint", "astrae-editor"}:
+            raise ValueError(f"{name} pulls in desktop or editor code {attached}")
+    for name in ("astrae-assets", "astrae-render", "astrae-runtime", "astrae-ecs"):
+        if "astrae-headless" in closure(name):
+            raise ValueError(f"{name} must not import a session host")
+    # Check the resolved graph too. A transitive dependency can reintroduce
+    # a window system without importing an application crate directly.
+    windowing = {"winit", "egui-winit", "eframe"}
+    if attached := runtime_dependencies("astrae-mcp", workspace_only=False) & windowing:
+        raise ValueError(f"MCP simulation must be windowless: {attached}")
+    if "astrae-headless" not in closure("astrae-mcp"):
+        raise ValueError("Use the headless session for MCP simulation")
+    for name in ("astrae-clock", "astrae-ecs", "astrae-navigation", "bevy-scene-format"):
+        if closure(name):
+            raise ValueError(f"{name} must stay independent of higher engine layers")
     print(f"{len(packages)} engine packages, default runtime imports {sorted(runtime)}")
 
+
+def verify_project(project, player=None):
+    """Check a separately supplied project without running anything from it."""
+    project = project.resolve(strict=True)
+    if ROOT == project or ROOT in project.parents:
+        raise ValueError("Expected a project outside the Astrae checkout")
+    config = json.loads((project / "project.astraengine").read_bytes())
+    asset_root = config.get("asset_root")
+    if not isinstance(asset_root, str) or not asset_root:
+        raise ValueError("Expected a relative project asset root")
+    folder = Path(asset_root)
+    if folder.anchor or ".." in folder.parts:
+        raise ValueError("Invalid project asset root")
+    assets = (project / folder).resolve(strict=True)
+    if not assets.is_dir() or project not in assets.parents:
+        raise ValueError("Invalid project asset root")
+    game_id = config.get("game")
+    if game_id is not None and (
+        not isinstance(game_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", game_id)
+    ):
+        raise ValueError("Invalid game identifier")
+    manifest = project / "Cargo.toml"
+    if manifest.is_file():
+        game = metadata(manifest)
+        if Path(game["workspace_root"]).resolve() != project:
+            raise ValueError(f"{manifest} must be an independent workspace")
+        bins = {target["name"] for package in game["packages"]
+                for target in package["targets"] if "bin" in target["kind"]}
+        if game_id and f"astrae-game-{game_id}" not in bins:
+            raise ValueError(f"Missing F5 target astrae-game-{game_id}")
+        for package in game["packages"]:
+            for dep in package["dependencies"]:
+                if dep["name"] in {"astrae-editor", "astrae-mcp"} and dep["kind"] != "dev":
+                    raise ValueError(f"{package['name']} depends on a desktop tool")
+    if player and game_id:
+        plugin = player.with_name(f"astrae-game-{game_id}{player.suffix}")
+        if not plugin.is_file():
+            raise ValueError(f"Missing installed game player: {plugin}")
+    print(f"{project.name} is standalone")
 
 
 def verify_player(executable):
@@ -153,7 +205,11 @@ fn main() {
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--player", type=Path, help="also verify the compiled Astrae player")
+    parser.add_argument("--project", action="append", type=Path, default=[],
+                        help="also verify an independent project and its game target")
     args = parser.parse_args()
     verify()
+    for project in args.project:
+        verify_project(project, args.player)
     if args.player:
         verify_player(args.player.resolve(strict=True))

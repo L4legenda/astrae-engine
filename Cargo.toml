@@ -9,6 +9,8 @@ members = [
     "crates/music",
     "crates/render",
     "crates/platform",
+    "crates/runtime",
+    "crates/headless",
     "crates/app",
     "crates/build",
     "crates/editor",
@@ -32,7 +34,8 @@ rust-version = "1.97.1"
 
 [workspace.dependencies]
 astrae-music = { path = "crates/music" }
-astrae = { path = "crates/app" }
+astrae-runtime = { path = "crates/runtime" }
+astrae-headless = { path = "crates/headless" }
 astrae-clock = { path = "crates/clock" }
 astrae-physics = { path = "crates/physics" }
 rapier3d = "0.36.1"

@@ -5,7 +5,7 @@
 //! camera, inject input, take screenshots and run scripted checks.
 
 use anyhow::{Result, bail};
-use astrae::headless::Session;
+use astrae_headless::Session;
 use serde_json::{Value, json};
 
 /// Protocol revisions this server understands, newest first.

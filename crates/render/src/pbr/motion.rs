@@ -1,0 +1,453 @@
+//! Previous poses for the opaque surfaces participating in temporal reprojection.
+
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use bytemuck::{Pod, Zeroable};
+use glam::Mat4;
+
+use super::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MotionId(u64);
+
+impl MotionId {
+    /// Allocate an identity that stays with a render primitive as draw order changes.
+    pub fn new() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT_ID.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+impl Default for MotionId {
+    /// Each primitive needs its own identity, including default-constructed ones.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+struct Pose {
+    mesh: ModelMeshId,
+    mesh_version: u64,
+    material: PbrMaterialId,
+    transform: Mat4,
+    joints: Box<[Mat4]>,
+    deformed: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Instance {
+    transform: [[f32; 4]; 4],
+    kind: u32,
+    joint_base: u32,
+    padding: [u32; 2],
+}
+
+pub(super) struct MotionPass {
+    pipelines: [wgpu::RenderPipeline; 2],
+    layout: wgpu::BindGroupLayout,
+    instances: Option<wgpu::Buffer>,
+    joints: Option<wgpu::Buffer>,
+    target: Option<([u32; 2], wgpu::TextureView)>,
+    previous: HashMap<MotionId, Pose>,
+}
+
+impl MotionPass {
+    pub(super) fn new(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        frame_layout: &wgpu::BindGroupLayout,
+        material_layout: &wgpu::BindGroupLayout,
+    ) -> Self {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("TAA previous geometry layout"),
+            entries: &[0, 1].map(|binding| wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }),
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("TAA object motion pipeline layout"),
+            bind_group_layouts: &[Some(frame_layout), Some(material_layout), Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipelines = [Some(wgpu::Face::Back), None].map(|cull_mode| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("TAA object motion"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: shader,
+                    entry_point: Some("vs_motion"),
+                    compilation_options: Default::default(),
+                    buffers: &MODEL_BUFFERS,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: shader,
+                    entry_point: Some("fs_motion"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::Equal),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
+        Self {
+            pipelines,
+            layout,
+            instances: None,
+            joints: None,
+            target: None,
+            previous: HashMap::new(),
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.previous.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        assets: &Assets,
+        size: [u32; 2],
+        depth: &wgpu::TextureView,
+        frame_group: &wgpu::BindGroup,
+        current_instances: &wgpu::Buffer,
+        objects: &[PbrObject<'_>],
+        visible: &[bool],
+        materials: &HashMap<PbrMaterialId, GpuMaterial>,
+        meshes: &HashMap<ModelMeshId, GpuMesh>,
+    ) -> &wgpu::TextureView {
+        if self
+            .target
+            .as_ref()
+            .is_none_or(|(previous_size, _)| *previous_size != size)
+        {
+            let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("TAA previous world positions"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HDR_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | if cfg!(test) {
+                        wgpu::TextureUsages::COPY_SRC
+                    } else {
+                        wgpu::TextureUsages::empty()
+                    },
+                view_formats: &[],
+            });
+            self.target = Some((size, texture.create_view(&Default::default())));
+            self.reset();
+        }
+        let mut instances = vec![Instance::zeroed(); objects.len()];
+        let mut joints = vec![Mat4::IDENTITY.to_cols_array_2d()];
+        let mut next = HashMap::new();
+        let mut draws = Vec::new();
+        for (index, object) in objects.iter().enumerate() {
+            let Some(id) = object.motion_id else { continue };
+            let pose = Pose {
+                mesh: object.mesh,
+                mesh_version: assets.model_mesh_version(object.mesh),
+                material: object.material,
+                transform: object.transform,
+                joints: object.joints.unwrap_or_default().into(),
+                deformed: object.indent.is_some() || object.paper_motion.is_some(),
+            };
+            if let Some(previous) = self.previous.get(&id)
+                && previous.mesh == pose.mesh
+                && previous.mesh_version == pose.mesh_version
+                && previous.material == pose.material
+                && previous.joints.len() == pose.joints.len()
+                && !previous.deformed
+                && !pose.deformed
+            {
+                let joint_base = joints.len() as u32;
+                joints.extend(previous.joints.iter().map(Mat4::to_cols_array_2d));
+                instances[index] = Instance {
+                    transform: previous.transform.to_cols_array_2d(),
+                    kind: if previous.joints.is_empty() { 1 } else { 2 },
+                    joint_base,
+                    padding: [0; 2],
+                };
+            } else {
+                instances[index].transform = object.transform.to_cols_array_2d();
+            }
+            next.insert(id, pose);
+            if visible[index]
+                && !object.outline_only
+                && !object.mirror
+                && let (Some(material), Some(mesh)) =
+                    (materials.get(&object.material), meshes.get(&object.mesh))
+                && matches!(
+                    material.alpha_mode_at(object.opacity),
+                    AlphaMode::Opaque | AlphaMode::Mask
+                )
+            {
+                draws.push((index as u32, material, mesh));
+            }
+        }
+        self.previous = next;
+        let view = &self.target.as_ref().expect("motion target allocated").1;
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("TAA object motion pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        if !draws.is_empty() {
+            let instances = upload(
+                gpu,
+                &mut self.instances,
+                "TAA previous object transforms",
+                bytemuck::cast_slice(&instances),
+            );
+            let joints = upload(
+                gpu,
+                &mut self.joints,
+                "TAA previous joint poses",
+                bytemuck::cast_slice(&joints),
+            );
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("TAA previous geometry"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: instances.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: joints.as_entire_binding(),
+                    },
+                ],
+            });
+            pass.set_bind_group(0, frame_group, &[]);
+            pass.set_bind_group(2, &group, &[]);
+            pass.set_vertex_buffer(1, current_instances.slice(..));
+            for (index, material, mesh) in draws {
+                pass.set_pipeline(&self.pipelines[usize::from(material.double_sided)]);
+                pass.set_bind_group(1, &material.bind_group, &[]);
+                pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.index_count, 0, index..index + 1);
+            }
+        }
+        drop(pass);
+        view
+    }
+}
+
+fn upload<'a>(
+    gpu: &Gpu,
+    buffer: &'a mut Option<wgpu::Buffer>,
+    label: &str,
+    bytes: &[u8],
+) -> &'a wgpu::Buffer {
+    let size = bytes.len() as u64;
+    if buffer.as_ref().is_none_or(|buffer| buffer.size() < size) {
+        *buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: size.next_power_of_two(),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+    }
+    let buffer = buffer.as_ref().expect("motion buffer allocated");
+    gpu.queue.write_buffer(buffer, 0, bytes);
+    buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astrae_assets::model::{ModelMesh, ModelVertex, PbrMaterial};
+
+    #[test]
+    #[ignore = "requires a headless GPU adapter"]
+    fn motion_pass_records_previous_skin_and_model_transforms() {
+        let instance = crate::platform_instance();
+        let gpu = pollster::block_on(Gpu::new(&instance, None, false)).unwrap();
+        let mut assets = Assets::default();
+        let mesh = assets.add_model_mesh(ModelMesh {
+            vertices: [
+                [-0.4, -0.4, 0.5],
+                [0.4, -0.4, 0.5],
+                [0.4, 0.4, 0.5],
+                [-0.4, 0.4, 0.5],
+            ]
+            .map(|position| ModelVertex {
+                position,
+                normal: [0.0, 0.0, 1.0],
+                weights: [1.0, 0.0, 0.0, 0.0],
+                color: [1.0; 4],
+                ..Default::default()
+            })
+            .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            radius: 1.0,
+            morph_targets: vec![],
+            default_weights: vec![],
+        });
+        let material = assets.add_pbr_material(PbrMaterial {
+            unlit: true,
+            double_sided: true,
+            ..Default::default()
+        });
+        let size = wgpu::Extent3d {
+            width: 32,
+            height: 32,
+            depth_or_array_layers: 1,
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let output = gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("TAA motion test target"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let id = MotionId::new();
+        let mut renderer = PbrRenderer::new(&gpu, format, size.width, size.height);
+        for step in 0..3 {
+            let joints = [Mat4::from_translation(
+                Vec3::X * (0.1 * f32::from(step != 0)),
+            )];
+            let transform = Mat4::from_translation(Vec3::X * (0.2 * f32::from(step != 0)));
+            let mut objects = vec![
+                PbrObject::new(mesh, material, transform)
+                    .skinned(&joints)
+                    .track_motion(if step < 2 { id } else { MotionId::new() }),
+            ];
+            if step != 0 {
+                // An inserted draw must not change the identity of the tracked actor.
+                objects.insert(
+                    0,
+                    PbrObject::new(mesh, material, Mat4::from_translation(Vec3::X * 2.0)),
+                );
+            }
+            let frame = PbrFrame {
+                view_projection: Mat4::IDENTITY,
+                camera_position: Vec3::NEG_Z * 2.0,
+                ambient: [1.0; 3],
+                clear: wgpu::Color::BLACK,
+                lights: &[],
+                objects: &objects,
+                viewport: [32.0, 32.0],
+                clip_plane: [0.0, 0.0, 0.0, 1.0],
+                time: step as f32 / 60.0,
+                post: PostProcess {
+                    anti_aliasing: AntiAliasing::Taa,
+                    ..Default::default()
+                },
+                environment: [0.0; 2],
+            };
+            let mut encoder = gpu.encoder();
+            renderer
+                .render_into(&gpu, &assets, &mut encoder, &output, &frame)
+                .unwrap();
+            let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("TAA motion test readback"),
+                size: 256,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let view = &renderer.motion.as_ref().unwrap().target.as_ref().unwrap().1;
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: view.texture(),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 20, y: 16, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: None,
+                        rows_per_image: None,
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let submission = gpu.queue.submit([encoder.finish()]);
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            let slice = readback.slice(..);
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = send.send(result);
+            });
+            gpu.wait(Some(submission)).unwrap();
+            receive.recv().unwrap().unwrap();
+            let bytes = slice.get_mapped_range().unwrap();
+            let pixel = |channel: usize| {
+                half::f16::from_le_bytes([bytes[channel * 2], bytes[channel * 2 + 1]]).to_f32()
+            };
+            if step == 1 {
+                assert_eq!(pixel(3), 1.0);
+                let previous_x = ((20.5 / 32.0) * 2.0 - 1.0) - 0.3;
+                assert!(
+                    (pixel(0) - previous_x).abs() < 0.003,
+                    "motion pixel x={}",
+                    pixel(0)
+                );
+            } else {
+                assert_eq!(pixel(3), -1.0, "a new draw has no previous pose");
+            }
+        }
+    }
+}

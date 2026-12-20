@@ -318,7 +318,7 @@ fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
 
 
 // Linear comparison samplers filter visibility instead of interpolating the depth.
-// Apple GPUs use a single 2x2 PCF lookup, like the original office renderer.
+// Apple GPUs use a single 2x2 PCF lookup, for the hardware-filtered shadow path.
 // Four bilinear taps give the wider tent filter on the other backends.
 fn shadow_visibility(uv: vec2<f32>, layer: i32, depth: f32) -> f32 {
     if fast_shadow_filter {
@@ -474,7 +474,7 @@ fn sample_base_color(uv: vec2<f32>) -> vec4<f32> {
         return base;
     }
     // Average printed ink in perceptual space. A linear radiance average
-    // washes out thin strokes at the distance of the desk camera.
+    // washes out thin strokes on distant surfaces.
     var ink = vec4<f32>(0.0);
     for (var y = 0u; y < 4u; y += 1u) {
         for (var x = 0u; x < 4u; x += 1u) {
@@ -491,7 +491,7 @@ fn sample_base_color(uv: vec2<f32>) -> vec4<f32> {
 
 fn interaction_gradient(height: f32) -> vec3<f32> {
     let t = smoothstep(0.10, 0.82, height);
-    return mix(vec3<f32>(1.0, 0.78, 0.33), vec3<f32>(0.18, 0.94, 1.0), t);
+    return mix(material.base_color.rgb, material.emissive.rgb, t);
 }
 
 fn hover_border(uv: vec2<f32>, height: f32, width: f32, amount: f32) -> vec4<f32> {
@@ -502,7 +502,7 @@ fn hover_border(uv: vec2<f32>, height: f32, width: f32, amount: f32) -> vec4<f32
     let falloff = max(distance - width, 0.0);
     let halo = exp(-0.25 * falloff * falloff);
     let opacity = min(0.96, line * 0.93 + halo * 0.26);
-    return vec4<f32>(interaction_gradient(height) * 1.75, amount * opacity);
+    return vec4<f32>(interaction_gradient(height), amount * opacity);
 }
 
 @fragment
@@ -532,7 +532,8 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
         return vec4<f32>(reflected * vec3<f32>(0.87, 0.92, 0.94) + vec3<f32>(0.025, 0.029, 0.031), 1.0);
     }
     let front_face = front != (camera.viewport.z > 0.5);
-    var base = material.base_color * sample_base_color(input.uv) * input.color;
+    let sampled = material.base_color * sample_base_color(input.uv);
+    var base = sampled * input.color;
     if (material.surface_options.y > 0.5 && !front_face) {
         let mirrored_uv = vec2<f32>(-input.uv.x, input.uv.y);
         let back = textureSampleLevel(back_face_texture, material_sampler, mirrored_uv, 0.0);
@@ -555,8 +556,8 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
         let weave = sin(uv.x * 600.0) * sin(uv.y * 600.0) * 0.025;
         let checker = fract((floor(uv.x * 16.0) + floor(uv.y * 16.0)) * 0.5) * 2.0;
         let border = step(uv.x, 0.025) + step(0.975, uv.x) + step(0.975, uv.y);
-        let fabric = base.rgb * (0.88 + checker * 0.12 + weave);
-        base = vec4<f32>(mix(fabric, vec3<f32>(0.95, 0.57, 0.28), min(border, 1.0)), 1.0);
+        let fabric = sampled.rgb * (0.88 + checker * 0.12 + weave);
+        base = vec4<f32>(mix(fabric, input.color.rgb, min(border, 1.0)), 1.0);
     }
     // In the detail and reveal targets, zero alpha marks the visible subject.
     // An occluder writes one, and translucent foreground fades the mask.
@@ -696,15 +697,15 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
         let irradiance = textureSampleLevel(environment_diffuse, environment_sampler, irradiance_direction, 0.0).rgb;
         color += albedo * (1.0 - metallic) * irradiance * env_intensity * select(0.12, 1.0, authored);
     }
-    // Optional per-object mint rim glow, ported from patient_highlight.wesl.
+    // Optional per-object rim glow.
     let glow = input.glow;
     if (glow.a > 0.001) {
         let facing = clamp(abs(dot(n, v)), 0.0, 1.0);
         let rim = (1.0 - facing) * (1.0 - facing);
         let luminance = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let mint = glow.rgb * max(luminance, 0.75);
+        let rim_color = glow.rgb * max(luminance, 0.75);
         let edge = glow.a * (0.05 + 0.65 * rim);
-        color = mix(color, mint, edge) + glow.rgb * glow.a * rim * 0.20;
+        color = mix(color, rim_color, edge) + glow.rgb * glow.a * rim * 0.20;
     }
     return vec4<f32>(color, alpha);
 }

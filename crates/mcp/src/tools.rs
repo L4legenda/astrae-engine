@@ -4,8 +4,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use astrae::headless::{self, Input, Kind, Script, Session, Step};
 use astrae_assets::files;
+use astrae_headless::{self as headless, Input, Kind, Script, Session, Step};
 use serde_json::{Value, json};
 
 use crate::{DEFAULT_WIDTH, Server};

@@ -1,12 +1,12 @@
 use std::path::Path;
 
-use astrae_assets::{Assets, Camera};
+use astrae_assets::Assets;
 use astrae_render::{Capture, Gpu, RenderOptions, Renderer, platform_instance};
 use glam::Vec3;
 
-use crate::game_loop::{Controls, GameLoop};
 use crate::room::{self, Door};
-use crate::runtime::{MovingTransform, Runtime};
+use astrae_runtime::game_loop::{Controls, GameLoop};
+use astrae_runtime::{MovingTransform, Runtime};
 
 const TICK: f32 = 1.0 / 60.0;
 
@@ -24,12 +24,11 @@ fn advance(runtime: &mut Runtime, controls: Controls, ticks: usize) {
 }
 
 fn eye(runtime: &mut Runtime) -> Vec3 {
-    let (world, camera) = runtime.test_world();
-    world.get::<Camera>(camera).unwrap().position.into()
+    runtime.camera().position.into()
 }
 
 fn door(runtime: &mut Runtime) -> (f32, bool) {
-    let (world, _) = runtime.test_world();
+    let world = runtime.world_mut();
     let (_, door, pose) = world.query2::<Door, MovingTransform>().next().unwrap();
     (pose.position.y - door.base.y, door.target_open)
 }
@@ -132,7 +131,7 @@ fn door_does_not_close_through_player() {
     open_room(&mut runtime);
     advance(&mut runtime, forward, 8);
     assert!((-1.7..-1.45).contains(&eye(&mut runtime).z));
-    let (world, _) = runtime.test_world();
+    let world = runtime.world_mut();
     let entity = world.query::<Door>().next().unwrap().0;
     world.get_mut::<Door>(entity).unwrap().target_open = false;
     advance(&mut runtime, Controls::default(), 110);

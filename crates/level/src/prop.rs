@@ -148,8 +148,8 @@ impl ModelProp {
         true
     }
 
-    /// Play several clips at once with per-clip time offsets. The corridor
-    /// visitors use this because each clip targets only one visitor's bones.
+    /// Play several clips at once with per-clip time offsets. Use this for independent
+    /// sets of bones in a single model.
     pub fn set_overlays(&mut self, assets: &Assets, names: &[&str], offsets: &[f32]) -> bool {
         let model = assets.model(self.model);
         let mut overlays = Vec::new();
@@ -226,8 +226,8 @@ impl ModelProp {
         self.sample_at(assets, name, fraction.clamp(0.0, 1.0) * duration)
     }
 
-    /// Pin the named clip at a specific time (speed 0). Used to mirror the
-    /// injected dose in the syringe and vial `Fill` clips.
+    /// Pin the named clip at a specific time (speed 0). Useful for driving a pose
+    /// directly from a progress value.
     pub fn sample_at(&mut self, assets: &Assets, name: &str, time: f32) -> bool {
         let model = assets.model(self.model);
         let Some(index) = model.animations.iter().position(|clip| clip.name == name) else {

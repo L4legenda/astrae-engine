@@ -1,0 +1,39 @@
+; FBX 7.4.0 project file
+FBXHeaderExtension: {
+    FBXHeaderVersion: 1003
+    FBXVersion: 7400
+}
+Objects: {
+    Geometry: 1, "Geometry::Panel", "Mesh" {
+        Vertices: *9 { a: 0,0,0,100,0,0,0,100,0 }
+        PolygonVertexIndex: *3 { a: 0,1,-3 }
+        LayerElementMaterial: 0 {
+            Version: 101
+            Name: ""
+            MappingInformationType: "AllSame"
+            ReferenceInformationType: "IndexToDirect"
+            Materials: *1 { a: 0 }
+        }
+        Layer: 0 {
+            Version: 100
+            LayerElement: {
+                Type: "LayerElementMaterial"
+                TypedIndex: 0
+            }
+        }
+    }
+    Model: 2, "Model::Panel", "Mesh" {
+        Version: 232
+        Shading: T
+        Culling: "CullingOff"
+    }
+    Material: 3, "Material::Metal_Blue", "" {
+        Version: 102
+        ShadingModel: "phong"
+    }
+}
+Connections: {
+    C: "OO", 1, 2
+    C: "OO", 3, 2
+    C: "OO", 2, 0
+}

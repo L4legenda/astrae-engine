@@ -60,11 +60,10 @@ GLB и `.editdata` версии 1 отображаются одной карто
 cargo astrae test --locked -p astrae-editor -- browser
 ```
 
-Следующий запуск включает дополнительные проверки на компьютере с графическим устройством, копией Bevy Editor и ресурсами Clinic. При необходимости замените пути. Две переменные вывода можно пропустить, если сохранять результаты на диск не требуется.
+Следующий запуск включает дополнительные проверки на компьютере с графическим устройством, копией Bevy Editor. При необходимости замените пути. Две переменные вывода можно пропустить, если сохранять результаты на диск не требуется.
 
 ```powershell
 $env:ASTRAE_BEVY_EDITOR = 'G:\bevy-editor'
-$env:ASTRAE_CLINIC_ASSETS = 'G:\Clinic-of-desires-bevy\assets'
 $env:ASTRAE_BROWSER_PREVIEW_DIR = Join-Path $env:TEMP 'astrae-browser-preview'
 $env:ASTRAE_BROWSER_PAIR_DIR = Join-Path $env:TEMP 'astrae-browser-pairs'
 cargo astrae test --locked -p astrae-editor -- browser --include-ignored --test-threads=1

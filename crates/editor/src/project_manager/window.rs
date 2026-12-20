@@ -135,13 +135,14 @@ impl ChromeInput {
         window: &Window,
         placement: &Placement,
     ) -> Option<egui::CursorIcon> {
-        let direction = (|| {
-            #[cfg(target_os = "macos")]
-            if let Some(resize) = &self.resize {
-                return Some(resize.direction());
-            }
-            self.resize_edge(window, placement)
-        })()?;
+        #[cfg(target_os = "macos")]
+        let direction = self
+            .resize
+            .as_ref()
+            .map(|resize| resize.direction())
+            .or_else(|| self.resize_edge(window, placement))?;
+        #[cfg(not(target_os = "macos"))]
+        let direction = self.resize_edge(window, placement)?;
         use ResizeDirection::*;
         Some(match direction {
             North | South => egui::CursorIcon::ResizeVertical,

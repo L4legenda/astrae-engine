@@ -4,8 +4,8 @@
 
 Запускайте команды из корня Astrae по [AGENTS.md](../AGENTS.md).
 `python ai-tests/architecture.py` также проверяет команды проверки и тестирования
-в инструкциях движка, [шаблоне редактора](../crates/editor/templates/project-agents.md)
-и каждом проекте в `games/`. [Тесты Clinic](../games/clinic/AGENTS.md) выполняются отдельно.
+в инструкциях движка и [шаблоне редактора](../crates/editor/templates/project-agents.md).
+Внешнюю игру можно проверить отдельно флагом `--project <каталог>`. Зафиксированные отчёты аудита интерфейса лежат в [reports](reports/).
 
 Для сценариев с готовыми программами один раз определите `$bin` в PowerShell.
 Он указывает на `release` с учётом вашего `CARGO_TARGET_DIR`. Для каждого
@@ -21,17 +21,22 @@ cargo astrae
 
 `python ai-tests/architecture.py` проверяет рабочие области Cargo и зависимости приложений, библиотек и игр. Дополнительный флаг `--player "$bin\astrae.exe"` проверяет запуск отдельной игры для обычной сцены и для несохранённого снимка во временном проекте с тестовым плеером. Тесты `level.rs` сверяют видимость, освещение и камеры в исходном и упакованном уровне. Тесты `editor/checks/narrative.rs` проверяют граф, вкладки, историю, предпросмотр и сохранение. В `editor/dialogue_text.rs` собраны проверки форматирования и поиска на Unicode.
 
-Обычный запуск `cargo astrae test --locked --workspace` обходится без установленной игры. Для дополнительных проверок с GPU и внешними образцами укажите каталоги исходного редактора и ресурсов игры. Сценарий диалогов работает с копиями документов во временной папке.
+Обычный запуск `cargo astrae test --locked --workspace` обходится без установленной игры. Для дополнительных проверок с GPU и внешними образцами укажите каталог исходного редактора. Образец сцены, модели и диалога создаётся во временной папке. Сценарий диалогов работает с копиями документов во временной папке.
 
 ```powershell
 $env:ASTRAE_BEVY_EDITOR = 'G:\bevy-editor'
-$env:ASTRAE_CLINIC_ASSETS = 'G:\Clinic-of-desires-bevy\assets'
 $env:TEMP = 'G:\Astrae-Editor-Checks\dialogue-gpu'
 New-Item -ItemType Directory -Force -Path $env:TEMP | Out-Null
 $env:TMP = $env:TEMP
 $env:ASTRAE_DIALOGUE_PREVIEW_DIR = $env:TEMP
 cargo astrae test --locked --workspace -- --include-ignored --test-threads=2
 ```
+
+Чтобы повторить тесты на ресурсах конкретной игры, задайте `$env:ASTRAE_TEST_PROJECT`
+равным пути к её корню с `project.astraengine` и [описанием примеров](../docs/architecture.md#проверка-на-внешних-ресурсах) в `tests/editor.json`. Затем запустите
+`cargo astrae test --locked -p astrae-editor external_project -- --include-ignored --test-threads=2`.
+Без переменной используются автономные примеры из `editor/checks/external_project.rs`.
+Маленькая текстовая модель `assets/panel.fbx` проверяет импорт в `astrae-assets`.
 
 Для проверки только диалогов запустите `cargo astrae test --locked -p astrae-editor narrative -- --include-ignored --test-threads=1` с теми же переменными окружения. В `editor/checks/narrative_ui.rs` проверяются взаимодействия мышью и клавиатурой. При заданном `ASTRAE_DIALOGUE_PREVIEW_DIR` проверка на GPU сохраняет кадры `dialogue-*.png`. Кадр `dialogue-compare.png` показывает граф «Сигнал из туманности» из теста Bevy Editor без системной шапки и нижней панели. Кадры `trace`, `wire`, `lift`, `dissolve` и `restore` помогают сверять подсветку связей и анимацию.
 
@@ -45,7 +50,7 @@ cargo astrae test --locked --workspace -- --include-ignored --test-threads=2
 
 ```powershell
 cargo astrae run --release --locked -- --play ai-tests/room/room.json
-cargo astrae test -p astrae --locked -- --include-ignored
+cargo astrae test -p astrae -p astrae-headless --locked -- --include-ignored
 ```
 
 `room/checks.rs` проверяет частоту тиков и предел догоняющих шагов, коллизии игрока со стеной и дверью, дальность и направление взаимодействия, а также остановку двери при закрытии. Тесты с графическим устройством запускаются с `--include-ignored` на Vulkan или Metal. Первый сравнивает смешанный рендер с эталонной отрисовкой из одного буфера, второй проходит комнату через публичный API `astrae::headless`.

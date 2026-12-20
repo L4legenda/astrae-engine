@@ -38,10 +38,12 @@ fn appending_remaps_models_materials_textures_and_paths() {
         rgba: vec![255, 128, 64, 255],
         srgb: true,
     });
-    let mut material = PbrMaterial::default();
-    material.name = "append-material".to_owned();
-    material.base_color_texture = Some(texture);
-    material.alpha_mode = AlphaMode::Blend;
+    let material = PbrMaterial {
+        name: "append-material".to_owned(),
+        base_color_texture: Some(texture),
+        alpha_mode: AlphaMode::Blend,
+        ..Default::default()
+    };
     let material_id = other.add_pbr_material(material);
 
     let offsets = main.append(other);

@@ -311,7 +311,16 @@ def graph(c, assets):
             wait(20),
             {"op": "click", "target": "graph.zoom.reset"},
             wait(4),
-            {"op": "scroll", "target": "graph.canvas", "delta": [0, math.log(zoom) / 0.0024]},
+        )
+        # The canvas center is inside the line's multiline editor, which gets
+        # first use of the wheel. Zoom over the empty area below the start card.
+        _, initial_controls = inspect(c, test)
+        x = initial_controls["graph.0.header"]["center"][0]
+        y = initial_controls["graph.canvas"]["center"][1]
+        run(
+            c,
+            test,
+            {"op": "scroll", "target": [x, y], "delta": [0, math.log(zoom) / 0.0024]},
             wait(70),
             snap("initial"),
         )

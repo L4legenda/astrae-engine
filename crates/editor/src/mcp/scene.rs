@@ -176,7 +176,7 @@ pub fn run(work: &mut Workspace, cmd: &Command) -> Result<Reply> {
             let source =
                 playing.map(|(_, _, snapshot)| if snapshot { "snapshot" } else { "saved" });
             Ok(Reply::ok(
-                json!({"playing":playing.is_some(),"source":source,"tab_id":a.tab_id,"revision":playing.map(|(_,revision,_)|revision)}),
+                json!({"playing":playing.is_some(),"preparing":ed.preparing_play(),"source":source,"tab_id":a.tab_id,"revision":playing.map(|(_,revision,_)|revision)}),
             ))
         }
         Command::SceneEdit(a) => Batch::new(ed, a)?.prepare(a, None)?.publish(ed, a),

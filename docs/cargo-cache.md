@@ -193,7 +193,7 @@ Cargo 1.97.1 пересобирал три программы. В конце к�
 | Утилита | Результат проверки на Windows |
 | --- | --- |
 | [cargo-sweep 0.8.0](https://github.com/holmgr/cargo-sweep) | Очистка по размеру затронула зависимости обоих профилей. [Код этой версии](https://github.com/holmgr/cargo-sweep/blob/v0.8.0/src/fingerprint.rs) пропускает `incremental`. В репозитории есть предупреждение об отсутствии поддержки. |
-| [cargo-sift 0.1.1](https://github.com/BoatRamp/cargo-sift) | Убрала зависимость, исключённую из `Cargo.lock`. Для общего кэша движка и игры `cargo sift --dry-run -v` посчитал отдельный проект `games/clinic` удалённым. |
+| [cargo-sift 0.1.1](https://github.com/BoatRamp/cargo-sift) | Убрала зависимость, исключённую из `Cargo.lock`. Для общего кэша движка и игры `cargo sift --dry-run -v` посчитал внешний игровой проект удалённым. |
 | [cargo-target-gc 0.1.3](https://github.com/MoonKibong/cargo-target-gc) | Удобна для отчёта `cargo target-gc scan`. Оценивает возраст всего каталога `incremental` профиля по самому свежему файлу, поэтому старые варианты рядом со свежими остались. |
 | [cargo-autoprune 0.1.2](https://github.com/s00d/cargo-autoprune) | Поддерживает автоматический запуск и лимит на профиль. В тесте с бинарным крейтом даже свежий единственный вариант попал в `cargo autoprune --dry-run target/debug`. Перед включением проверьте список. |
 

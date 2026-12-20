@@ -192,15 +192,14 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "astrae-assets",
- "astrae-clock",
- "astrae-ecs",
+ "astrae-headless",
  "astrae-physics",
  "astrae-platform",
  "astrae-render",
+ "astrae-runtime",
  "glam 0.30.10",
  "image",
  "pollster",
- "serde",
  "serde_json",
  "tempfile",
  "wgpu",
@@ -331,6 +330,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "astrae-headless"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "astrae-assets",
+ "astrae-ecs",
+ "astrae-render",
+ "astrae-runtime",
+ "glam 0.30.10",
+ "image",
+ "pollster",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "astrae-level"
 version = "0.2.0"
 dependencies = [
@@ -349,10 +365,10 @@ name = "astrae-mcp"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "astrae",
  "astrae-assets",
  "astrae-editor-ipc",
  "astrae-editor-protocol",
+ "astrae-headless",
  "astrae-music",
  "schemars",
  "serde",
@@ -443,6 +459,19 @@ dependencies = [
  "pollster",
  "ruzstd",
  "serde",
+ "wgpu",
+]
+
+[[package]]
+name = "astrae-runtime"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "astrae-assets",
+ "astrae-clock",
+ "astrae-ecs",
+ "astrae-render",
+ "glam 0.30.10",
  "wgpu",
 ]
 

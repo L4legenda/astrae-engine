@@ -243,7 +243,6 @@ pub struct Workspace {
     pub tabs: Vec<ImageTab>,
     pub active: Option<u64>,
     pub wake: Option<egui::Context>,
-    pub(crate) cooking: Option<(Task<images::CookReport>, Option<u64>)>,
     previous_story: Option<u64>,
     gallery: Option<(u64, Task<(Decoded, u64)>)>,
     pub(super) importing: Option<Task<(Vec<PathBuf>, bool)>>,
@@ -641,28 +640,7 @@ impl Editor {
         for request in closes {
             self.continue_close(request);
         }
-        if let Some((result, id)) = self
-            .images
-            .cooking
-            .as_ref()
-            .and_then(|(job, id)| job.poll().map(|res| (res, *id)))
-        {
-            self.images.cooking = None;
-            let result = result.and_then(|report| {
-                self.status = format!(
-                    "Собрано изображений · {}   Без изменений · {}",
-                    report.built, report.reused
-                );
-                if let Some(id) = id {
-                    self.start_player(id)?;
-                }
-                Ok(())
-            });
-            if let Err(error) = result {
-                self.status = format!("{error:#}");
-                self.dialog = Some(Dialog::Report(vec![self.status.clone()]));
-            }
-        }
+        self.poll_build();
     }
 }
 

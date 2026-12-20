@@ -41,7 +41,7 @@ fn branching_roundtrip_preserves_speakers_portraits_and_cycles() {
     let path = create(&root, Path::new(""), false).unwrap();
     let mut d = Dialogue::new("Прибытие".into());
     d.extensions.insert(
-        "clinic".into(),
+        "sample".into(),
         serde_json::json!({"lines": {"1": {"id": "arrival", "sound": "audio/arrival.ogg"}}}),
     );
     let first = d.add(NodeKind::Line, 0);
