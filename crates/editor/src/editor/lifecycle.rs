@@ -2,6 +2,9 @@ use super::{CloseRequest, Dialog, Editor};
 
 impl Editor {
     pub fn ask_close(&mut self, index: usize) {
+        if !crate::mcp::inspect::allow_tab_change() {
+            return;
+        }
         if self.tabs[index].dirty() {
             self.activate(index);
             self.dialog = Some(Dialog::ConfirmClose {
@@ -31,6 +34,11 @@ impl Editor {
         ) {
             return;
         }
+        // Save prompts may temporarily select other documents during shutdown.
+        self.exit_active = self
+            .stories
+            .active
+            .or_else(|| self.active_tab().map(|tab| tab.id));
         let active = self
             .active_tab()
             .filter(|tab| tab.dirty())
@@ -75,6 +83,7 @@ impl Editor {
 
     pub fn cancel_close(&mut self) {
         self.exit_queue.clear();
+        self.exit_active = None;
     }
 
     pub fn continue_close(&mut self, request: CloseRequest) {

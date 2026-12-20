@@ -51,12 +51,13 @@ impl<'a> Toggle<'a> {
         }
     }
 
-    pub fn show(self, ui: &mut Ui) -> bool {
+    pub fn show(self, ui: &mut Ui, target: &'static str) -> bool {
         let size = match self.style {
             ToggleStyle::Shading => Vec2::new(29., 28.),
             ToggleStyle::Tool | ToggleStyle::Toolbar => Vec2::new(30., 29.),
         };
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        crate::mcp::inspect::response(ui, target, "toggle", &response);
         let enabled = response.enabled();
         let over = response.hovered() || response.is_pointer_button_down_on();
         let painter = ui.painter_at(rect);

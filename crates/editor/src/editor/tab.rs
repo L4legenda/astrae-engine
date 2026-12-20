@@ -20,6 +20,7 @@ pub struct Tab {
     pub id: u64,
     pub document: Document,
     pub path: Option<PathBuf>,
+    pub(super) imported_from: Option<PathBuf>,
     pub(super) revision: Option<Revision>,
     pub selection: Selection,
     pub reveal_in_tree: Option<Target>,
@@ -34,6 +35,8 @@ pub struct Tab {
     projected: bool,
     pub initial_camera: astrae_assets::Camera,
     pub scene_revision: u64,
+    // Distinct from the narrower renderer cache key and the on-disk Revision.
+    draft_revision: Cell<u64>,
     pub tree_revision: u64,
     pub fold_revision: u64,
     dirty: Cell<Option<bool>>,
@@ -56,6 +59,7 @@ impl Tab {
             initial_camera: document.camera,
             document,
             path,
+            imported_from: None,
             revision,
             selection: Selection::default(),
             reveal_in_tree: None,
@@ -69,14 +73,28 @@ impl Tab {
             next_id,
             projected,
             scene_revision: 0,
+            draft_revision: Cell::new(1),
             tree_revision: 0,
             fold_revision: 0,
             dirty: Cell::new(None),
         }
     }
 
-    pub(super) fn projected(&self) -> bool {
+    pub(crate) fn projected(&self) -> bool {
         self.projected
+    }
+    pub(crate) fn source_path(&self) -> Option<&Path> {
+        self.path.as_deref().or(self.imported_from.as_deref())
+    }
+    pub(crate) fn check_disk(&self, root: &Path) -> anyhow::Result<()> {
+        if let (Some(path), Some(revision)) = (&self.path, self.revision) {
+            anyhow::ensure!(
+                Revision::read(&root.join(path))? == revision,
+                "Файл {} изменён вне редактора",
+                path.display()
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn saved_source(&self) -> Option<&native::Source> {
@@ -99,12 +117,17 @@ impl Tab {
         }
         self.saved = Some(self.document.clone());
         self.path = Some(path);
+        self.imported_from = None;
         self.revision = Some(revision);
         self.projected = false;
+        self.mark_document_changed();
         self.dirty.set(Some(false));
     }
 
     pub(super) fn remap_assets(&mut self, old: &Path, new: &Path) {
+        if let Some(source) = &mut self.imported_from {
+            *source = files::mapped(source, old, new);
+        }
         if let Some(path) = &mut self.path {
             *path = files::mapped(path, old, new);
         }
@@ -156,7 +179,43 @@ impl Tab {
     }
 
     pub fn mark_document_changed(&self) {
+        self.draft_revision
+            .set(self.draft_revision.get().wrapping_add(1));
         self.dirty.set(None);
+    }
+
+    pub fn draft_revision(&self) -> u64 {
+        self.draft_revision.get()
+    }
+
+    pub fn has_history(&self, redo: bool) -> bool {
+        if redo {
+            !self.redo.is_empty()
+        } else {
+            !self.undo.is_empty()
+        }
+    }
+
+    /// Batch operations use the same tab editing methods, with a private history.
+    pub(crate) fn staged(&self) -> Self {
+        let mut tab = Self::new(self.id, self.document.clone(), None, None);
+        tab.next_id = self.next_id;
+        tab.selection = self.selection.clone();
+        tab
+    }
+    pub(crate) fn commit_staged(&mut self, staged: Self) {
+        if staged.document == self.document {
+            return;
+        }
+        self.next_id = self.next_id.max(staged.next_id);
+        self.selection = staged.selection;
+        let before = self.install_document(staged.document);
+        self.reveal_in_tree = self.selection.active();
+        self.checkpoint(before);
+    }
+    pub(crate) fn clear_staging_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
     }
 
     pub fn mark_scene_changed(&mut self) {
@@ -289,7 +348,7 @@ impl Tab {
             Target::Environment => {}
         }
     }
-    pub(super) fn replace_scene(&mut self, document: Document, selected: u64) {
+    pub(crate) fn replace_scene(&mut self, document: Document, selected: u64) {
         let before = self.install_document(document);
         self.selection.replace(Some(Target::Node(selected)));
         self.selection.prune(&self.document);
@@ -297,7 +356,7 @@ impl Tab {
         self.checkpoint(before);
     }
 
-    pub(super) fn replace_with_copies(&mut self, document: Document, copies: &HashMap<u64, u64>) {
+    pub(crate) fn replace_with_copies(&mut self, document: Document, copies: &HashMap<u64, u64>) {
         let before = self.install_document(document);
         self.selection.remap(copies);
         self.reveal_in_tree = self.selection.active();
@@ -329,6 +388,7 @@ impl Tab {
             self.saved = Some(saved);
         }
         self.install_document(document);
+        self.mark_scene_changed();
         Ok(())
     }
     pub fn select_in_viewport(

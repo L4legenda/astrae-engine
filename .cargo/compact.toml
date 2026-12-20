@@ -1,0 +1,9 @@
+# Opt in with cargo --config .cargo/compact.toml build --workspace.
+# Keep line numbers for local backtraces. The test profile inherits dev.
+[profile.dev]
+debug = "line-tables-only"
+
+# Match Astrae's opt-level for tests to reuse external dependencies.
+[profile.dev.package."*"]
+debug = 0
+opt-level = 1

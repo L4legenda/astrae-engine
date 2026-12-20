@@ -31,6 +31,14 @@ pub struct Preview {
 }
 
 impl Preview {
+    pub(crate) fn viewport_texture(&self) -> &wgpu::Texture {
+        self.viewport.target.texture()
+    }
+    pub(crate) fn camera_texture(&self) -> Option<&wgpu::Texture> {
+        self.camera_image
+            .as_ref()
+            .map(|c| c.target.target.texture())
+    }
     pub fn new(gpu: &Gpu, ui: &mut egui_wgpu::Renderer) -> Self {
         Self {
             viewport: PreviewTarget::new(gpu, ui, [1, 1]),
@@ -343,7 +351,9 @@ fn texture(gpu: &Gpu, size: [u32; 2]) -> (wgpu::TextureView, wgpu::TextureView) 
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[FORMAT],
     });
     let display = texture.create_view(&Default::default());

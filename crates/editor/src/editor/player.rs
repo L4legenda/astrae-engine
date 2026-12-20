@@ -10,6 +10,8 @@ use crate::files;
 
 pub(super) struct PreviewProcess {
     child: Child,
+    tab_id: u64,
+    revision: u64,
     // The running player may still be opening this snapshot.
     _snapshot: Option<tempfile::TempDir>,
 }
@@ -18,17 +20,23 @@ impl PreviewProcess {
     pub(super) fn start(
         executable: &Path,
         root: &Path,
-        document: &Document,
+        tab: &super::Tab,
         scene: Option<&Path>,
     ) -> Result<Self> {
         let (directory, path) = match scene {
             Some(path) => (None, path.to_owned()),
             None => {
-                let (directory, path) = snapshot(root, document)?;
+                let (directory, path) = snapshot(root, &tab.document)?;
                 (Some(directory), path)
             }
         };
-        let child = Command::new(executable)
+        let mut player = Command::new(executable);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            player.creation_flags(0x08000000); // CREATE_NO_WINDOW for console-based players.
+        }
+        let child = player
             .arg("--scene")
             .arg(path)
             .arg("--asset-root")
@@ -42,8 +50,14 @@ impl PreviewProcess {
             })?;
         Ok(Self {
             child,
+            tab_id: tab.id,
+            revision: tab.draft_revision(),
             _snapshot: directory,
         })
+    }
+
+    pub(super) fn source(&self) -> (u64, u64, bool) {
+        (self.tab_id, self.revision, self._snapshot.is_some())
     }
 
     pub(super) fn exited(&mut self) -> bool {

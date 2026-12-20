@@ -1,6 +1,9 @@
 //! GPU materials used by the dialogue workspace.
 use super::ui_material::{Kind, Params, paint, tint};
 use egui::{Color32, Painter, Pos2, Rect, Vec2};
+mod lens;
+pub(crate) use lens::PortraitLens;
+pub(super) use lens::install;
 
 pub fn canvas(painter: &Painter, rect: Rect, pan: Vec2, zoom: f32, time: f32) {
     let mut values = Params::default();
@@ -75,10 +78,77 @@ pub fn card(painter: &Painter, rect: Rect, color: Color32, zoom: f32, phase: f32
     paint(painter, rect, Kind::Effect, values);
 }
 
+/// The same aperture clips the real controls and positions the two wavefronts.
+#[derive(Clone, Copy)]
+pub struct Signal {
+    pub rect: Rect,
+    pub zoom: f32,
+    pub life: f32,
+    pub closing: bool,
+}
+
+impl Signal {
+    pub fn aperture(self) -> Rect {
+        let t = egui::remap_clamp(self.life, 0.24..=0.90, 0.0..=1.0);
+        let open = t * t * (3. - 2. * t);
+        // Keep the source near the speech field even on lines with many answers.
+        let source = self.rect.top() + (self.rect.height() * 0.5).min(220. * self.zoom);
+        let full = self.rect.expand(8. * self.zoom);
+        full.with_min_y(egui::lerp(source..=full.top(), open))
+            .with_max_y(egui::lerp(source..=full.bottom(), open))
+    }
+
+    pub fn paint(self, painter: &Painter) {
+        let mut values = Params::default();
+        let band = self.aperture();
+        values[2] = [
+            self.rect.width(),
+            self.rect.height(),
+            self.life,
+            f32::from(self.closing),
+        ];
+        values[3] = tint(crate::theme::FOCUS, self.zoom);
+        values[4] = [
+            band.top() - self.rect.top(),
+            band.bottom() - self.rect.top(),
+            0.,
+            0.,
+        ];
+        paint(
+            painter,
+            self.rect.expand(28. * self.zoom),
+            Kind::Signal,
+            values,
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum PortraitEffect {
+    Eclipse(f32),
+    Dust(f32),
+}
+
+pub fn portrait(painter: &Painter, rect: Rect, effect: PortraitEffect, opacity: f32) {
+    let mut values = Params::default();
+    let (phase, mode) = match effect {
+        PortraitEffect::Dust(t) => (t, 0.),
+        PortraitEffect::Eclipse(t) => (t, 1.),
+    };
+    values[2] = [rect.width(), rect.height(), phase, opacity];
+    values[3] = tint(crate::theme::FOCUS, 1.);
+    values[4][0] = mode;
+    paint(painter, rect.expand(6.), Kind::Portrait, values);
+}
+
+/// Distance from the row's right edge to the star, in logical points.
+pub const PICKER_STAR_INSET: f32 = 23.;
+
 pub enum Picker {
     Panel,
     Row { selected: bool, hover: f32 },
     Confirm,
+    Star { hovered: bool },
 }
 
 pub fn picker(painter: &Painter, rect: Rect, step: Picker, phase: f32, opacity: f32) {
@@ -87,9 +157,10 @@ pub fn picker(painter: &Painter, rect: Rect, step: Picker, phase: f32, opacity: 
         Picker::Panel => (0., 0., 0.),
         Picker::Row { selected, hover } => (f32::from(selected), hover, 1.),
         Picker::Confirm => (0., 0., 2.),
+        Picker::Star { hovered } => (1., f32::from(hovered), 3.),
     };
     values[2] = [rect.width(), rect.height(), opacity, hover];
     values[3] = tint(crate::theme::FOCUS, 1.);
-    values[4] = [phase, selected, mode, 0.];
+    values[4] = [phase, selected, mode, PICKER_STAR_INSET];
     paint(painter, rect, Kind::Picker, values);
 }

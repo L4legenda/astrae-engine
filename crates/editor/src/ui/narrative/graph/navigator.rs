@@ -53,7 +53,10 @@ fn results(doc: &Dialogue, assets: &mut Assets, mode: Popup, query: &str) -> Vec
             NodeKind::Start => &doc.title,
             NodeKind::Jump => n.dialogue.as_deref().unwrap_or("Диалог не выбран"),
             _ if n.text.contains('[') => {
-                plain = excerpt(n, usize::MAX);
+                plain = text::styled_runs(&n.text, &n.text_format, &n.text_spans, usize::MAX)
+                    .into_iter()
+                    .map(|(text, _)| text)
+                    .collect::<String>();
                 &plain
             }
             _ => n.text.as_str(),

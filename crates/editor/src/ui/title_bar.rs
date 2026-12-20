@@ -26,6 +26,9 @@ pub(super) fn title_bar(
 ) -> [Rect; 2] {
     let (regions, action) = title_contents(ui, editor, view, logo, placement.maximized(window));
     match action {
+        Some(_) if crate::mcp::inspect::synthetic() => {
+            crate::mcp::inspect::block("Из теста нельзя управлять системным окном")
+        }
         Some(WindowAction::Close) => {
             view.finish_editing(editor);
             editor.request_exit();
@@ -167,6 +170,14 @@ pub(super) fn title_contents(
                             }
                             open.on_hover_text(tab.path.display().to_string());
                         }
+                        if (image_action.is_some()
+                            || story_action.is_some()
+                            || close.is_some()
+                            || activate.is_some())
+                            && !crate::mcp::inspect::allow_tab_change()
+                        {
+                            return ui.min_rect().right();
+                        }
                         if let Some((id, close)) = image_action {
                             view.clear_interaction(editor);
                             if close {
@@ -267,6 +278,13 @@ fn document_tab(
                     );
                     let (close_rect, close) =
                         ui.allocate_exact_size(egui::vec2(24., 26.), egui::Sense::click());
+                    crate::mcp::inspect::response(ui, format_args!("tabs.{id}"), "tab", &open);
+                    crate::mcp::inspect::response(
+                        ui,
+                        format_args!("tabs.{id}.close"),
+                        "button",
+                        &close,
+                    );
                     let background = ui.interact(
                         frame.fill_rect(rect.union(close_rect)),
                         ui.scope_id().with("tab_background"),

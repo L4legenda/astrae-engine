@@ -20,6 +20,8 @@ pub(super) enum Kind {
     LayerDrag,
     Flyout,
     Parameter,
+    Portrait,
+    Signal,
 }
 
 struct Pipeline {
@@ -30,7 +32,7 @@ struct Pipeline {
 }
 
 struct Materials {
-    pipelines: [Pipeline; 11],
+    pipelines: [Pipeline; 13],
     srgb: bool,
 }
 
@@ -39,6 +41,7 @@ pub fn install(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
 ) {
+    super::narrative::install(renderer, device, format);
     macro_rules! shader {
         ($name:literal) => {
             concat!(
@@ -60,6 +63,8 @@ pub fn install(
         shader!("image_layer_drag_fx"),
         shader!("image_layer_flyout_fx"),
         shader!("image_layer_parameter"),
+        shader!("narrative_portrait"),
+        shader!("narrative_signal"),
     ]
     .map(|source| Pipeline {
         render: fullscreen(device, format, source, wgpu::BlendState::ALPHA_BLENDING),

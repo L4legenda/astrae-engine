@@ -438,7 +438,12 @@ pub(super) fn show(ui: &Ui, tab: &mut StoryTab, assets: &mut Assets) -> Option<P
                                 assets.avatar(ui, avatar, entry.portrait.as_deref(), &entry.name);
                             }
                             let left = rect.left() + 48.;
-                            let right = rect.right() - if entry.selected { 60. } else { 7. };
+                            let right = rect.right()
+                                - if entry.selected {
+                                    fx::PICKER_STAR_INSET + 18.
+                                } else {
+                                    7.
+                                };
                             let line = |offset: f32| {
                                 Rect::from_min_max(
                                     pos2(left, rect.center().y + offset - 9.),
@@ -454,16 +459,6 @@ pub(super) fn show(ui: &Ui, tab: &mut StoryTab, assets: &mut Assets) -> Option<P
                             );
                             if entry.duplicate {
                                 widgets::clipped(ui, line(9.), &entry.path, 10., MUTED);
-                            }
-                            if entry.selected {
-                                widgets::label(
-                                    ui,
-                                    rect.right_center() - vec2(7., 0.),
-                                    Align2::RIGHT_CENTER,
-                                    "Текущий",
-                                    10.,
-                                    FOCUS,
-                                );
                             }
                             fx::picker(
                                 ui.painter(),
@@ -483,7 +478,20 @@ pub(super) fn show(ui: &Ui, tab: &mut StoryTab, assets: &mut Assets) -> Option<P
                                     &entry.name,
                                 )
                             });
-                            if r.on_hover_text(&entry.path).clicked() {
+                            let r = r.on_hover_ui(|ui| {
+                                if entry.selected {
+                                    ui.colored_label(
+                                        FOCUS,
+                                        if dialogue {
+                                            "Выбранный диалог"
+                                        } else {
+                                            "Выбранный персонаж"
+                                        },
+                                    );
+                                }
+                                ui.label(&entry.path);
+                            });
+                            if r.clicked() {
                                 choose = Some(Select::File(Some(entry.path.clone())));
                             }
                         }

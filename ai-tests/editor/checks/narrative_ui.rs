@@ -210,7 +210,7 @@ fn issues_and_target_picker_share_navigation_and_only_linking_changes_content() 
 }
 
 #[test]
-fn compact_toolbar_and_overview_work_without_horizontal_scrolling() {
+fn compact_toolbar_and_full_cards_work_without_horizontal_scrolling() {
     let mut ui = Canvas::new();
     ui.toolbar = true;
     for width in [493., 624., 664., 724., 873., 874., 900., 1124., 1320.] {
@@ -244,17 +244,57 @@ fn compact_toolbar_and_overview_work_without_horizontal_scrolling() {
     let menu = ui.settle();
     let end = label(&menu, "Конец");
     ui.click_at(end);
-    // New nodes open at editing scale. Fit the entire graph for the overview.
+    // Fitting the graph preserves the controls of a newly created card.
     label(&ui.settle(), "ЗАВЕРШЕНИЕ #2");
     ui.editor.stories.current_mut().unwrap().fitted_size = Some(egui::Vec2::ZERO);
     let graph = ui.settle();
-    let card = label(&graph, "Конец #2");
+    label(&graph, "Подпись завершения");
+    let card = label(&graph, "ЗАВЕРШЕНИЕ #2");
     ui.click_at(card);
     ui.click_at(card);
     label(&ui.settle(), "ЗАВЕРШЕНИЕ #2");
     let tab = ui.editor.stories.current().unwrap();
     assert_eq!(tab.selected, 2);
     assert!(tab.zoom >= 1.);
+}
+
+#[test]
+fn zooming_out_keeps_inline_editing_and_answer_buttons_live() {
+    let mut ui = Canvas::new();
+    ui.toolbar = true;
+    ui.size = vec2(900., 640.);
+    ui.line_mut().text = "Сигнал".into();
+    let Content::Dialogue(doc) = &mut ui.editor.stories.current_mut().unwrap().content else {
+        unreachable!()
+    };
+    doc.add(NodeKind::End, 1);
+    let graph = ui.settle();
+    label(&graph, "62%");
+    label(&graph, "Выбрать персонажа");
+    label(&graph, "Текст реплики");
+    label(&graph, "Условие");
+    ui.click_at(label(&graph, "Сигнал"));
+    ui.key(Key::End, Modifiers::NONE);
+    ui.type_text(" принят");
+    assert_eq!(ui.line().text, "Сигнал принят");
+
+    // Change scale across both former cutoffs with the caret still in the line.
+    for zoom in [0.75, 0.62, 0.05, 0.25] {
+        ui.editor
+            .stories
+            .current_mut()
+            .unwrap()
+            .zoom_at(ui.size * 0.5, zoom);
+        ui.settle();
+        assert!(ui.ctx.text_edit_focused());
+    }
+    ui.type_text("!");
+    assert_eq!(ui.line().text, "Сигнал принят!");
+    ui.click("+ Вариант ответа");
+    let graph = ui.settle();
+    label(&graph, "01");
+    assert_eq!(ui.line().answers().len(), 1);
+    assert_eq!(ui.editor.stories.current().unwrap().zoom, 0.25);
 }
 
 #[test]
@@ -437,6 +477,226 @@ fn compact_text_draft_survives_cancel_and_has_local_search_and_history() {
 }
 
 #[test]
+fn primary_portrait_star_swaps_whole_portraits_and_undo_restores_them() {
+    let mut ui = Canvas::new();
+    ui.size = vec2(493., 625.);
+    ui.editor.create_story(true).unwrap();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let Content::Character(character) = &mut tab.content else {
+        unreachable!()
+    };
+    character.portraits = ["Радость", "Печаль"]
+        .into_iter()
+        .map(|name| Portrait {
+            label: name.into(),
+            path: format!("{name}.png"),
+            uid: Some(format!("id-{name}")),
+        })
+        .collect();
+    let original = character.clone();
+    let first = ui.settle();
+    assert!(!first.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if matches!(t.galley.text(), "Основной" | "Назначить" | "Сделать основным"))));
+    let marks = portrait_marks(&first);
+    assert_eq!(marks.len(), 2);
+    // Move the first portrait right, then move it back from the second slot.
+    ui.click_at(marks[1] - vec2(68., 0.));
+    let moved = ui.settle();
+    assert!(label(&moved, "Печаль").x < label(&moved, "Радость").x);
+    ui.click_at(marks[1] + vec2(marks[1].x - marks[0].x - 101., 0.));
+    ui.settle();
+    assert_eq!(
+        ui.editor.stories.current().unwrap().content,
+        Content::Character(original.clone())
+    );
+    for (point, hint) in marks
+        .iter()
+        .zip(["Основной портрет", "Сделать основным портретом"])
+    {
+        ui.frame(vec![Event::PointerMoved(*point)]);
+        label(&ui.settle(), hint);
+    }
+    ui.click_at(marks[0]);
+    assert_eq!(
+        ui.editor.stories.current().unwrap().content,
+        Content::Character(original.clone())
+    );
+    ui.click_at(marks[1]);
+    let changed = ui.settle();
+    let mut expected = original.clone();
+    expected.portraits.swap(0, 1);
+    assert_eq!(
+        ui.editor.stories.current().unwrap().content,
+        Content::Character(expected)
+    );
+    assert!(label(&changed, "Печаль").x < label(&changed, "Радость").x);
+    ui.editor.stories.current_mut().unwrap().history(false);
+    let restored = ui.settle();
+    assert_eq!(
+        ui.editor.stories.current().unwrap().content,
+        Content::Character(original)
+    );
+    assert!(label(&restored, "Радость").x < label(&restored, "Печаль").x);
+}
+
+fn has_portrait_effect(frame: &FullOutput) -> bool {
+    frame.shapes.iter().any(|s| {
+        matches!(&s.shape, Shape::Callback(cb)
+            if (cb.rect.height() - 256.).abs() < 1. && cb.rect.width() > 200.)
+    })
+}
+
+#[test]
+fn first_portrait_opens_on_drop_but_replacing_it_does_not_replay_the_eclipse() {
+    let mut ui = Canvas::new();
+    ui.size = vec2(493., 625.);
+    ui.editor.create_story(true).unwrap();
+    let original = ui.editor.stories.current().unwrap().content.clone();
+    let drop_image = |ui: &mut Canvas, point: Pos2, name: &str| {
+        ui.frame(vec![Event::PointerMoved(point)]);
+        ui.pointer(point, true);
+        egui::DragAndDrop::set_payload(&ui.ctx, std::path::PathBuf::from(name));
+        ui.pointer(point, false);
+    };
+    let preview = label(&ui.settle(), "Выбрать портрет");
+    drop_image(&mut ui, preview, "Рассвет.png");
+    assert!(has_portrait_effect(&ui.frame(vec![])));
+    ui.editor.stories.current_mut().unwrap().history(false);
+    assert!(!has_portrait_effect(&ui.frame(vec![])));
+    assert_eq!(ui.editor.stories.current().unwrap().content, original);
+    ui.settle();
+    drop_image(&mut ui, egui::pos2(240., 430.), "Рассвет.png");
+    assert!(has_portrait_effect(&ui.frame(vec![])));
+    ui.settle();
+    assert!(
+        has_portrait_effect(&ui.frame(vec![])),
+        "eclipse should still be visible after 750 ms"
+    );
+    ui.time += 0.10;
+    let settled = ui.frame(vec![]);
+    assert!(!has_portrait_effect(&settled));
+    assert_eq!(portrait_marks(&settled).len(), 1);
+    drop_image(&mut ui, preview, "Закат.png");
+    assert!(!has_portrait_effect(&ui.frame(vec![])));
+    let Content::Character(c) = &ui.editor.stories.current().unwrap().content else {
+        unreachable!()
+    };
+    assert_eq!(c.portraits.len(), 1);
+    assert_eq!(c.portraits[0].path, "Закат.png");
+    assert_eq!(c.portraits[0].label, "Рассвет");
+}
+
+#[test]
+fn newly_added_row_scrolls_into_view_while_the_portrait_assembles() {
+    let mut ui = Canvas::new();
+    ui.size = vec2(493., 460.);
+    ui.editor.create_story(true).unwrap();
+    let Content::Character(c) = &mut ui.editor.stories.current_mut().unwrap().content else {
+        unreachable!()
+    };
+    c.portraits = ["День", "Ночь"]
+        .map(|label| Portrait {
+            path: format!("{label}.png"),
+            label: label.into(),
+            uid: None,
+        })
+        .to_vec();
+    ui.settle();
+    let point = egui::pos2(245., 310.);
+    ui.frame(vec![Event::PointerMoved(point)]);
+    ui.pointer(point, true);
+    egui::DragAndDrop::set_payload(&ui.ctx, std::path::PathBuf::from("Сумерки.png"));
+    ui.pointer(point, false);
+    let mut visible = false;
+    for _ in 0..8 {
+        visible |= has_portrait_effect(&ui.frame(vec![]));
+    }
+    assert!(
+        visible,
+        "the new row must be visible before the effect ends"
+    );
+    label(&ui.settle(), "Сумерки");
+}
+
+#[test]
+fn portrait_removal_is_immediate_and_undo_interrupts_the_animation() {
+    let mut ui = Canvas::new();
+    ui.size = vec2(493., 625.);
+    ui.editor.create_story(true).unwrap();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let Content::Character(character) = &mut tab.content else {
+        unreachable!()
+    };
+    character.portraits = ["День", "Ночь"]
+        .map(|label| Portrait {
+            path: format!("{label}.png"),
+            uid: Some(format!("uid-{label}")),
+            label: label.into(),
+        })
+        .to_vec();
+    let original = character.clone();
+    let mut remaining = original.clone();
+    remaining.portraits.remove(0);
+    let marks = portrait_marks(&ui.settle());
+    let remove = egui::pos2(marks[1].x - 68., marks[0].y + 149.);
+    ui.click_at(remove);
+    assert_eq!(
+        ui.editor.stories.current().unwrap().content,
+        Content::Character(remaining.clone())
+    );
+    assert!(has_portrait_effect(&ui.frame(vec![])));
+    ui.editor.stories.current_mut().unwrap().history(false);
+    let restored = ui.frame(vec![]);
+    assert!(!has_portrait_effect(&restored));
+    assert_eq!(
+        ui.editor.stories.current().unwrap().content,
+        Content::Character(original)
+    );
+    ui.editor.stories.current_mut().unwrap().history(true);
+    ui.settle();
+    ui.click_at(remove);
+    remaining.portraits.clear();
+    assert_eq!(
+        ui.editor.stories.current().unwrap().content,
+        Content::Character(remaining)
+    );
+    assert!(has_portrait_effect(&ui.frame(vec![])));
+    let empty = ui.settle();
+    assert!(!has_portrait_effect(&empty));
+    assert!(portrait_marks(&empty).is_empty());
+}
+
+#[test]
+fn selected_star_shows_the_speaker_and_clicks_through_to_the_row() {
+    let mut ui = Canvas::new();
+    let story = ui.editor.stories.active.unwrap();
+    ui.editor.create_story(true).unwrap();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let Content::Character(person) = &mut tab.content else {
+        unreachable!()
+    };
+    person.name = "Астра".into();
+    let path = tab.path.to_string_lossy().into_owned();
+    ui.editor.stories.active = Some(story);
+    ui.line_mut().speaker = Some(path.clone());
+    let before = ui.line().clone();
+    ui.click("Астра");
+    let popup = ui.settle();
+    label(&popup, "Добавить портрет");
+    let rows = visible_picker_rows(&popup);
+    assert_eq!(rows.len(), 1);
+    let row = rows[0];
+    let mark = row.right_center() - vec2(crate::effects::narrative::PICKER_STAR_INSET, 0.);
+    ui.frame(vec![Event::PointerMoved(mark)]);
+    ui.settle();
+    let tip = ui.settle();
+    label(&tip, "Выбранный персонаж");
+    label(&tip, &path);
+    ui.click_at(mark);
+    assert!(ui.editor.stories.current().unwrap().popup.is_none());
+    assert_eq!(*ui.line(), before);
+}
+
+#[test]
 fn keyboard_portrait_selection_scrolls_the_strip_and_changes_only_the_line() {
     let mut ui = Canvas::new();
     let story = ui.editor.stories.active.unwrap();
@@ -463,7 +723,13 @@ fn keyboard_portrait_selection_scrolls_the_strip_and_changes_only_the_line() {
     ui.size = vec2(493., 254.);
     let popup = ui.settle();
     label(&popup, "Портрет");
-    label(&popup, "Текущий");
+    label(&popup, "Астра");
+    assert!(
+        popup
+            .shapes
+            .iter()
+            .all(|s| !matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Текущий"))
+    );
     ui.key(Key::ArrowLeft, Modifiers::NONE);
     label(&ui.settle(), "Образ 8");
     ui.key(Key::Enter, Modifiers::NONE);
@@ -572,7 +838,7 @@ fn navigation_reveals_an_offscreen_answer_in_a_tall_card() {
 }
 
 #[test]
-fn fit_shows_both_ends_of_a_large_graph_and_double_click_restores_editing() {
+fn fit_preserves_full_cards_and_double_click_focuses_the_last_header() {
     let mut ui = Canvas::new();
     ui.toolbar = true;
     let tab = ui.editor.stories.current_mut().unwrap();
@@ -582,8 +848,11 @@ fn fit_shows_both_ends_of_a_large_graph_and_double_click_restores_editing() {
     let before = tab.content.clone();
     ui.click("Весь граф");
     let graph = ui.settle();
-    let start = label(&graph, "#0");
-    let last = label(&graph, "#12");
+    let start = label(&graph, "НАЧАЛО");
+    let last = label(&graph, "РЕПЛИКА #12");
+    label(&graph, "Выбрать персонажа");
+    label(&graph, "+ Вариант ответа");
+    assert!(ui.editor.stories.current().unwrap().zoom < 0.30);
     assert!(start.x > 10. && last.x < ui.size.x - 10.);
     ui.click_at(last);
     ui.click_at(last);
@@ -651,7 +920,7 @@ fn header_condition_keeps_the_comparison_visible_and_opens_the_right_node() {
         value: Value::Number(17),
     });
     let before = line.clone();
-    for zoom in [0.65, 1., 1.5] {
+    for zoom in [0.5, 0.62, 0.65, 1., 1.5] {
         let tab = ui.editor.stories.current_mut().unwrap();
         tab.zoom = zoom;
         tab.pan = vec2(40., 15.) - egui::Vec2::from(before.position) * zoom;
@@ -810,7 +1079,7 @@ fn answer_drag_previews_moving_rows_and_commits_only_on_valid_release() {
         line.set_output(i, Some(1));
     }
     let before = ui.line().clone();
-    for (zoom, commit) in [(0.65, false), (1.2, true)] {
+    for (zoom, commit) in [(0.62, false), (0.65, false), (1.2, true)] {
         let tab = ui.editor.stories.current_mut().unwrap();
         tab.zoom = zoom;
         tab.pan = vec2(40., 15.) - egui::Vec2::from(before.position) * zoom;
@@ -834,6 +1103,54 @@ fn answer_drag_previews_moving_rows_and_commits_only_on_valid_release() {
             ui.editor.stories.current_mut().unwrap().history(false);
         }
         assert_eq!(ui.line(), &before);
+    }
+}
+
+#[test]
+fn line_signal_clips_the_deleted_card_and_reverses_on_undo_at_graph_zoom() {
+    for zoom in [0.65, 1., 1.5] {
+        let mut ui = Canvas::new();
+        ui.line_mut().text = "Эхо сигнала".into();
+        // Keep the pitch above the automatic spacing threshold for legacy graphs.
+        let origin = vec2(470., 75.);
+        ui.line_mut().position = origin.into();
+        let tab = ui.editor.stories.current_mut().unwrap();
+        tab.zoom = zoom;
+        tab.pan = egui::Vec2::ZERO;
+        tab.fitted_size = None;
+        let before = tab.content.clone();
+        let steady = ui.settle();
+        let text = label(&steady, "Эхо сигнала");
+        let title = label(&steady, "РЕПЛИКА #1");
+        ui.click_at(Pos2::ZERO + (origin + vec2(339., 23.)) * zoom);
+        let Content::Dialogue(d) = &ui.editor.stories.current().unwrap().content else {
+            unreachable!()
+        };
+        assert!(
+            d.node(1).is_none(),
+            "missed trash at {zoom}x, header {title:?}"
+        );
+        let first = ui.frame(vec![]);
+        // Reprojecting the saved paint from world space may round at fractional zoom.
+        assert!(label(&first, "РЕПЛИКА #1").distance(title) < 0.1);
+        for _ in 0..2 {
+            ui.frame(vec![]);
+        }
+        let closing = ui.frame(vec![]);
+        assert!(label(&closing, "Эхо сигнала").distance(text) < 0.1);
+        let title_hidden = |out: &FullOutput| {
+            !out.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == "РЕПЛИКА #1" && s.clip_rect.contains(title))
+            })
+        };
+        assert!(title_hidden(&closing));
+        ui.editor.stories.current_mut().unwrap().history(false);
+        let restored = ui.frame(vec![]);
+        assert!(title_hidden(&restored));
+        assert!(label(&restored, "Эхо сигнала").distance(text) < 0.1);
+        assert!(label(&ui.settle(), "РЕПЛИКА #1").distance(title) < 0.1);
+        assert_eq!(ui.editor.stories.current().unwrap().content, before);
     }
 }
 

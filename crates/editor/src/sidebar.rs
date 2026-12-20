@@ -173,6 +173,7 @@ impl Sidebar {
         let toggle = Rect::from_min_max(rect.min + vec2(13., 0.), add.left_bottom());
         let response = ui.interact(toggle, ui.scope_id().with("toggle_tree"), Sense::click());
         row_surface(ui, &response, 4., None, false);
+        crate::mcp::inspect::response(ui, "tree.toggle", "button", &response);
         button_info(&response, "Дерево сцены");
         let icon = if self.tree_collapsed {
             Icon::Forward
@@ -205,6 +206,7 @@ impl Sidebar {
         row_surface(ui, &response, 5., None, false);
         icon::paint(ui, Icon::Plus, TEXT, add.center() - vec2(7.5, 0.), 15.);
         icon::paint(ui, Icon::Down, TEXT, add.center() + vec2(9.5, 0.), 11.);
+        crate::mcp::inspect::response(ui, "tree.add", "button", &response);
         button_info(&response, "Добавить в сцену");
         let choice = menu::popup(&response)
             .show(|ui| {

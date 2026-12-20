@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+preview = ["rodio/mp3"]
+
 [dependencies]
 anyhow.workspace = true
-rodio = { version = "0.22", default-features = false, features = ["playback", "vorbis"] }
+rodio = { version = "0.22", default-features = false, features = ["playback", "vorbis", "hound"] }
+
+[dev-dependencies]
+astrae-music.workspace = true

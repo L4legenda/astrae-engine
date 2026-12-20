@@ -1,0 +1,234 @@
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
+
+use anyhow::Result;
+use astrae_assets::{files::portable_asset_path, registry};
+use serde::{Deserialize, Serialize};
+
+use super::Editor;
+use crate::{files, project_manager::Store};
+
+#[derive(Serialize, Deserialize)]
+struct Document {
+    path: PathBuf,
+    uid: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct Tabs {
+    open: Vec<Document>,
+    active: Option<usize>,
+}
+
+impl Tabs {
+    fn read(path: &Path) -> Result<Option<Self>> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write(&self, path: &Path) -> Result<()> {
+        fs::create_dir_all(path.parent().unwrap())?;
+        files::atomic_write(path, &serde_json::to_vec(self)?)
+    }
+
+    fn restore(self, editor: &mut Editor) {
+        let index = registry::index(&editor.root).ok();
+        let mut active = None;
+        let mut skipped = 0;
+        for (i, doc) in self.open.into_iter().enumerate() {
+            let path = match (&index, portable_asset_path(&doc.path)) {
+                (Some(index), Some(path)) => {
+                    PathBuf::from(index.resolve(&path, doc.uid.as_deref()))
+                }
+                _ => doc.path,
+            };
+            if editor.open(path).is_err() {
+                skipped += 1;
+            } else if self.active == Some(i) {
+                active = editor
+                    .stories
+                    .active
+                    .or_else(|| editor.active_tab().map(|tab| tab.id));
+            }
+        }
+        if let Some(id) = active {
+            if let Some(index) = editor.tab_index(id) {
+                editor.activate(index);
+            } else {
+                editor.stories.active = Some(id);
+            }
+        }
+        if skipped > 0 {
+            editor.status = format!("Не удалось восстановить вкладок: {skipped}");
+        }
+    }
+}
+
+impl Editor {
+    /// An empty list is an explicit choice. Only a missing session uses the startup scene.
+    pub(crate) fn restore_tabs(&mut self) -> bool {
+        match Store::local().and_then(|store| Tabs::read(&store.tabs_path(&self.manifest_path))) {
+            Ok(Some(tabs)) => {
+                tabs.restore(self);
+                true
+            }
+            Ok(None) => false,
+            Err(error) => {
+                self.status = format!("Не удалось прочитать список вкладок: {error}");
+                false
+            }
+        }
+    }
+
+    fn open_documents(&self) -> impl Iterator<Item = (u64, &Path)> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| Some((tab.id, tab.source_path()?)))
+            .chain(
+                self.stories
+                    .tabs
+                    .iter()
+                    .map(|tab| (tab.id, tab.path.as_path())),
+            )
+    }
+
+    fn changed_tabs(&self) -> Option<Tabs> {
+        let selected = self
+            .exit_active
+            .or(self.stories.active)
+            .or_else(|| self.active_tab().map(|t| t.id));
+        let active = self
+            .open_documents()
+            .position(|(id, _)| Some(id) == selected);
+        if let Some(saved) = &self.saved_tabs
+            && saved.active == active
+            && saved
+                .open
+                .iter()
+                .map(|doc| doc.path.as_path())
+                .eq(self.open_documents().map(|(_, path)| path))
+        {
+            return None;
+        }
+        let index = registry::index(&self.root).ok();
+        let open = self
+            .open_documents()
+            .map(|(_, path)| {
+                let uid = index
+                    .as_ref()
+                    .and_then(|index| index.uid(&portable_asset_path(path)?))
+                    .map(str::to_owned);
+                Document {
+                    path: path.to_owned(),
+                    uid,
+                }
+            })
+            .collect();
+        Some(Tabs { open, active })
+    }
+
+    pub(crate) fn save_tabs(&mut self) {
+        let Some(tabs) = self.changed_tabs() else {
+            return;
+        };
+        if let Err(error) =
+            Store::local().and_then(|store| tabs.write(&store.tabs_path(&self.manifest_path)))
+        {
+            self.status = format!("Не удалось сохранить список вкладок: {error}");
+        }
+        self.saved_tabs = Some(tabs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project_manager::Project;
+
+    #[test]
+    fn closing_everything_persists_an_explicit_empty_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tabs.json");
+        fs::create_dir(dir.path().join("assets")).unwrap();
+        let project = Project::open(dir.path()).unwrap();
+        assert!(Tabs::read(&path).unwrap().is_none());
+        let mut editor = Editor::for_project(&project, None).unwrap();
+        editor.create();
+        editor.save(0, "main.scene".into()).unwrap();
+        editor.saved_tabs = editor.changed_tabs();
+        assert!(editor.changed_tabs().is_none());
+        editor.close(0);
+        editor.changed_tabs().unwrap().write(&path).unwrap();
+        let mut reopened = Editor::for_project(&project, None).unwrap();
+        Tabs::read(&path).unwrap().unwrap().restore(&mut reopened);
+        assert!(reopened.tabs.is_empty() && reopened.stories.tabs.is_empty());
+    }
+
+    #[test]
+    fn mixed_tabs_keep_order_selection_and_survive_missing_and_renamed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/crate.glb"),
+            assets.join("cube.glb"),
+        )
+        .unwrap();
+        let project = Project::open(dir.path()).unwrap();
+        let mut editor = Editor::for_project(&project, None).unwrap();
+        editor.create();
+        editor.save(0, "main.scene".into()).unwrap();
+        editor.open("cube.glb".into()).unwrap();
+        editor.create_story(true).unwrap();
+        let character = editor.stories.current().unwrap().path.clone();
+        editor.create_story(false).unwrap();
+        editor.open(character.clone()).unwrap();
+        let path = dir.path().join("tabs.json");
+        editor.changed_tabs().unwrap().write(&path).unwrap();
+        let mut reopened = Editor::for_project(&project, None).unwrap();
+        Tabs::read(&path).unwrap().unwrap().restore(&mut reopened);
+        assert!(
+            editor
+                .open_documents()
+                .map(|(_, p)| p)
+                .eq(reopened.open_documents().map(|(_, p)| p))
+        );
+        assert_eq!(reopened.stories.current().unwrap().path, character);
+
+        reopened.saved_tabs = reopened.changed_tabs();
+        reopened.activate(0);
+        reopened.changed_tabs().unwrap().write(&path).unwrap();
+        fs::rename(assets.join("main.scene"), assets.join("renamed.scene")).unwrap();
+        fs::remove_file(assets.join("cube.glb")).unwrap();
+        let mut restored = Editor::for_project(&project, None).unwrap();
+        Tabs::read(&path).unwrap().unwrap().restore(&mut restored);
+        assert_eq!(restored.tabs.len(), 1);
+        assert_eq!(restored.stories.tabs.len(), 2);
+        assert_eq!(
+            restored.active_scene().unwrap().source_path(),
+            Some(Path::new("renamed.scene"))
+        );
+    }
+
+    #[test]
+    fn save_prompts_do_not_change_the_restored_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("assets")).unwrap();
+        let mut editor = Editor::new(dir.path(), PathBuf::new()).unwrap();
+        editor.save(0, "first.scene".into()).unwrap();
+        editor.create();
+        editor.save(1, "second.scene".into()).unwrap();
+        editor.tabs[0].document.name = "Changed".into();
+        editor.request_exit();
+        assert_eq!(editor.active, 0);
+        assert_eq!(editor.changed_tabs().unwrap().active, Some(1));
+        editor.cancel_close();
+        assert_eq!(editor.changed_tabs().unwrap().active, Some(0));
+    }
+}

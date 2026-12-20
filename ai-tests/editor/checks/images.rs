@@ -183,9 +183,9 @@ impl Harness {
                 .frame(egui::Frame::NONE)
                 .show_separator_line(false)
                 .show(ui, |ui| {
-                    crate::ui::footer::footer(ui, &mut self.editor);
+                    crate::ui::footer::footer(ui, &mut self.editor, &mut self.shell.music);
                 });
-            let drawer = self.shell.file_drawer(
+            let drawer = self.shell.bottom_drawer(
                 &self.ctx,
                 ui.available_rect_before_wrap(),
                 &mut self.editor,

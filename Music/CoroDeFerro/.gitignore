@@ -1,0 +1,6 @@
+.venv/
+build/
+instruments/
+Stems/
+*.wav
+*.mp3

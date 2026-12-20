@@ -17,8 +17,7 @@ pub(super) use navigator::navigate;
 use std::collections::{HashMap, HashSet};
 
 const WIDTH: f32 = 360.;
-pub(super) const OVERVIEW_ZOOM: f32 = 0.64;
-const MAP_ZOOM: f32 = 0.30;
+const MIN_GRID_ZOOM: f32 = 0.30;
 pub(super) fn symbol(kind: NodeKind) -> Icon {
     match kind {
         NodeKind::Start => Icon::Play,
@@ -67,15 +66,6 @@ pub(super) fn issues(
     }
     result
 }
-fn excerpt(n: &DialogueNode, limit: usize) -> String {
-    if !n.text.contains('[') {
-        return n.text.chars().take(limit).collect();
-    }
-    text::styled_runs(&n.text, &n.text_format, &n.text_spans, limit)
-        .into_iter()
-        .map(|(text, _)| text)
-        .collect()
-}
 fn ports(n: &DialogueNode) -> impl Iterator<Item = usize> {
     (0..n.choices.len().max(usize::from(n.output_exists(0))))
         .chain(n.has_otherwise().then_some(OTHERWISE))
@@ -93,10 +83,9 @@ fn fit(d: &Dialogue, size: Vec2, pitch: f32) -> (f32, Vec2) {
         .fold(Rect::NOTHING, Rect::union);
     let extent = bounds.size().max(Vec2::splat(1.));
     let padded = ((size - (size * 0.25).min(vec2(64., 100.))) / extent).min_elem();
-    // Leave less padding for compact windows. Beyond that, fit the complete
-    // document even when the sockets would be too close together to use.
+    // Reduce padding on small canvases, but always keep the entire graph in view.
     let exact = ((size - Vec2::splat(16.)).max(Vec2::splat(1.)) / extent).min_elem();
-    let z = padded.clamp(MAP_ZOOM, 1.2).min(exact);
+    let z = padded.clamp(0.30, 1.2).min(exact);
     (z, size * 0.5 - bounds.center().to_vec2() * z)
 }
 
@@ -226,10 +215,7 @@ fn apply(ui: &Ui, tab: &mut StoryTab, action: Change) -> Option<PathBuf> {
             };
             let n = doc.node_mut(id)?;
             match edit {
-                Change::Text(_, next) => {
-                    n.text_spans = text::remap(&n.text, &next, &n.text_format, &n.text_spans);
-                    n.text = next;
-                }
+                Change::Text(_, next) => n.set_text(next),
                 Change::Choice(_, i, value) => {
                     n.choices.get_mut(i)?.text = value;
                 }
@@ -238,8 +224,7 @@ fn apply(ui: &Ui, tab: &mut StoryTab, action: Change) -> Option<PathBuf> {
                 Change::Reorder(_, from, to)
                     if from < n.answers().len() && to < n.answers().len() =>
                 {
-                    let choice = n.choices.remove(from);
-                    n.choices.insert(to, choice);
+                    n.move_answer(from, to);
                 }
                 Change::Speaker(_, path) => {
                     n.speaker = path;
@@ -263,7 +248,9 @@ struct Trace {
 }
 
 fn hit_rect(center: Pos2, z: f32) -> Rect {
-    Rect::from_center_size(center, (vec2(28., 36.) * z).max(Vec2::splat(14.)))
+    // Keep small sockets easy to grab without covering adjacent controls.
+    let minimum = (40. * z).min(14.);
+    Rect::from_center_size(center, (vec2(28., 36.) * z).max(Vec2::splat(minimum)))
 }
 
 pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Option<PathBuf> {
@@ -271,6 +258,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         return None;
     };
     let (rect, bg) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+    crate::mcp::inspect::response(ui, "graph.canvas", "canvas", &bg);
     if !rect.is_positive() {
         return None;
     }
@@ -297,7 +285,8 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
             !rect.shrink(16.).contains_rect(card)
         });
     let target = tab.focus_node.take().or_else(|| {
-        (reveal && fit(d, rect.size(), pitch).0 < OVERVIEW_ZOOM).then_some((tab.selected, None))
+        // Focus a newly added card if fitting the graph would make it too small to type in.
+        (reveal && fit(d, rect.size(), pitch).0 * WIDTH < 230.).then_some((tab.selected, None))
     });
     if let Some((id, answer)) = target
         && let Some(node) = d.node(id)
@@ -342,7 +331,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
     let position = |p: Pos2| <[f32; 2]>::from((p - origin) / vec2(z * pitch, z));
     widgets::gradient(ui, rect, 0., theme::WELL_STOPS);
     effects::paint_stars(ui.painter(), rect, now as f32, effects::StarPanel::Space);
-    let grid_zoom = z * (MAP_ZOOM / z).log2().ceil().max(0.).exp2();
+    let grid_zoom = z * (MIN_GRID_ZOOM / z).log2().ceil().max(0.).exp2();
     fx::canvas(ui.painter(), rect, tab.pan, grid_zoom, now as f32);
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(33));
@@ -373,6 +362,37 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         ));
     }
     motion.sync(d, origin, z, now);
+    if crate::mcp::inspect::recording() {
+        for node in &d.nodes {
+            let card = &motion.cards[&node.id];
+            if node.kind != NodeKind::Start {
+                crate::mcp::inspect::target(
+                    ui,
+                    format_args!("graph.{}.in", node.id),
+                    "port",
+                    hit_rect(card.input(), card.z),
+                );
+            }
+            for i in ports(node) {
+                let rect = hit_rect(card.output(node, i), card.z);
+                if i == OTHERWISE {
+                    crate::mcp::inspect::target(
+                        ui,
+                        format_args!("graph.{}.otherwise", node.id),
+                        "port",
+                        rect,
+                    );
+                } else {
+                    crate::mcp::inspect::target(
+                        ui,
+                        format_args!("graph.{}.out.{i}", node.id),
+                        "port",
+                        rect,
+                    );
+                }
+            }
+        }
+    }
     if let Some(change) = motion.reorder(ui, now) {
         actions.push(change);
     }
@@ -382,9 +402,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         let last = order.remove(i);
         order.push(last);
     }
-    if let Some(p) = pointer
-        && z >= MAP_ZOOM
-    {
+    if let Some(p) = pointer {
         for n in order.iter().rev() {
             let card = &motion.cards[&n.id];
             if n.kind != NodeKind::Start {
@@ -461,10 +479,11 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
                     replaced: dragging && tab.link == Some((n.id, i)),
                 }
             };
+            let source = &motion.cards[&n.id];
             fx::connection(
                 ui.painter(),
-                motion.cards[&n.id].output(n, i),
-                end.input(),
+                source.wire_end(source.output(n, i), now),
+                end.wire_end(end.input(), now),
                 z,
                 wire,
             );
@@ -489,10 +508,25 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
     }
     let mut released = false;
     for n in order {
-        let card = &motion.cards[&n.id];
-        if !rect.intersects(card.rect.expand(18.)) {
+        let card = motion.cards.get_mut(&n.id).unwrap();
+        if !rect.intersects(card.rect.expand(28. * z.max(1.))) {
             continue;
         }
+        let signal = card.signal(now);
+        let clip = ui.clip_rect();
+        if let Some(signal) = signal {
+            let visible = clip.intersect(signal.aperture());
+            if !visible.is_positive() {
+                signal.paint(ui.painter());
+                continue;
+            }
+            ui.set_clip_rect(visible);
+        }
+        let first = (n.kind == NodeKind::Line).then(|| {
+            let layer = ui.layer_id();
+            ui.ctx()
+                .graphics(|g| g.get(layer).map_or(0, |l| l.next_idx().0))
+        });
         let id = ui.scope_id().with(("card", n.id));
         let mut controls = cards::Controls {
             ui,
@@ -506,12 +540,8 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         controls.draw(
             d,
             n,
-            z,
             trace.nodes.contains(&n.id) || (dragging && trace.drop == Some(n.id)),
         );
-        if z < MAP_ZOOM {
-            continue;
-        }
         if n.kind != NodeKind::Start {
             let port = Port::Input(n.id);
             let r = ui.interact(
@@ -573,6 +603,18 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
             r.on_hover_cursor(egui::CursorIcon::Crosshair)
                 .on_hover_text(description);
         }
+        if let Some(first) = first {
+            let keep = signal.is_some()
+                || n.id == tab.selected
+                || actions
+                    .iter()
+                    .any(|a| matches!(a, Change::Delete(id) if *id == n.id));
+            card.remember(ui, first, keep);
+        }
+        if let Some(signal) = signal {
+            ui.set_clip_rect(clip);
+            signal.paint(ui.painter());
+        }
     }
     if released
         && let Some((from, i)) = tab.link.take()
@@ -630,7 +672,7 @@ fn socket(ui: &Ui, trace: &Trace, port: Port, center: Pos2, z: f32, connected: b
     } else {
         WELL
     };
-    let z = z.max(0.60);
+    let z = z.max(0.60).min(2. * z);
     let r = Rect::from_center_size(center, Vec2::splat((if hot { 14. } else { 12. }) * z));
     ui.painter().rect(
         r,

@@ -15,12 +15,17 @@ fn history(ui: &mut Ui, tab: &mut StoryTab) {
         (true, Icon::Redo, "Повторить · Ctrl+Shift+Z"),
     ] {
         let enabled = tab.has_history(redo);
-        if ui
+        let button = ui
             .add_enabled_ui(enabled, |ui| widgets::icon_button(ui, symbol, hint))
             .inner
-            .on_disabled_hover_text(hint)
-            .clicked()
-        {
+            .on_disabled_hover_text(hint);
+        crate::mcp::inspect::response(
+            ui,
+            if redo { "story.redo" } else { "story.undo" },
+            "button",
+            &button,
+        );
+        if button.clicked() {
             tab.history(redo);
         }
     }
@@ -29,6 +34,7 @@ fn history(ui: &mut Ui, tab: &mut StoryTab) {
 fn add_nodes(ui: &mut Ui, tab: &mut StoryTab, compact: bool) {
     if compact {
         let r = widgets::command(ui, Icon::Plus, "Добавить", "Добавить ноду", false);
+        crate::mcp::inspect::response(ui, "graph.add", "button", &r);
         menu::popup(&r).show(|ui| {
             for (kind, title) in ADD {
                 if menu::item(ui, graph::symbol(kind), title.trim_start_matches("+ "), "") {
@@ -39,7 +45,15 @@ fn add_nodes(ui: &mut Ui, tab: &mut StoryTab, compact: bool) {
         });
     } else {
         for (kind, title) in ADD {
-            if widgets::action(ui, title, false).clicked() {
+            let button = widgets::action(ui, title, false);
+            let id = match kind {
+                NodeKind::Start => "graph.add.start",
+                NodeKind::Line => "graph.add.line",
+                NodeKind::Jump => "graph.add.jump",
+                NodeKind::End => "graph.add.end",
+            };
+            crate::mcp::inspect::response(ui, id, "button", &button);
+            if button.clicked() {
                 tab.add(kind, None);
             }
         }
@@ -103,7 +117,7 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
     if graph {
         add_nodes(&mut row, tab, w < 850.);
         split(&mut row);
-        variables = widgets::command(
+        let library = widgets::command(
             &mut row,
             Icon::Sliders,
             if w >= 640. {
@@ -113,17 +127,18 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
             },
             "Переменные диалогов",
             false,
-        )
-        .clicked();
-        if widgets::command(
+        );
+        crate::mcp::inspect::response(&row, "graph.variables", "button", &library);
+        variables = library.clicked();
+        let search = widgets::command(
             &mut row,
             Icon::Search,
             if w >= 700. { "Поиск" } else { "" },
             "Поиск по графу · Ctrl+F",
             false,
-        )
-        .clicked()
-        {
+        );
+        crate::mcp::inspect::response(&row, "graph.find", "button", &search);
+        if search.clicked() {
             tab.popup = Some(if tab.link.is_some() {
                 Popup::Targets
             } else {
@@ -151,22 +166,24 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
     row.add_space((row.available_width() - actions).max(0.));
     history(&mut row, tab);
     split(&mut row);
-    let play = graph
-        && widgets::command(
+    let play = graph && {
+        let button = widgets::command(
             &mut row,
             Icon::Play,
             play_title,
             "Предпросмотр диалога · F5",
             false,
-        )
-        .clicked();
-    let save =
-        widgets::command(&mut row, Icon::Save, save_title, "Сохранить · Ctrl+S", true).clicked();
+        );
+        crate::mcp::inspect::response(&row, "graph.play", "button", &button);
+        button.clicked()
+    };
+    let save = widgets::command(&mut row, Icon::Save, save_title, "Сохранить · Ctrl+S", true);
+    crate::mcp::inspect::response(&row, "story.save", "button", &save);
     let id = tab.id;
     if variables {
         editor.stories.show_variables = true;
     }
-    if save {
+    if save.clicked() {
         let result = editor.save_story(id);
         editor.report(result);
     }
@@ -271,16 +288,8 @@ pub(super) fn footer(
         });
     }
     let free = row.available_width() - zoom_width;
-    if free >= 270. {
-        let hint = if tab.link.is_some() {
-            "Выберите вход ноды  ·  Esc отменяет связь"
-        } else if tab.zoom < graph::OVERVIEW_ZOOM {
-            "Двойной щелчок — к ноде     ·     Ctrl+F — поиск"
-        } else if free > 460. {
-            "Колесо — масштаб     ·     Потяните за фон, чтобы сдвинуть граф     ·     Ctrl+F — поиск"
-        } else {
-            "Колесо — масштаб     ·     Ctrl+F — поиск"
-        };
+    if tab.link.is_some() && free >= 270. {
+        let hint = "Выберите вход ноды  ·  Esc отменяет связь";
         let rect = row
             .available_rect_before_wrap()
             .with_max_x(bar.right() - zoom_width)
@@ -291,11 +300,13 @@ pub(super) fn footer(
     }
     row.add_space(free.max(0.));
     let center = canvas.size() * 0.5;
-    if widgets::icon_button(&mut row, Icon::Minimize, "Уменьшить масштаб").clicked()
-    {
+    let minus = widgets::icon_button(&mut row, Icon::Minimize, "Уменьшить масштаб");
+    crate::mcp::inspect::response(&row, "graph.zoom.out", "button", &minus);
+    if minus.clicked() {
         tab.zoom_at(center, tab.zoom - 0.1);
     }
     let (_, zoom) = row.allocate_exact_size(vec2(50., 27.), Sense::click());
+    crate::mcp::inspect::response(&row, "graph.zoom.reset", "button", &zoom);
     let scale = if tab.zoom < 0.01 {
         "<1%".to_owned()
     } else {
@@ -305,19 +316,21 @@ pub(super) fn footer(
     if zoom.on_hover_text("Вернуть масштаб 100%").clicked() {
         tab.zoom_at(center, 1.);
     }
-    if widgets::icon_button(&mut row, Icon::Plus, "Увеличить масштаб").clicked() {
+    let plus = widgets::icon_button(&mut row, Icon::Plus, "Увеличить масштаб");
+    crate::mcp::inspect::response(&row, "graph.zoom.in", "button", &plus);
+    if plus.clicked() {
         tab.zoom_at(center, tab.zoom + 0.1);
     }
     split(&mut row);
-    if widgets::command(
+    let fit = widgets::command(
         &mut row,
         Icon::Fit,
         if wide { "Весь граф" } else { "" },
         "Показать весь граф · F",
         false,
-    )
-    .clicked()
-    {
+    );
+    crate::mcp::inspect::response(&row, "graph.fit", "button", &fit);
+    if fit.clicked() {
         tab.fitted_size = Some(egui::Vec2::ZERO);
     }
 }

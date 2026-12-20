@@ -242,6 +242,7 @@ enum Action {
     Drag(PathBuf),
     Move(PathBuf),
     DropIn(PathBuf, PathBuf),
+    ImportFiles(PathBuf, Vec<PathBuf>),
     Duplicate(PathBuf),
     Delete(PathBuf),
     NewFolder,
@@ -306,6 +307,10 @@ impl Action {
                     editor.report(result);
                 }
             }
+            Self::ImportFiles(folder, sources) => {
+                let result = editor.import_files(folder, sources);
+                editor.report(result);
+            }
             Self::Duplicate(path) => {
                 let result = editor.duplicate_file(&path);
                 editor.report(result);
@@ -321,11 +326,36 @@ impl Action {
     }
 }
 
+// Folder targets get first choice. Consume the OS drop once, even if egui repeats layout.
+fn external_drop(
+    ctx: &egui::Context,
+    rect: Rect,
+    folder: &Path,
+    action: &mut Option<Action>,
+) -> bool {
+    ctx.input_mut(|input| {
+        if !input
+            .pointer
+            .hover_pos()
+            .is_some_and(|pos| rect.contains(pos))
+        {
+            return false;
+        }
+        if !input.raw.dropped_files.is_empty() {
+            let paths = std::mem::take(&mut input.raw.dropped_files)
+                .into_iter()
+                .map(|file| file.path().to_owned())
+                .collect();
+            *action = Some(Action::ImportFiles(folder.to_owned(), paths));
+            return true;
+        }
+        !input.raw.hovered_files.is_empty()
+    })
+}
+
 fn folder_drop(response: &egui::Response, folder: &Path, action: &mut Option<Action>) -> bool {
-    if response.contains_pointer() {
-        response
-            .ctx
-            .data_mut(|d| d.insert_temp(egui::Id::unique("import-folder"), folder.to_owned()));
+    if response.enabled() && external_drop(&response.ctx, response.interact_rect, folder, action) {
+        return true;
     }
     let accepts = |path: &Path| !folder.starts_with(path) && path.parent() != Some(folder);
     let hovered = response
@@ -339,7 +369,122 @@ fn folder_drop(response: &egui::Response, folder: &Path, action: &mut Option<Act
 
 #[cfg(test)]
 mod drag_tests {
+    #[derive(Debug)]
+    struct DropPath(PathBuf);
+    impl egui::DroppedFile for DropPath {
+        fn path(&self) -> &Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
     use super::*;
+
+    #[test]
+    fn explorer_files_are_copied_once_to_the_open_folder_without_overwriting() {
+        let project = tempfile::tempdir().unwrap();
+        let assets = project.path().join("assets");
+        let folder = assets.join("Архив");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("test.txt"), b"existing").unwrap();
+        let source = project.path().join("test.txt");
+        let model = project.path().join("Куб.glb");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/crate.glb"),
+            &model,
+        )
+        .unwrap();
+        let mut editor = Editor::new(project.path(), PathBuf::new()).unwrap();
+        editor.browser.visible = true;
+        editor.browser.enter("Архив".into());
+        editor.browser.query = "hidden".into();
+        let ctx = egui::Context::default();
+        let mut drawer = Drawer::default();
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 400.))),
+                events: vec![egui::Event::PointerMoved(pos2(820., 310.))],
+                dropped_files: [source.clone(), model.clone()]
+                    .into_iter()
+                    .map(|path| {
+                        std::sync::Arc::new(DropPath(path))
+                            as std::sync::Arc<dyn egui::DroppedFile + Send + Sync>
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            |ui| drawer.show(ui, &mut editor, &View::default()),
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(std::fs::read(&source).unwrap(), b"new");
+        assert_eq!(std::fs::read(folder.join("test.txt")).unwrap(), b"existing");
+        assert_eq!(
+            std::fs::read(folder.join("test — копия.txt")).unwrap(),
+            b"new"
+        );
+        assert_eq!(
+            std::fs::read(folder.join("Куб.glb")).unwrap(),
+            std::fs::read(model).unwrap()
+        );
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 3);
+        assert!(editor.browser.query.is_empty());
+        assert_eq!(
+            editor.browser.selected.as_deref(),
+            Some(Path::new("Архив/Куб.glb"))
+        );
+        assert!(
+            editor
+                .browser
+                .entries
+                .iter()
+                .any(|e| e.path == Path::new("Архив/Куб.glb"))
+        );
+        assert!(
+            astrae_assets::registry::index(&editor.root)
+                .unwrap()
+                .uid("Архив/Куб.glb")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn external_folder_drop_takes_priority_and_reports_invalid_sources() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path().join("assets");
+        std::fs::create_dir_all(root.join("Art")).unwrap();
+        let source = project.path().join("notes.txt");
+        std::fs::write(&source, b"asset").unwrap();
+        let mut editor = Editor::new(project.path(), PathBuf::new()).unwrap();
+        let ctx = egui::Context::default();
+        let mut action = None;
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(pos2(35., 22.))],
+                dropped_files: [source, root.clone()]
+                    .into_iter()
+                    .map(|path| {
+                        std::sync::Arc::new(DropPath(path))
+                            as std::sync::Arc<dyn egui::DroppedFile + Send + Sync>
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            |ui| {
+                let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(100., 50.));
+                let response = ui.interact(rect, ui.scope_id().with("folder"), Sense::click());
+                folder_drop(&response, Path::new("Art"), &mut action);
+                external_drop(ui.ctx(), rect, Path::new(""), &mut action);
+            },
+        )
+        .drop_without_applying_deltas();
+        action.unwrap().apply(&mut editor, &View::default());
+        assert!(!root.join("notes.txt").exists());
+        assert_eq!(std::fs::read(root.join("Art/notes.txt")).unwrap(), b"asset");
+        assert_eq!(editor.browser.folder, Path::new("Art"));
+        assert!(matches!(&editor.dialog, Some(Dialog::Report(errors)) if errors.len() == 1));
+    }
 
     #[test]
     fn dropping_a_file_on_a_folder_moves_it() {
@@ -412,8 +557,6 @@ impl Drawer {
         editor.browser.hovered_inside = ui
             .input(|input| input.pointer.hover_pos())
             .is_some_and(|point| rect.contains(point));
-        ui.ctx()
-            .data_mut(|d| d.remove::<PathBuf>(egui::Id::unique("import-folder")));
         let now = ui.input(|input| input.time);
         let overlays = editor.deletion.overlays(now);
         let hidden_path = editor.deletion.hidden_path().map(ToOwned::to_owned);
@@ -480,6 +623,7 @@ impl Drawer {
             content.min + vec2(12., 8.),
             vec2((content.width() - 24.).clamp(0., 480.), 29.),
         );
+        crate::mcp::inspect::target(ui, "browser.search", "text", filter);
         input::search(
             ui,
             filter,
@@ -668,24 +812,22 @@ impl Drawer {
             bar.add_space(6.);
             bar.add(egui::Label::new(RichText::new(info).size(11.).color(MUTED)).truncate());
         }
-        if editor.browser.hovered_inside {
-            let files = ui.input(|i| {
-                i.raw
-                    .dropped_files
-                    .iter()
-                    .map(|f| f.path().to_owned())
-                    .collect::<Vec<_>>()
-            });
-            if !files.is_empty() {
-                let folder = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<PathBuf>(egui::Id::unique("import-folder")))
-                    .unwrap_or_else(|| editor.browser.folder.clone());
-                editor.import_pictures(folder, files);
-            }
-        }
         editor.note_browser_card_rects(&tracked_rects);
         editor.browser.hovered = hovered_path;
+        if editor.browser.visible
+            && editor.dialog.is_none()
+            && external_drop(ui.ctx(), clip, &editor.browser.folder, &mut action)
+        {
+            painter.rect_stroke(
+                clip,
+                4.,
+                Stroke::new(1.5_f32, theme::FOCUS),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if matches!(action, Some(Action::ImportFiles(..))) {
+            ui.ctx().request_repaint();
+        }
         if let Some(action) = action {
             action.apply(editor, view);
         }

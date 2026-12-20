@@ -4,6 +4,7 @@ pub mod images;
 mod lifecycle;
 pub mod narrative;
 mod player;
+mod session;
 mod tab;
 
 use std::{
@@ -84,7 +85,7 @@ pub enum Dialog {
 pub struct Editor {
     pub root: PathBuf,
     pub project: String,
-    manifest_path: PathBuf,
+    pub(crate) manifest_path: PathBuf,
     pub tabs: Vec<Tab>,
     pub stories: narrative::Workspace,
     pub images: images::Workspace,
@@ -92,11 +93,14 @@ pub struct Editor {
     model_return: Option<usize>,
     next_tab: u64,
     exit_queue: VecDeque<u64>,
+    exit_active: Option<u64>,
+    saved_tabs: Option<session::Tabs>,
     pub browser: Browser,
     pub dialog: Option<Dialog>,
     pub status: String,
     pub exit: bool,
     pub assets_changed: bool,
+    pub(crate) index_issue: Option<String>,
     pub changed_files: BTreeSet<PathBuf>,
     pub dragged_model: Option<PathBuf>,
     play: Option<PreviewProcess>,
@@ -108,7 +112,9 @@ pub struct Editor {
 impl Editor {
     #[cfg(test)]
     pub fn new(path: &Path, player: PathBuf) -> Result<Self> {
-        Self::for_project(&Project::open(path)?, Some(player))
+        let mut editor = Self::for_project(&Project::open(path)?, Some(player))?;
+        editor.create();
+        Ok(editor)
     }
 
     pub fn for_project(project: &Project, player: Option<PathBuf>) -> Result<Self> {
@@ -152,7 +158,7 @@ impl Editor {
                 format!("Не удалось обновить сведения о ресурсах проекта: {error:#}")
             }
         };
-        let mut editor = Self {
+        Ok(Self {
             root,
             project: project.name.clone(),
             manifest_path: project.manifest_path.clone(),
@@ -163,20 +169,21 @@ impl Editor {
             model_return: None,
             next_tab: 0,
             exit_queue: VecDeque::new(),
+            exit_active: None,
+            saved_tabs: None,
             browser,
             dialog: None,
             status,
             exit: false,
             assets_changed: false,
+            index_issue: None,
             changed_files: BTreeSet::new(),
             dragged_model: None,
             play: None,
             player,
             scanner: Arc::new(Mutex::new(scanner)),
             deletion: BrowserDeletion::default(),
-        };
-        editor.create();
-        Ok(editor)
+        })
     }
 
     pub fn tab(&mut self) -> &mut Tab {
@@ -204,6 +211,9 @@ impl Editor {
     }
 
     pub fn create(&mut self) {
+        if !crate::mcp::inspect::allow_tab_change() {
+            return;
+        }
         let name = if self.tabs.is_empty() {
             "Главная сцена".into()
         } else {
@@ -229,6 +239,9 @@ impl Editor {
     }
 
     pub fn request_new_scene_in_folder(&mut self) {
+        if !crate::mcp::inspect::allow_tab_change() {
+            return;
+        }
         self.create();
         let name = &self.tabs[self.active].document.name;
         let path = self.browser.folder.join(format!("{name}{SUFFIX}"));
@@ -244,6 +257,10 @@ impl Editor {
     }
 
     pub fn open(&mut self, path: PathBuf) -> Result<()> {
+        ensure!(
+            crate::mcp::inspect::allow_tab_change(),
+            "Используйте tab_open"
+        );
         if project_files::is_image(&path) {
             return self.open_image(path, false);
         }
@@ -268,18 +285,26 @@ impl Editor {
                 self.status =
                     "Сцена открыта для просмотра. Правки можно сохранить в отдельный файл.".into();
             }
-            let tab_path = project_files::is_native_scene(&path).then_some(path);
+            let imported = !project_files::is_native_scene(&path);
+            let tab_path = (!imported).then(|| path.clone());
             let revision = if tab_path.is_some() {
                 Some(Revision::read(&absolute)?)
             } else {
                 None
             };
             self.push(document, tab_path, revision);
+            if imported {
+                self.tab().imported_from = Some(path);
+            }
         }
         Ok(())
     }
 
     pub fn open_model(&mut self, path: PathBuf) -> Result<()> {
+        ensure!(
+            crate::mcp::inspect::allow_tab_change(),
+            "Используйте tab_open"
+        );
         if let Some(index) = self
             .tabs
             .iter()
@@ -315,11 +340,11 @@ impl Editor {
         model.transform.scale = 2. / diameter;
         model.transform.translation = (-center * model.transform.scale).into();
         doc.nodes.push(model);
+        doc.bind_assets(&self.root)?;
         if self.active_scene().is_some() {
             self.model_return = Some(self.active);
         }
         self.push(doc, Some(path), None);
-        self.tabs[self.active].document.bind_assets(&self.root)?;
         self.tab().is_model = true;
         Ok(())
     }
@@ -389,6 +414,7 @@ impl Editor {
     }
 
     pub fn begin_save(&mut self, index: usize, as_new: bool) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         self.save_or_prompt(index, as_new, None)
     }
 
@@ -453,6 +479,7 @@ impl Editor {
     }
 
     pub fn save(&mut self, index: usize, mut path: PathBuf) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         let _lock = transfer::Lock::idle(&self.root)?;
         ensure!(!self.tabs[index].is_model, "Откройте сцену для сохранения");
         ensure!(
@@ -514,6 +541,7 @@ impl Editor {
     }
 
     pub fn refresh(&mut self) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         let lock = transfer::Lock::acquire(&self.root)?;
         if let Some(paths) = lock.recover()? {
             scan_transfer(&mut self.scanner.lock().unwrap(), &paths.old, &paths.new)?;
@@ -550,7 +578,19 @@ impl Editor {
     }
 
     pub fn move_file(&mut self, old: &Path, new: &Path) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
+        self.move_file_checked(old, new, || Ok(None))
+    }
+    pub(crate) fn move_file_checked(
+        &mut self,
+        old: &Path,
+        new: &Path,
+        validate: impl FnOnce() -> Result<Option<transfer::PreparedMove>>,
+    ) -> Result<()> {
         let lock = transfer::Lock::acquire(&self.root)?;
+        for tab in &self.tabs {
+            tab.check_disk(&self.root)?;
+        }
         for tab in &self.stories.tabs {
             ensure!(
                 Revision::read(&self.root.join(&tab.path))? == tab.revision,
@@ -562,7 +602,11 @@ impl Editor {
             !self.images.reading_or_saving(old),
             "Дождитесь завершения операции с изображением"
         );
-        lock.execute(old, new)?;
+        if let Some(prepared) = validate()? {
+            lock.execute_plan(old, new, Some(prepared))?;
+        } else {
+            lock.execute(old, new)?;
+        }
         for tab in &mut self.images.tabs {
             tab.path = files::mapped(&tab.path, old, new);
         }
@@ -578,6 +622,7 @@ impl Editor {
         }
         self.browser.remap(old, new);
         self.assets_changed = true;
+        self.index_issue = None;
         if let Err(error) = (|| {
             scan?;
             self.refresh_browser(Some((old, new)), true)?;
@@ -586,13 +631,49 @@ impl Editor {
             self.status = format!(
                 "Файл перемещён. Обновите ресурсы или откройте проект заново, чтобы завершить перенос: {error:#}"
             );
+            self.index_issue = Some(self.status.clone());
             return Ok(());
         }
         self.status = "Файл и ссылки обновлены".into();
         Ok(())
     }
 
+    pub(crate) fn import_files(&mut self, folder: PathBuf, sources: Vec<PathBuf>) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
+        let (pictures, sources): (Vec<_>, Vec<_>) = sources
+            .into_iter()
+            .partition(|p| project_files::is_image(p) && p.is_file() && !p.is_symlink());
+        let lock = transfer::Lock::idle(&self.root)?;
+        let mut errors = Vec::new();
+        let mut selected = None;
+        let mut count = 0;
+        for source in sources {
+            match operations::import_file(&self.root, &folder, &source) {
+                Ok(path) => {
+                    selected = Some(path);
+                    count += 1;
+                }
+                Err(error) => errors.push(format!("{} — {error:#}", source.display())),
+            }
+        }
+        if let Some(path) = selected {
+            self.browser.enter(folder.clone());
+            self.browser.query.clear();
+            self.browser.selected = Some(path);
+            self.refresh_after_change(&format!("Добавлено файлов: {count}"));
+        }
+        if !errors.is_empty() {
+            self.dialog = Some(Dialog::Report(errors));
+        }
+        drop(lock);
+        if !pictures.is_empty() {
+            self.import_pictures(folder, pictures);
+        }
+        Ok(())
+    }
+
     pub fn duplicate_file(&mut self, path: &Path) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         let _lock = transfer::Lock::idle(&self.root)?;
         let copy = operations::duplicate(&self.root, path)?;
         self.refresh_after_change("Копия файла создана");
@@ -601,6 +682,7 @@ impl Editor {
     }
 
     pub fn delete_file(&mut self, path: &Path) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         let _lock = transfer::Lock::idle(&self.root)?;
         let absolute = resolve_asset(&self.root, path)?;
         ensure!(absolute.is_file(), "Выберите файл для удаления");
@@ -644,7 +726,7 @@ impl Editor {
         Ok(())
     }
 
-    fn refresh_after_change(&mut self, message: &str) {
+    pub(crate) fn refresh_after_change(&mut self, message: &str) {
         let scan = self.scanner.lock().unwrap().run(None);
         self.refresh_status(message, scan.map(drop), None);
     }
@@ -656,6 +738,7 @@ impl Editor {
     }
 
     fn report_asset_update(&mut self, message: &str, scan: Result<()>, browser: Result<()>) {
+        let failed = scan.is_err() || browser.is_err();
         let mut status = message.to_owned();
         if let Err(error) = scan {
             status.push_str(&format!(". Ошибка обновления реестра ресурсов: {error:#}"));
@@ -663,10 +746,12 @@ impl Editor {
         if let Err(error) = browser {
             status.push_str(&format!(". Ошибка обновления файлов проекта: {error:#}"));
         }
+        self.index_issue = failed.then(|| status.clone());
         self.status = status;
     }
 
     pub fn create_folder(&mut self, name: &Path) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         let _lock = transfer::Lock::idle(&self.root)?;
         ensure!(
             matches!(
@@ -689,6 +774,7 @@ impl Editor {
     }
 
     pub fn import(&mut self, source: &Path) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
         let _lock = transfer::Lock::idle(&self.root)?;
         let (doc, mut warnings) = bevy::copy_scene(source, &self.root)?;
         self.push(doc, None, None);
@@ -709,7 +795,15 @@ impl Editor {
                 .is_some_and(|(_, id)| id.is_some())
     }
 
+    pub(crate) fn playing_scene(&self) -> Option<(u64, u64, bool)> {
+        self.play.as_ref().map(PreviewProcess::source)
+    }
+
     pub fn toggle_play(&mut self) -> Result<()> {
+        if crate::mcp::inspect::synthetic() {
+            crate::mcp::inspect::block("Для запуска игры используйте scene_play");
+            anyhow::bail!("Для запуска игры используйте scene_play")
+        }
         if self.play.take().is_some() {
             return Ok(());
         }
@@ -779,7 +873,7 @@ impl Editor {
                     }
                 }
             };
-            PreviewProcess::start(&player, &self.root, &tab.document, scene.as_deref())?
+            PreviewProcess::start(&player, &self.root, tab, scene.as_deref())?
         };
         self.play = Some(process);
         Ok(())

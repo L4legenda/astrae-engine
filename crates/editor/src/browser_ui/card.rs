@@ -34,6 +34,12 @@ pub(super) fn card(
         ui.scope_id().with(&entry.path),
         Sense::click_and_drag(),
     );
+    crate::mcp::inspect::response(
+        ui,
+        format_args!("browser.asset.{}", entry.path.display()),
+        "asset",
+        &response,
+    );
     if !ui.is_rect_visible(rect) {
         return response;
     }

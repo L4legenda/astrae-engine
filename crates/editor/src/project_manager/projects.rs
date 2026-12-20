@@ -291,6 +291,11 @@ impl Store {
         Ok(base.join("AstraeEditor"))
     }
 
+    pub(crate) fn tabs_path(&self, manifest: &Path) -> PathBuf {
+        let key = blake3::hash(manifest.as_os_str().as_encoded_bytes());
+        self.0.with_file_name("tabs").join(format!("{key}.json"))
+    }
+
     pub(super) fn read(&self) -> Result<Recents> {
         match fs::read(&self.0) {
             Ok(bytes) => serde_json::from_slice(&bytes)

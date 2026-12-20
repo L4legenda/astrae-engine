@@ -1,6 +1,9 @@
 //! Character dossier and portrait gallery used by the dialogue editor.
 use super::*;
-use crate::{components::icon, effects};
+use crate::{
+    components::icon,
+    effects::{self, narrative::PortraitEffect},
+};
 use astrae_dialogue::Portrait;
 use egui::{Align2, Id, Sense, StrokeKind, Vec2, pos2, vec2};
 
@@ -11,7 +14,64 @@ enum Edit {
     Swap(usize, usize),
 }
 
-fn apply(tab: &mut StoryTab, change: Edit) {
+// Saving and undo see the edit immediately. Only the view retains a removed portrait.
+#[derive(Clone)]
+enum Transition {
+    Add,
+    Remove { index: usize, portrait: Portrait },
+}
+
+#[derive(Clone)]
+struct PortraitMotion {
+    revision: u64,
+    started: Option<f64>,
+    transition: Transition,
+}
+
+impl PortraitMotion {
+    fn key(tab: &StoryTab) -> Id {
+        // The picker and the drop target belong to different egui child UIs.
+        Id::unique(("portrait-motion", tab.id))
+    }
+
+    fn start(ui: &Ui, tab: &StoryTab, transition: Transition) {
+        if ui.style().animation_time > 0. {
+            let motion = Self {
+                revision: tab.draft_revision,
+                started: match transition {
+                    Transition::Add => None,
+                    Transition::Remove { .. } => Some(ui.input(|i| i.time)),
+                },
+                transition,
+            };
+            ui.data_mut(|m| m.insert_temp(Self::key(tab), motion));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn active(ui: &Ui, tab: &StoryTab) -> Option<(Transition, f32)> {
+        let key = Self::key(tab);
+        let mut motion = ui.data(|m| m.get_temp::<Self>(key))?;
+        let now = ui.input(|i| i.time);
+        let duration = match motion.transition {
+            Transition::Add => 0.90,
+            Transition::Remove { .. } => 0.72,
+        };
+        let t = ((now - motion.started.unwrap_or(now)) / duration).clamp(0., 1.) as f32;
+        if motion.revision != tab.draft_revision || t >= 1. {
+            ui.data_mut(|m| m.remove::<Self>(key));
+            return None;
+        }
+        if motion.started.is_none() {
+            motion.started = Some(now);
+            ui.data_mut(|m| m.insert_temp(key, motion.clone()));
+        }
+        ui.ctx().request_repaint();
+        Some((motion.transition, t))
+    }
+}
+
+fn apply(ui: &Ui, tab: &mut StoryTab, change: Edit) {
     let Content::Character(c) = &tab.content else {
         return;
     };
@@ -40,13 +100,15 @@ fn apply(tab: &mut StoryTab, change: Edit) {
                 label,
                 path,
             });
+            PortraitMotion::start(ui, tab, Transition::Add);
         }
         Edit::Choose(Some(i), path) => {
             c.portraits[i].path = path;
             c.portraits[i].uid = None;
         }
         Edit::Remove(i) => {
-            c.portraits.remove(i);
+            let portrait = c.portraits.remove(i);
+            PortraitMotion::start(ui, tab, Transition::Remove { index: i, portrait });
         }
         Edit::Swap(i, j) => {
             c.portraits.swap(i, j);
@@ -156,6 +218,7 @@ fn dossier(
     };
     let field = if compact { 42. } else { 48. };
     widgets::clipped(ui, line(0., 15.), "Имя персонажа", 12., MUTED);
+    crate::mcp::inspect::target(ui, "character.name", "text", line(21., field));
     widgets::name(
         ui,
         ui.scope_id().with("name"),
@@ -164,6 +227,12 @@ fn dossier(
     );
     let top = field + if compact { 29. } else { 35. };
     widgets::clipped(ui, line(top, 15.), "Описание", 12., MUTED);
+    crate::mcp::inspect::target(
+        ui,
+        "character.description",
+        "text",
+        line(top + 21., size - top - 21.),
+    );
     widgets::field(
         ui,
         ui.scope_id().with("bio"),
@@ -173,6 +242,19 @@ fn dossier(
         1.,
         true,
     );
+}
+
+fn portrait_action(ui: &Ui, r: egui::Response, symbol: Icon, hint: &str, tint: Color32) -> bool {
+    let hot = r.hovered() || r.is_pointer_button_down_on() || theme::keyboard_focused(ui, &r);
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(r.id.with("tint"), hot, 0.18);
+    let color = TEXT.lerp_to_gamma(tint, t * t * (3. - 2. * t));
+    icon::paint(ui, symbol, color, r.rect.center(), 16.);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), hint));
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
+        .clicked()
 }
 
 fn tile(
@@ -191,26 +273,46 @@ fn tile(
     let inner = r.shrink(12.);
     panel(ui, r, 14., index == 0);
     let head = inner.with_max_y(inner.top() + 30.);
-    let star = head.with_max_x(head.right() - 64.);
-    let ink = if index == 0 { FOCUS } else { MUTED };
-    if index != 0 {
-        let r = ui.interact(star, key.with("main"), Sense::click());
-        widgets::plate(ui, &r, 6., false);
-        let hint = "Сделать основным · поменять местами с первым портретом";
+    let star = head.with_max_x(head.left() + 30.);
+    let center = star.center();
+    let main = index == 0;
+    let sense = if main { Sense::hover() } else { Sense::click() };
+    let r = ui.interact(star, key.with("main"), sense);
+    let hovered = r.hovered() || theme::keyboard_focused(ui, &r);
+    let phase = ui
+        .ctx()
+        .animate_bool_with_time(r.id.with("glint"), hovered, 0.28);
+    let gold = if main {
+        1.
+    } else {
+        phase * phase * (3. - 2. * phase)
+    };
+    if gold < 1. {
+        icon::paint(ui, Icon::Star, MUTED.gamma_multiply(1. - gold), center, 20.);
+    }
+    if gold > 0. {
+        effects::narrative::picker(
+            ui.painter(),
+            Rect::from_center_size(center, Vec2::splat(42.)),
+            effects::narrative::Picker::Star { hovered },
+            phase,
+            ui.opacity() * gold,
+        );
+    }
+    if main {
+        let hint = "Основной портрет";
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, r.enabled(), hint));
+        r.on_hover_text(hint);
+    } else {
+        let hint = "Сделать основным портретом";
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), hint));
-        if r.on_hover_text(hint).clicked() {
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(hint)
+            .clicked()
+        {
             *change = Some(Edit::Swap(index, 0));
         }
     }
-    icon::paint(ui, Icon::Star, ink, star.left_center() + vec2(12., 0.), 15.);
-    let label = if index == 0 {
-        "Основной"
-    } else if star.width() >= 142. {
-        "Сделать основным"
-    } else {
-        "Назначить"
-    };
-    widgets::clipped(ui, star.with_min_x(star.left() + 25.), label, 12., ink);
     for (step, offset, symbol, hint) in [
         (-1, 48., Icon::Back, "Переместить влево"),
         (1, 15., Icon::Forward, "Переместить вправо"),
@@ -224,8 +326,7 @@ fn tile(
             key.with(step),
             Sense::click(),
         );
-        widgets::glyph(ui, &r, symbol, hint, false, 1.);
-        if r.on_hover_text(hint).clicked() {
+        if portrait_action(ui, r, symbol, hint, FOCUS) {
             *change = Some(Edit::Swap(index, to));
         }
     }
@@ -289,12 +390,12 @@ fn tile(
     );
     let remove = ui.interact(
         caption.with_min_x(caption.right() - 30.),
-        key.with("remove"),
+        // A new occupant of this slot must not inherit the red hover or a pending click.
+        key.with(("remove", &p.path, count)),
         Sense::click(),
     );
     let hint = format!("Убрать портрет {} из персонажа", index + 1);
-    widgets::glyph(ui, &remove, Icon::Trash, &hint, false, 1.);
-    if remove.on_hover_text(hint).clicked() {
+    if portrait_action(ui, remove, Icon::Trash, &hint, theme::ERROR) {
         *change = Some(Edit::Remove(index));
     }
 }
@@ -313,10 +414,11 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) {
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(33));
     let bg = ui.interact(area, ui.scope_id().with("drop"), Sense::hover());
+    let motion = PortraitMotion::active(ui, tab);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            layout_character(ui, area, &mut next, assets, &mut change);
+            layout_character(ui, area, &mut next, assets, &mut change, motion);
         });
     if let Some(path) = bg.dnd_release_payload::<PathBuf>()
         && files::is_image(&path)
@@ -328,7 +430,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) {
         tab.content = Content::Character(next);
     }
     if let Some(change) = change {
-        apply(tab, change);
+        apply(ui, tab, change);
     }
 }
 
@@ -452,7 +554,7 @@ pub(super) fn picker(ui: &Ui, tab: &mut StoryTab, assets: &mut Assets, index: Op
     if closed || choice.is_some() {
         tab.popup = None;
         if let Some(path) = choice {
-            apply(tab, Edit::Choose(index, path));
+            apply(ui, tab, Edit::Choose(index, path));
         }
     } else {
         ui.data_mut(|m| m.insert_temp(key, (query, cursor)));
@@ -465,6 +567,7 @@ fn layout_character(
     next: &mut Character,
     assets: &mut Assets,
     change: &mut Option<Edit>,
+    motion: Option<(Transition, f32)>,
 ) {
     let compact = area.width() < 640.;
     let pad = if compact { 14. } else { 24. };
@@ -518,21 +621,120 @@ fn layout_character(
     let cols = ((width + gap) / 222.).floor().max(1.) as usize;
     let w = (width + gap) / cols as f32 - gap;
     let height = if compact { 244. } else { 306. };
-    for (i, p) in next.portraits.iter_mut().enumerate() {
+    let slot = |i: usize| {
         let min = pos2(
             left + (i % cols) as f32 * (w + gap),
             gallery + (i / cols) as f32 * (height + gap),
         );
-        tile(
+        Rect::from_min_size(min, vec2(w, height))
+    };
+    let mut first = count;
+    let mut slide = 1.;
+    let mut arrival = None;
+    if let Some((
+        Transition::Remove {
+            index,
+            mut portrait,
+        },
+        t,
+    )) = motion
+    {
+        first = index;
+        transition_tile(
             ui,
-            Rect::from_min_size(min, vec2(w, height)),
-            p,
-            i,
-            count,
+            slot(index),
+            &mut portrait,
+            index,
+            count + 1,
             assets,
-            change,
+            PortraitEffect::Dust(t),
         );
+        let u = egui::remap_clamp(t, 0.62..=1., 0.0..=1.0);
+        slide = u * u * (3. - 2. * u);
+    } else if let Some((Transition::Add, t)) = motion {
+        arrival = Some(t);
     }
-    let bottom = gallery + count.div_ceil(cols) as f32 * (height + gap);
+    let opacity = ui.opacity();
+    for (i, p) in next.portraits.iter_mut().enumerate() {
+        let mut rect = slot(i);
+        if i + 1 == count
+            && let Some(phase) = arrival
+        {
+            if phase == 0. {
+                ui.scroll_to_rect(rect, None);
+                // Decode dropped images during the eclipse.
+                assets
+                    .images
+                    .image(ui.ctx(), assets.root, Path::new(&p.path), Kind::Image);
+            }
+            transition_tile(
+                ui,
+                rect,
+                p,
+                i,
+                count,
+                assets,
+                PortraitEffect::Eclipse(phase),
+            );
+            continue;
+        }
+        if i >= first {
+            let from = slot(i + 1);
+            if cols > 1 && from.top() != rect.top() {
+                // Crossfade at a row break instead of flying across unrelated controls.
+                if slide < 0.5 {
+                    rect = from;
+                }
+                ui.set_opacity(opacity * (2. * slide - 1.).abs());
+            } else {
+                rect = rect.translate((from.min - rect.min) * (1. - slide));
+            }
+        }
+        tile(ui, rect, p, i, count, assets, change);
+        ui.set_opacity(opacity);
+    }
+    let rows = count.div_ceil(cols) as f32;
+    let extra = if slide < 1. && count.is_multiple_of(cols) {
+        1. - slide
+    } else {
+        0.
+    };
+    let bottom = gallery + (rows + extra) * (height + gap);
     ui.set_min_height(bottom - top + 2. * pad);
+}
+
+// Hidden controls must not take clicks while the shader is covering them.
+fn transition_tile(
+    ui: &mut Ui,
+    rect: Rect,
+    portrait: &mut Portrait,
+    index: usize,
+    count: usize,
+    assets: &mut Assets,
+    effect: PortraitEffect,
+) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let opacity = match effect {
+        PortraitEffect::Dust(t) => 1. - egui::remap_clamp(t, 0.42..=0.68, 0.0..=1.0),
+        PortraitEffect::Eclipse(t) => egui::remap_clamp(t, 0.31..=0.48, 0.0..=1.0),
+    };
+    if opacity > 0. {
+        let mut ghost = ui.new_child(
+            UiBuilder::new()
+                .id_salt("portrait-transition")
+                .max_rect(rect)
+                .disabled(),
+        );
+        ghost.set_opacity(ui.opacity() * opacity);
+        tile(&mut ghost, rect, portrait, index, count, assets, &mut None);
+    }
+    effects::narrative::portrait(ui.painter(), rect, effect, ui.opacity());
+    if let PortraitEffect::Eclipse(t) = effect
+        && ui.is_enabled()
+        && !egui::Popup::is_any_open(ui.ctx())
+    {
+        effects::narrative::PortraitLens::request(ui, rect, t);
+    }
 }

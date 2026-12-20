@@ -5,8 +5,15 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+astrae-music.workspace = true
+schemars = "1.2"
 anyhow.workspace = true
 astrae.workspace = true
 astrae-assets.workspace = true
+astrae-editor-protocol.workspace = true
+astrae-editor-ipc.workspace = true
 serde = "1"
 serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
