@@ -29,6 +29,18 @@ impl Music {
             }
             x -= 36.;
         }
+        if self.deletion.can_undo() && !self.busy() {
+            if icon_button(
+                ui,
+                area(r, x, y, 30., 30.),
+                "music.undo_delete",
+                Icon::Undo,
+                "Вернуть удалённый трек · Ctrl+Z",
+            ) {
+                self.deletion.undo = true;
+            }
+            x -= 34.;
+        }
         if icon_button(
             ui,
             area(r, x, y, 30., 30.),
@@ -96,15 +108,23 @@ impl Music {
             return;
         }
         let query = self.query.trim().to_lowercase();
+        let progress = self.deletion.progress(ui.input(|i| i.time));
+        let effect = self
+            .deletion
+            .effect
+            .as_ref()
+            .filter(|fx| query.is_empty() || fx.song.title.to_lowercase().contains(&query));
         let visible: Vec<usize> = self
             .songs
             .iter()
             .enumerate()
             .filter_map(|(i, s)| {
-                (query.is_empty() || s.title.to_lowercase().contains(&query)).then_some(i)
+                (effect.is_none_or(|fx| fx.song.file != s.file)
+                    && (query.is_empty() || s.title.to_lowercase().contains(&query)))
+                .then_some(i)
             })
             .collect();
-        if visible.is_empty() {
+        if visible.is_empty() && effect.is_none() {
             let msg = if self.loading {
                 "Поиск треков…"
             } else if query.is_empty() {
@@ -131,6 +151,18 @@ impl Music {
             .min_scrolled_height(0.)
             .auto_shrink([false, false]);
         let h = if r.height() > 510. { 60. } else { 52. };
+        // Preserve the removed row's height until the light has passed, then
+        // ease out the gap. Layout, clipping and hit targets move together.
+        let slot = effect.map_or(visible.len(), |fx| {
+            visible.partition_point(|&i| i < fx.index)
+        });
+        let t = progress.unwrap_or(1.);
+        let u = ((t - 0.69) / 0.31).clamp(0., 1.);
+        let gap = if effect.is_some() {
+            h * (1. - u * u * (3. - 2. * u))
+        } else {
+            0.
+        };
         if input.changed {
             scroll = scroll.vertical_scroll_offset(0.);
         } else if std::mem::take(&mut self.scroll_to)
@@ -140,22 +172,63 @@ impl Music {
                 scroll.vertical_scroll_offset(((i as f32 + 0.5) * h - list.height() * 0.5).max(0.));
         }
         let mut select = None;
+        let mut remove = None;
         let busy = self.busy();
-        scroll.show_rows(&mut region, h, visible.len(), |ui, range| {
-            for &i in &visible[range] {
+        scroll.show_viewport(&mut region, |ui, viewport| {
+            ui.set_height(h * visible.len() as f32 + gap);
+            let bounds = ui.max_rect();
+            let row = |index: usize, offset: f32| {
+                area(bounds, 0., index as f32 * h + offset, bounds.width(), h).shrink2(vec2(7., 2.))
+            };
+            if let Some(fx) = effect {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(16));
+                let rect = row(slot, 0.);
+                if t < 0.70 && ui.is_rect_visible(rect) {
+                    if fx.selected {
+                        ui.painter().rect_filled(rect, 6., ACTIVE);
+                        ui.painter().rect_filled(
+                            area(rect, 0., 8., 3., rect.height() - 16.),
+                            2.,
+                            FOCUS,
+                        );
+                    }
+                    song_row(ui, rect, &fx.song, fx.selected, false, true);
+                    crate::effects::paint_track_dissolve(
+                        ui.painter(),
+                        rect,
+                        t,
+                        art::seed(&fx.song.title),
+                    );
+                }
+            }
+            let first = ((viewport.min.y - gap) / h).floor().max(0.) as usize;
+            let end = ((viewport.max.y / h).ceil() as usize + 1).min(visible.len());
+            for index in first..end {
+                let i = visible[index];
                 let song = &self.songs[i];
-                let (_, item) = ui.allocate_space(vec2(ui.available_width(), h));
-                let rect = item.shrink2(vec2(7., 2.));
+                let rect = row(index, if index >= slot { gap } else { 0. });
                 let current = Some(i) == self.selected && !busy;
                 let id = format!("music.song.{i}");
-                let response = hit(ui, rect, &id, &song.title, !busy);
+                let removable = !busy
+                    && self
+                        .library
+                        .as_ref()
+                        .is_some_and(|lib| lib.roots.local_root(&song.file).is_some());
+                // Keep the hit area stable even on the first frame of a hover.
+                let main = if removable {
+                    rect.with_max_x(rect.right() - 40.)
+                } else {
+                    rect
+                };
+                let response = hit(ui, main, &id, &song.title, !busy);
                 response.widget_info(|| {
                     WidgetInfo::selected(Role::Button, !busy, current, &song.title)
                 });
                 if response.clicked() && !busy {
                     select = Some((i, response.double_clicked()));
                 }
-                let hover = response.hovered() && !busy;
+                let hover = ui.rect_contains_pointer(rect) && !busy;
                 if current || hover {
                     ui.painter()
                         .rect_filled(rect, 6., if current { ACTIVE } else { HOVER });
@@ -167,12 +240,52 @@ impl Music {
                         );
                     }
                 }
-                song_row(ui, rect, song, current, current && self.playing());
+                let mut show_trash = false;
+                if removable {
+                    let hint = format!("Удалить «{}»", song.title);
+                    let button = hit(
+                        ui,
+                        Rect::from_center_size(rect.right_center() - vec2(20., 0.), vec2(32., 32.)),
+                        &format!("music.delete.{i}"),
+                        &hint,
+                        true,
+                    );
+                    show_trash = current || hover || button.has_focus();
+                    if show_trash {
+                        let color = if button.hovered() {
+                            theme::ERROR
+                        } else {
+                            MUTED
+                        };
+                        crate::components::icon::paint(
+                            ui,
+                            Icon::Trash,
+                            color,
+                            button.rect.center(),
+                            16.,
+                        );
+                        focus(ui, &button);
+                    }
+                    if button.clicked() {
+                        remove = Some(i);
+                    }
+                    button.on_hover_text(hint);
+                }
+                song_row(
+                    ui,
+                    rect,
+                    song,
+                    current,
+                    current && self.playing(),
+                    show_trash,
+                );
                 focus(ui, &response);
                 response.on_hover_text(format!("{}\n{}", song.title, song.file.display()));
             }
         });
-        if let Some((i, play)) = select {
+        if let Some(i) = remove {
+            self.ask_delete(i);
+        } else if let Some((i, play)) = select {
             let was_playing = self.playing();
             if Some(i) != self.selected {
                 self.select(i);
@@ -186,7 +299,7 @@ impl Music {
     }
 }
 
-fn song_row(ui: &Ui, r: Rect, song: &Song, current: bool, playing: bool) {
+fn song_row(ui: &Ui, r: Rect, song: &Song, current: bool, playing: bool, trash: bool) {
     let w = r.width();
     let h = r.height();
     let size = h - 16.;
@@ -216,11 +329,20 @@ fn song_row(ui: &Ui, r: Rect, song: &Song, current: bool, playing: bool) {
     };
     label(
         ui,
-        area(r, x, h * 0.5 + 1., w - x - 8., 18.),
+        area(
+            r,
+            x,
+            h * 0.5 + 1.,
+            w - x - if trash { 42. } else { 8. },
+            18.,
+        ),
         &detail,
         12.,
         MUTED,
     );
+    if trash {
+        return;
+    }
     let duration = if song.seconds > 0. {
         clock(song.seconds)
     } else {

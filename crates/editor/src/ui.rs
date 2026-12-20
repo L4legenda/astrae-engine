@@ -332,6 +332,9 @@ impl Shell {
             if music {
                 crate::mcp::inspect::target(&drawer, "music.panel", "panel", visible);
                 self.music.content(&mut drawer);
+                if settled && editor.dialog.is_none() {
+                    self.music.deletion_ui(ctx, editor);
+                }
             } else {
                 crate::mcp::inspect::target(&drawer, "browser.panel", "panel", visible);
                 self.drawer.show(&mut drawer, editor, view);

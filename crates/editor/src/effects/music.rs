@@ -1,4 +1,5 @@
-//! A single procedural draw for the music drawer, independent of the audio device.
+//! Independent uniforms let the playing track and a disappearing library row
+//! animate in the same render pass.
 use super::{Uniform, fullscreen};
 use egui::{Painter, Rect};
 use egui_wgpu::{Callback, CallbackResources, CallbackTrait, ScreenDescriptor};
@@ -7,6 +8,8 @@ struct MusicPipeline {
     pipeline: wgpu::RenderPipeline,
     params: Uniform,
     srgb: bool,
+    dissolve: wgpu::RenderPipeline,
+    row: Uniform,
 }
 
 pub fn install_music(
@@ -23,11 +26,84 @@ pub fn install_music(
         ),
         wgpu::BlendState::REPLACE,
     );
+    let dissolve = fullscreen(
+        device,
+        format,
+        concat!(
+            include_str!("../shaders/fullscreen.wgsl"),
+            include_str!("../shaders/track_dissolve.wgsl")
+        ),
+        wgpu::BlendState::ALPHA_BLENDING,
+    );
     renderer.callback_resources.insert(MusicPipeline {
+        row: Uniform::new(device, &dissolve, 32),
+        dissolve,
         params: Uniform::new(device, &pipeline, 48),
         pipeline,
         srgb: format.is_srgb(),
     });
+}
+
+struct TrackDissolve {
+    rect: Rect,
+    progress: f32,
+    seed: u32,
+}
+
+pub fn paint_track_dissolve(painter: &Painter, rect: Rect, progress: f32, seed: u32) {
+    painter
+        .with_clip_rect(rect)
+        .add(Callback::new_paint_callback(
+            rect,
+            TrackDissolve {
+                rect,
+                progress,
+                seed,
+            },
+        ));
+}
+
+impl CallbackTrait for TrackDissolve {
+    fn prepare(
+        &self,
+        _: &wgpu::Device,
+        queue: &wgpu::Queue,
+        screen: &ScreenDescriptor,
+        _: &mut wgpu::CommandEncoder,
+        resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        let fx = resources
+            .get::<MusicPipeline>()
+            .expect("installed music waves");
+        fx.row.write(
+            queue,
+            &[
+                self.rect.width(),
+                self.rect.height(),
+                self.progress,
+                (self.seed % 997) as f32,
+                screen.pixels_per_point,
+                f32::from(fx.srgb),
+                0.,
+                0.,
+            ],
+        );
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        _: egui::PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        resources: &CallbackResources,
+    ) {
+        let fx = resources
+            .get::<MusicPipeline>()
+            .expect("installed music waves");
+        pass.set_pipeline(&fx.dissolve);
+        pass.set_bind_group(0, &fx.row.group, &[]);
+        pass.draw(0..3, 0..1);
+    }
 }
 
 pub struct MusicWaves {

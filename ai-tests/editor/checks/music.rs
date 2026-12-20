@@ -69,6 +69,52 @@ fn collection_paths_are_deduplicated_by_directory_identity() {
 }
 
 #[test]
+fn deleting_a_track_groups_only_its_files_and_restores_without_overwriting() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture(dir.path());
+    let songs = library::scan(&paths, &[]);
+    let song = songs.iter().find(|s| s.score.is_some()).unwrap();
+    let folder = song.file.parent().unwrap();
+    let before = std::fs::read(&song.file).unwrap();
+    let mut group = deletion::Pending::new(&paths, song)
+        .unwrap()
+        .remove()
+        .unwrap();
+    assert!(!folder.exists());
+    assert_eq!(library::scan(&paths, &[]).len(), songs.len() - 1);
+    group.restore().unwrap();
+    assert_eq!(std::fs::read(&song.file).unwrap(), before);
+    assert!(studio::read_score(&folder.join("score.json")).is_ok());
+
+    let plain = songs
+        .iter()
+        .find(|s| s.file.starts_with(&paths.assets))
+        .unwrap();
+    let alt = plain.file.with_extension("ogg");
+    std::fs::write(&alt, b"second encoding").unwrap();
+    let other = paths.assets.join("score.json");
+    std::fs::write(&other, b"unrelated").unwrap();
+    let mut group = deletion::Pending::new(&paths, plain)
+        .unwrap()
+        .remove()
+        .unwrap();
+    assert!(!alt.exists() && !plain.file.exists() && other.exists());
+    std::fs::write(&alt, b"new song").unwrap();
+    assert!(group.restore().is_err());
+    assert_eq!(std::fs::read(&alt).unwrap(), b"new song");
+    assert!(!plain.file.exists());
+    std::fs::remove_file(&alt).unwrap();
+    group.restore().unwrap();
+    assert_eq!(std::fs::read(&alt).unwrap(), b"second encoding");
+    let pending = deletion::Pending::new(&paths, plain).unwrap();
+    std::fs::write(&alt, b"changed").unwrap();
+    assert!(pending.remove().is_err());
+    assert!(plain.file.exists());
+    let foreign = Roots::new(&dir.path().join("other"), &dir.path().join("elsewhere"));
+    assert!(deletion::Pending::new(&foreign, song).is_err());
+}
+
+#[test]
 fn discovers_real_tracks_deduplicates_encodings_and_handles_errors() {
     let dir = tempfile::tempdir().unwrap();
     let paths = fixture(dir.path());
@@ -225,6 +271,7 @@ fn keyboard_and_pointer_operate_the_real_drawer() {
     theme::style(&ctx);
     let mut shell = Shell::default();
     shell.music.songs = library::scan(&paths, &[]);
+    shell.music.library = Some(Library::start(paths.clone(), ctx.clone()));
     let i = shell
         .music
         .songs
@@ -261,6 +308,30 @@ fn keyboard_and_pointer_operate_the_real_drawer() {
     assert!(shell.music.open);
     assert!(!editor.browser.visible);
     shell.drawer_progress = 1.;
+    // Let the drawer settle after jumping past its opening animation.
+    click(&mut shell, &mut editor, pos2(100., 492.));
+    click(&mut shell, &mut editor, pos2(240., 130.));
+    assert!(
+        shell.music.deletion.pending.is_some(),
+        "error {:?}, selection {:?}",
+        shell.music.error,
+        shell.music.selected
+    );
+    click(&mut shell, &mut editor, pos2(100., 380.));
+    assert!(shell.music.deletion.pending.is_none());
+    assert_eq!(library::scan(&paths, &[]).len(), shell.music.songs.len());
+    click(&mut shell, &mut editor, pos2(240., 130.));
+    click(&mut shell, &mut editor, pos2(512., 373.));
+    assert!(shell.music.deletion.can_undo());
+    assert!(shell.music.deletion.effect.is_some());
+    assert_eq!(
+        library::scan(&paths, &[]).len(),
+        shell.music.songs.len() - 1
+    );
+    click(&mut shell, &mut editor, pos2(243., 32.));
+    assert!(!shell.music.deletion.can_undo());
+    assert!(shell.music.deletion.effect.is_none());
+    assert_eq!(library::scan(&paths, &[]).len(), shell.music.songs.len());
     shell.music.replay = Some(0.);
     click(&mut shell, &mut editor, pos2(768., 366.));
     assert!(shell.music.replay.is_none());
@@ -398,6 +469,8 @@ fn music_drawer_gpu() {
 
     for (name, size, dpi) in [
         ("library", [1400, 660], 1.),
+        ("delete", [1140, 600], 1.),
+        ("dissolve", [1140, 600], 1.),
         ("playback", [1400, 660], 1.),
         ("creation", [1320, 640], 1.),
         ("replay", [1240, 580], 1.),
@@ -423,6 +496,9 @@ fn music_drawer_gpu() {
         music.open = true;
         music.height = Some(size[1] as f32);
         if name != "empty" {
+            if matches!(name, "library" | "delete" | "compact" | "small-list") {
+                music.library = Some(Library::start(paths.clone(), ctx.clone()));
+            }
             music.songs = songs.clone();
             let i = if name == "playback"
                 && let Some(title) = &playback
@@ -447,6 +523,19 @@ fn music_drawer_gpu() {
             music.player.decoded = Some(Decoded::read(&song.file).unwrap());
             music.player.position = 0.355;
             match name {
+                "dissolve" => {
+                    // Simulate the refreshed list without touching any audio files.
+                    let index = 1;
+                    music.deletion.effect = Some(deletion::Dissolve {
+                        song: music.songs.remove(index),
+                        index,
+                        selected: true,
+                        start: Some(20.),
+                    });
+                    music.selected = Some(i.saturating_sub(usize::from(i > index)));
+                    music.scroll_to = false;
+                }
+                "delete" => music.ask_delete(i),
                 "playback" => {
                     // Drive the cursor at a fixed rate without opening an audio device.
                     music.player.paused = false;
@@ -495,7 +584,13 @@ fn music_drawer_gpu() {
             None
         };
         let duration = shell.music.replay_seconds();
-        let frames = if name == "playback" {
+        let frames = if name == "dissolve" {
+            if std::env::var_os("ASTRAE_MUSIC_PREVIEW_DIR").is_some() {
+                36
+            } else {
+                3
+            }
+        } else if name == "playback" {
             if playback.is_some() { 239 } else { 3 }
         } else if animation.is_some() {
             (duration * 20.) as usize + 13
@@ -504,7 +599,9 @@ fn music_drawer_gpu() {
         };
         let mut previous = Vec::new();
         for index in 0..=frames {
-            let now = if name == "playback" {
+            let now = if name == "dissolve" {
+                20. + 1.2 * index as f64 / frames as f64
+            } else if name == "playback" {
                 let t = index as f64 / 30.;
                 let seconds = shell.music.song().unwrap().seconds;
                 shell.music.player.position = (t / seconds).fract() as f32;
@@ -530,7 +627,7 @@ fn music_drawer_gpu() {
                     raw(
                         size,
                         dpi,
-                        if name == "playback" {
+                        if matches!(name, "playback" | "dissolve") {
                             now
                         } else {
                             now + i as f64 * 0.02
@@ -577,6 +674,30 @@ fn music_drawer_gpu() {
                 renderer.free_texture(&id);
             }
             let pixels = target.rgba(&gpu).unwrap();
+            if name == "dissolve" {
+                let strip: Vec<_> = pixels
+                    .chunks_exact(size[0] as usize * 4)
+                    .skip(164)
+                    .take(50)
+                    .flat_map(|row| &row[10 * 4..256 * 4])
+                    .copied()
+                    .collect();
+                if index == 0 {
+                    previous = strip;
+                } else if index == frames / 3 {
+                    assert!(
+                        strip
+                            .iter()
+                            .zip(&previous)
+                            .filter(|(a, b)| a.abs_diff(**b) > 30)
+                            .count()
+                            > 500
+                    );
+                    assert!(shell.music.deletion.effect.is_some());
+                } else if index == frames {
+                    assert!(shell.music.deletion.effect.is_none());
+                }
+            }
             if name == "playback" && playback.is_none() {
                 // Only the shader is visible in this strip (no title or playhead).
                 let strip: Vec<_> = pixels
@@ -626,7 +747,7 @@ fn music_drawer_gpu() {
             if let Some(folder) = std::env::var_os("ASTRAE_MUSIC_PREVIEW_DIR") {
                 let folder = PathBuf::from(folder);
                 std::fs::create_dir_all(&folder).unwrap();
-                let file = if name == "playback" && playback.is_some() {
+                let file = if name == "dissolve" || (name == "playback" && playback.is_some()) {
                     format!("{name}-{index:03}.png")
                 } else {
                     format!("{name}.png")

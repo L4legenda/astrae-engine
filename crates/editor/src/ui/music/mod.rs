@@ -2,6 +2,7 @@
 mod art;
 mod catalog;
 mod composer;
+mod deletion;
 mod library;
 mod panel;
 #[cfg(test)]
@@ -97,6 +98,7 @@ pub(super) struct Music {
     scroll_to: bool,
     show_list: bool,
     compact_parts: bool,
+    deletion: deletion::Deletion,
 }
 
 impl Player {
@@ -185,6 +187,8 @@ impl Music {
         }
         self.open = open;
         if !open {
+            self.deletion.pending = None;
+            self.deletion.effect = None;
             self.player.stop();
             self.player.decoded = None;
             self.player.decoding = false;
@@ -199,6 +203,9 @@ impl Music {
     }
 
     pub fn keys(&mut self, ctx: &Context, editor: &mut Editor) -> bool {
+        if self.deletion.pending.is_some() {
+            return true;
+        }
         if egui::Popup::is_any_open(ctx)
             || editor.stories.current().is_some_and(|tab| {
                 tab.text_edit.is_some()
@@ -218,6 +225,20 @@ impl Music {
         }
         if ctx.text_edit_focused() {
             return true;
+        }
+        if !self.busy() && self.form.is_none() {
+            if self.deletion.can_undo()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z))
+            {
+                self.deletion.undo = true;
+                return true;
+            }
+            if let Some(index) = self.selected
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Delete))
+            {
+                self.ask_delete(index);
+                return true;
+            }
         }
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
             return false;
@@ -264,6 +285,7 @@ impl Music {
             }
         }
         let now = ctx.input(|i| i.time);
+        self.deletion.progress(now);
         while let Some(event) = self.library.as_ref().unwrap().poll() {
             match event {
                 Event::Songs(songs) => self.update_songs(songs, now),
@@ -439,7 +461,12 @@ impl Music {
             self.player.stop();
             self.player.decoded = None;
         } else {
+            let keep_list = self.deletion.effect.is_some() && self.show_list;
             self.select(0);
+            if self.deletion.effect.is_some() {
+                self.scroll_to = false;
+                self.show_list = keep_list;
+            }
         }
     }
 
