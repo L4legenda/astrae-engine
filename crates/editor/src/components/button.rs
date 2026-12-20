@@ -54,6 +54,12 @@ impl<'a> Button<'a> {
             .shortcut(shortcut)
     }
 
+    pub fn submenu(icon: Icon, label: &'a str) -> Self {
+        let mut button = Self::menu(icon, label, "");
+        button.close_on_click = false;
+        button
+    }
+
     pub fn menu_choice(icon: Icon, label: &'a str) -> Self {
         Self::base(label, Look::MenuChoice, Some(label))
             .icon(icon, true)

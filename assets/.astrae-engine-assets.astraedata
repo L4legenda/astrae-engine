@@ -1,6 +1,11 @@
 {
   "version": 1,
   "assets": {
+    "76f3a081-8bca-46c8-8aa3-05684bc4c863": {
+      "path": "Новое изображение.png",
+      "size": 22645,
+      "hash": "b9c44d81c01cd94badeefd58f9ec72444d51ad189ce66ac4dadd801ee89f540d"
+    },
     "828a7124-3368-4437-ba9c-3dd3dd3a1ff4": {
       "path": "orb.glb",
       "size": 12020,

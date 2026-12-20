@@ -250,6 +250,33 @@ fn browser_double_click_previews_models_and_folder_menu_targets_its_folder() {
 }
 
 #[test]
+fn browser_dialogue_submenu_creates_both_document_types_in_the_clicked_folder() {
+    for (choice, ext) in [
+        ("Диалог · .dialog", "dialog"),
+        ("Персонаж · .dcharacter", "dcharacter"),
+    ] {
+        let mut rig = Rig::new();
+        rig.editor.browser.enter("models".into());
+        let folder = label(&rig.settle(), "Декор").unwrap();
+        rig.click(folder, egui::PointerButton::Secondary);
+        let menu = rig.settle();
+        assert!(label(&menu, choice).is_none());
+        let trigger = label(&menu, "Диалоги").unwrap();
+        rig.frame(RawInput {
+            events: vec![Event::PointerMoved(trigger)],
+            ..Default::default()
+        });
+        let item = label(&rig.settle(), choice).unwrap();
+        rig.click(item, egui::PointerButton::Primary);
+        let path = &rig.editor.stories.current().unwrap().path;
+        assert_eq!(path.parent(), Some(Path::new("models/Декор")));
+        assert_eq!(path.extension().unwrap(), ext);
+        assert!(rig.editor.root.join(path).is_file());
+        assert!(!egui::Popup::is_any_open(&rig.ctx));
+    }
+}
+
+#[test]
 fn browser_model_placement_uses_the_originating_scene_and_one_undo() {
     let mut rig = Rig::new();
     rig.editor.create();

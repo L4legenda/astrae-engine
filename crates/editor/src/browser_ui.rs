@@ -1122,11 +1122,15 @@ pub fn asset_location(path: &Path) -> String {
     }
 }
 
-fn asset_menu_item(ui: &mut Ui, id: &str, icon: Icon, label: &str, shortcut: &str) -> bool {
+fn menu_row(ui: &mut Ui) -> Rect {
     // The longest menu is for an FBX. Leave room for its header, margins
-    // and all fourteen actions at the editor's minimum window height.
-    let row_height = ((ui.ctx().content_rect().height() - 60.) / 14. - 2.).clamp(28., 34.);
-    let (_, rect) = ui.allocate_space(vec2(242., row_height));
+    // and all fifteen actions at the editor's minimum window height.
+    let row_height = ((ui.ctx().content_rect().height() - 60.) / 15. - 2.).clamp(28., 34.);
+    ui.allocate_space(vec2(242., row_height)).1
+}
+
+fn asset_menu_item(ui: &mut Ui, id: &str, icon: Icon, label: &str, shortcut: &str) -> bool {
+    let rect = menu_row(ui);
     let action =
         crate::components::button::Button::menu(icon, label, shortcut).show_at(ui, rect, id);
     crate::mcp::inspect::response(ui, format_args!("browser.menu.{id}"), "button", &action);
@@ -1237,14 +1241,29 @@ fn menu(
                 if asset_menu_item(ui, "scene", Icon::Layer, "Создать сцену", "") {
                     *action = Some(Action::Create(folder.to_owned(), Kind::Scene));
                 }
-                if asset_menu_item(ui, "dialogue", Icon::Dialogue, "Создать диалог", "")
-                {
-                    *action = Some(Action::NewStory(folder.to_owned(), false));
-                }
-                if asset_menu_item(ui, "character", Icon::Character, "Создать персонажа", "")
-                {
-                    *action = Some(Action::NewStory(folder.to_owned(), true));
-                }
+                let rect = menu_row(ui);
+                let trigger = crate::components::button::Button::submenu(Icon::Dialogue, "Диалоги")
+                    .show_at(ui, rect, "dialogues");
+                crate::components::icon::paint(
+                    ui,
+                    Icon::Forward,
+                    MUTED,
+                    rect.right_center() - vec2(14., 0.),
+                    12.,
+                );
+                crate::mcp::inspect::response(ui, "browser.menu.dialogues", "button", &trigger);
+                egui::containers::menu::SubMenu::new().show(ui, &trigger, |ui| {
+                    ui.set_width(242.);
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    for (id, icon, label, character) in [
+                        ("dialogue", Icon::Dialogue, "Диалог · .dialog", false),
+                        ("character", Icon::Character, "Персонаж · .dcharacter", true),
+                    ] {
+                        if asset_menu_item(ui, id, icon, label, "") {
+                            *action = Some(Action::NewStory(folder.to_owned(), character));
+                        }
+                    }
+                });
                 for (id, icon, title, kind) in [
                     ("image", Icon::Picture, "Создать изображение…", Kind::Image),
                     ("primitive", Icon::Box, "Создать примитив…", Kind::Primitive),

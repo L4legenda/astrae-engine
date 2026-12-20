@@ -52,6 +52,13 @@ def browser(c, root, *, compact):
         menu = inspect(c, t)[1]
         assert all(f"browser.menu.{item}" in menu for item in ("open", "primitive", "fog"))
         screenshot(c, t, root, "menu-small" if compact else "menu")
+        assert "browser.menu.dialogues" in menu
+        documents = {"browser.menu.dialogue", "browser.menu.character"}
+        run(c, t, {"op": "hover", "target": "browser.menu.dialogues"}, wait(10))
+        assert documents <= inspect(c, t)[1].keys()
+        screenshot(c, t, root, "dialogues-small" if compact else "dialogues")
+        run(c, t, {"op": "hover", "target": "browser.menu.scene"}, wait(18))
+        assert documents.isdisjoint(inspect(c, t)[1])
         if compact:
             originals = {path: path.read_bytes() for path in files.glob("crate.*")}
             assert (files / "crate.glb") in originals
