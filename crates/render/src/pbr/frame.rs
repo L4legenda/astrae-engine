@@ -253,6 +253,10 @@ pub struct PbrObject<'a> {
     /// Alpha multiplier applied to the material's base alpha (1 = opaque).
     pub opacity: f32,
     pub paper_motion: Option<PaperMotion>,
+    /// Materialization from scattered grains (0) to a solid surface (1).
+    /// Give the same progress to a mesh and its billboard particles. Particle
+    /// centres are sampled in bind space and can share the mesh's skin palette.
+    pub assembly_progress: Option<f32>,
     pub motion_id: Option<MotionId>,
 }
 
@@ -272,6 +276,7 @@ impl<'a> PbrObject<'a> {
             indent: None,
             opacity: 1.0,
             paper_motion: None,
+            assembly_progress: None,
             motion_id: None,
         }
     }

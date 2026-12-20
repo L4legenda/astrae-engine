@@ -155,7 +155,8 @@ struct InstanceData {
     glow: [f32; 4],
     indent: [f32; 4],
     indent_normal: [f32; 4],
-    opacity_and_paper: [f32; 3],
+    // Opacity, paper time and strength, particle assembly progress.
+    effects: [f32; 4],
 }
 
 const MODEL_VERTEX_ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
@@ -164,7 +165,7 @@ const MODEL_VERTEX_ATTRS: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
 ];
 const INSTANCE_ATTRS: [wgpu::VertexAttribute; 10] = wgpu::vertex_attr_array![
     6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Uint32, 11 => Uint32,
-    12 => Float32x4, 13 => Float32x4, 14 => Float32x4, 15 => Float32x3
+    12 => Float32x4, 13 => Float32x4, 14 => Float32x4, 15 => Float32x4
 ];
 
 const MODEL_BUFFERS: [Option<wgpu::VertexBufferLayout<'static>>; 2] = [
@@ -390,6 +391,7 @@ pub struct PbrRenderer {
     forward_group: Option<wgpu::BindGroup>,
     last_lights: Vec<LightSlot>,
     shadow_pipeline: wgpu::RenderPipeline,
+    reveal_shadow_pipeline: wgpu::RenderPipeline,
     shadow_layers: Vec<wgpu::TextureView>,
     shadow_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,

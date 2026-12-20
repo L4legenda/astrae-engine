@@ -413,7 +413,7 @@ impl PbrRenderer {
                 bind_group_layouts: &[Some(&shadow_frame_layout), None, Some(&shadow_layout)],
                 immediate_size: 0,
             });
-        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let mut shadow_desc = wgpu::RenderPipelineDescriptor {
             label: Some("PBR point shadow pipeline"),
             layout: Some(&shadow_pipeline_layout),
             vertex: wgpu::VertexState {
@@ -438,7 +438,16 @@ impl PbrRenderer {
             fragment: None,
             multiview_mask: None,
             cache: None,
+        };
+        let shadow_pipeline = device.create_render_pipeline(&shadow_desc);
+        shadow_desc.label = Some("PBR surface reveal shadow pipeline");
+        shadow_desc.fragment = Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_reveal_shadow"),
+            compilation_options: Default::default(),
+            targets: &[],
         });
+        let reveal_shadow_pipeline = device.create_render_pipeline(&shadow_desc);
         let shadow_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("PBR point shadow maps"),
             size: wgpu::Extent3d {
@@ -637,6 +646,7 @@ impl PbrRenderer {
             forward_group: None,
             last_lights: Vec::new(),
             shadow_pipeline,
+            reveal_shadow_pipeline,
             shadow_layers,
             shadow_view,
             shadow_sampler: device.create_sampler(&wgpu::SamplerDescriptor {

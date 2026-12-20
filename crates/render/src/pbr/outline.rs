@@ -582,5 +582,19 @@ mod tests {
         assert!(smaller(23, 32)[1] > 160);
         let idle = draw(&[quad], 64);
         assert_eq!(idle(23, 32), [0; 3]);
+
+        // No visible outline on missing material. Grain coverage should grow
+        // monotonically at fixed positions rather than flicker between frames.
+        let mut assembling = quad.with_glow([0.1, 1.0, 0.6, 1.0]).with_outline();
+        let coverage = |image: &dyn Fn(u32, u32) -> [u8; 3]| {
+            (46..82).filter(|&y| image(47, y)[1] > 60).count()
+        };
+        assembling.assembly_progress = Some(0.0);
+        assert_eq!(coverage(&draw(&[assembling], 128)), 0);
+        assembling.assembly_progress = Some(0.57);
+        let partial = coverage(&draw(&[assembling], 128));
+        assembling.assembly_progress = Some(1.0);
+        let full = coverage(&draw(&[assembling], 128));
+        assert!(partial > 0 && partial < full, "{partial} of {full}");
     }
 }

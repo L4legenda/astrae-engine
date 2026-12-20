@@ -82,10 +82,12 @@ struct VertexOutput {
     @location(5) opacity: f32,
     @location(6) color: vec4<f32>,
     @location(7) @interpolate(flat) focused: u32,
+    @location(8) assembly: vec4<f32>,
 };
 
 struct ShadowOutput {
     @builtin(position) clip_position: vec4<f32>,
+    @location(0) assembly: vec4<f32>,
 };
 
 fn environment_direction(direction: vec3<f32>) -> vec3<f32> {
@@ -155,7 +157,7 @@ struct PbrVertex {
     @location(12) glow: vec4<f32>,
     @location(13) indent: vec4<f32>,
     @location(14) indent_normal: vec4<f32>,
-    @location(15) opacity_and_paper: vec3<f32>,
+    @location(15) effects: vec4<f32>,
 };
 
 @vertex
@@ -171,7 +173,7 @@ fn pbr_vertex(input: PbrVertex) -> VertexOutput {
     let uv = input.uv;
     let joints = input.joints;
     let weights = input.weights;
-    let color = input.color;
+    var color = input.color;
     let model_x = input.model_x;
     let model_y = input.model_y;
     let model_z = input.model_z;
@@ -181,17 +183,19 @@ fn pbr_vertex(input: PbrVertex) -> VertexOutput {
     let glow = input.glow;
     let indent = input.indent;
     let indent_normal = input.indent_normal;
-    let opacity_and_paper = input.opacity_and_paper;
+    let effects = input.effects;
     let model = mat4x4<f32>(model_x, model_y, model_z, model_w);
-    var local_position = vec4<f32>(position, 1.0);
+    let billboard = (flags & 8u) != 0u;
+    // Skin only the centre. The camera-facing corners are added afterwards.
+    var local_position = vec4<f32>(select(position, normal, billboard), 1.0);
     var local_normal = normal;
     if ((flags & 1u) != 0u) {
         let skin = skin_transform(position, normal, joints, weights, joint_base);
         local_position = skin * local_position;
         local_normal = (skin * vec4<f32>(normal, 0.0)).xyz;
     }
-    let paper_time = opacity_and_paper.y;
-    let paper_strength = opacity_and_paper.z;
+    let paper_time = effects.y;
+    let paper_strength = effects.z;
     if (paper_strength > 0.0) {
         let epsilon = 0.0005;
         let sx = vec3<f32>(epsilon, 0.0, 0.0);
@@ -206,15 +210,38 @@ fn pbr_vertex(input: PbrVertex) -> VertexOutput {
         );
     }
     var world = model * local_position;
-    if ((flags & 8u) != 0u) {
+    if (billboard) {
         // Unlit particle vertices use the normal slot as their local quad center.
         // Normalized projection rows also work for the reflected view.
         let center = normal;
-        let offset = position - center;
+        var offset = position - center;
         let axes = transpose(camera.view_projection);
         let right = normalize(axes[0].xyz) * length(model_x.xyz);
         let up = normalize(axes[1].xyz) * length(model_y.xyz);
-        world = model * vec4<f32>(center, 1.0) + vec4<f32>(right * offset.x + up * offset.y, 0.0);
+        if (effects.w >= 0.0) {
+            let seed = grain_hash(center * 831.71);
+            let t = effects.w;
+            let land = grain_time(center);
+            let start = 0.24 * seed.z;
+            let u = smoothstep(start, land, t);
+            // A shallow curved path contracts towards the animated surface.
+            let spread = (seed - 0.5) * vec3<f32>(0.74, 0.60, 0.62);
+            let bend = vec3<f32>(-spread.y, spread.x, spread.z) * 1.10;
+            let drift = (spread + bend * u) * (1.0 - u);
+            world += vec4<f32>(drift * length(model_x.xyz), 0.0);
+            // Shorten the motion blur as the grain comes to rest.
+            let tangent = spread + bend * (2.0 * u - 1.0);
+            let axis = vec2<f32>(dot(tangent, right), dot(tangent, up));
+            let speed = length(axis);
+            let direction = axis / max(speed, 0.0001);
+            let stretch = min(speed * 2.7, 1.8) * 4.0 * u * (1.0 - u);
+            offset += vec3<f32>(direction * dot(direction, offset.xy) * stretch, 0.0);
+            let fade = smoothstep(start, start + 0.12, t)
+                * (1.0 - smoothstep(land - 0.04, land + 0.065, t));
+            color.a *= fade / (1.0 + 0.32 * stretch);
+            offset *= 0.77 + 0.23 * u;
+        }
+        world += vec4<f32>(right * offset.x + up * offset.y, 0.0);
         local_normal = vec3<f32>(0.0, 1.0, 0.0);
     }
     let a = model[0].xyz;
@@ -261,7 +288,8 @@ fn pbr_vertex(input: PbrVertex) -> VertexOutput {
     output.uv = uv;
     output.glow = glow;
     output.mirror = select(0.0, 1.0, (flags & 2u) != 0u);
-    output.opacity = opacity_and_paper.x;
+    output.opacity = effects.x;
+    output.assembly = vec4<f32>(position, select(effects.w, -1.0, billboard));
     output.color = color;
     return output;
 }
@@ -284,19 +312,49 @@ fn vs_shadow(
     @location(9) model_w: vec4<f32>,
     @location(10) joint_base: u32,
     @location(11) flags: u32,
-    @location(15) opacity_and_paper: vec3<f32>,
+    @location(15) effects: vec4<f32>,
 ) -> ShadowOutput {
     let model = mat4x4<f32>(model_x, model_y, model_z, model_w);
     var local_position = vec4<f32>(position, 1.0);
     if ((flags & 1u) != 0u) {
         local_position = skin_transform(position, normal, joints, weights, joint_base) * local_position;
     }
-    if (opacity_and_paper.z > 0.0) {
-        local_position.y += paper_lift(position, opacity_and_paper.y, opacity_and_paper.z);
+    if (effects.z > 0.0) {
+        local_position.y += paper_lift(position, effects.y, effects.z);
     }
     var output: ShadowOutput;
-    output.clip_position = shadow_camera * (model * local_position);
+    let world = model * local_position;
+    output.clip_position = shadow_camera * world;
+    output.assembly = vec4<f32>(position, effects.w);
     return output;
+}
+
+// A stable grain field in bind space, shared by the particle and its
+// destination on the surface, including in shadow and velocity passes.
+fn grain_hash(p: vec3<f32>) -> vec3<f32> {
+    var v = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    v += vec3<f32>(dot(v, v.yxz + 33.33));
+    return fract((v.xxy + v.yxx) * v.zyx);
+}
+
+fn grain_time(p: vec3<f32>) -> f32 {
+    let cluster = grain_hash(floor(p * 14.0)).x;
+    let grain = grain_hash(floor(p * 100.0)).y;
+    return 0.34 + 0.18 * cluster + 0.37 * grain;
+}
+
+fn unassembled(sample: vec4<f32>) -> bool {
+    if (sample.w < 0.0 || sample.w >= 0.90) {
+        return false;
+    }
+    return sample.w < grain_time(sample.xyz);
+}
+
+@fragment
+fn fs_reveal_shadow(input: ShadowOutput) {
+    if (unassembled(input.assembly)) {
+        discard;
+    }
 }
 
 fn distribution_ggx(n_dot_h: f32, roughness: f32) -> f32 {
@@ -407,6 +465,9 @@ fn directional_shadow_visibility(world_position: vec3<f32>, marker: f32) -> f32 
 
 @fragment
 fn fs_contact_depth(input: VertexOutput) {
+    if (unassembled(input.assembly)) {
+        discard;
+    }
     if (material.flags.x > 0.5) {
         let alpha = material.base_color.a * input.color.a
             * textureSample(base_color_texture, material_sampler, input.uv).a;
@@ -511,6 +572,9 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
         discard;
     }
     if (material.flags.x > 0.5 && material.base_color.a * sample_base_color(input.uv).a * input.color.a < material.flags.y) {
+        discard;
+    }
+    if (unassembled(input.assembly)) {
         discard;
     }
     return shade(input, front);
@@ -717,6 +781,7 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
 struct OutlineVertex {
     @builtin(position) position: vec4<f32>,
     @location(0) style: vec2<f32>,
+    @location(1) assembly: vec4<f32>,
 };
 
 @vertex
@@ -727,11 +792,15 @@ fn vs_outline(input: PbrVertex) -> OutlineVertex {
     let xy = (clip.xy * camera.viewport.xy + clip.w * offset) / outline_rect.zw;
     let height = select(clamp((vertex.world_position.y - input.model_w.y) / 1.5, 0.0, 1.0),
                         input.color.r, (input.flags & 4u) != 0u);
-    return OutlineVertex(vec4<f32>(xy, clip.zw), vec2<f32>(height, input.glow.a * vertex.opacity));
+    return OutlineVertex(vec4<f32>(xy, clip.zw), vec2<f32>(height, input.glow.a * vertex.opacity),
+                         vertex.assembly);
 }
 
 @fragment
 fn fs_outline_mask(input: OutlineVertex) -> @location(0) vec2<f32> {
+    if (unassembled(input.assembly)) {
+        discard;
+    }
     return input.style;
 }
 
@@ -753,6 +822,7 @@ struct MotionVertex {
     @location(2) alpha: f32,
     @interpolate(flat) @location(3) kind: u32,
     @location(4) world: vec3<f32>,
+    @location(5) assembly: vec4<f32>,
 };
 
 @vertex
@@ -775,11 +845,15 @@ fn vs_motion(input: PbrVertex, @builtin(instance_index) index: u32) -> MotionVer
     out.alpha = current.color.a;
     out.kind = previous.kind;
     out.world = current.world_position;
+    out.assembly = current.assembly;
     return out;
 }
 
 @fragment
 fn fs_motion(input: MotionVertex) -> @location(0) vec4<f32> {
+    if (unassembled(input.assembly)) {
+        discard;
+    }
     if (dot(camera.clip_plane.xyz, input.world) + camera.clip_plane.w < 0.0) {
         discard;
     }
