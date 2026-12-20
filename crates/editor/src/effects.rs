@@ -2,6 +2,7 @@ mod button;
 mod delete;
 mod handles;
 mod manager_ambience;
+mod music;
 pub(crate) mod narrative;
 mod orbital;
 mod stars;
@@ -13,6 +14,7 @@ pub use button::{
 pub use delete::{install_delete, paint_black_hole, paint_delete_blocked};
 pub use handles::{install_handles, paint_handles};
 pub use manager_ambience::{MANAGER_LIST_RADIUS, install_manager_ambience, paint_manager_ambience};
+pub use music::{MusicWaves, install_music};
 pub use orbital::{install_orbital, paint_orbital};
 pub use stars::{StarPanel, install_stars, paint_stars};
 

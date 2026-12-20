@@ -58,7 +58,7 @@ struct Player {
     volume: f32,
     muted: bool,
     position: f32,
-    loops: u32,
+    motion: art::Motion,
 }
 
 impl Default for Player {
@@ -74,7 +74,7 @@ impl Default for Player {
             volume: 0.6,
             muted: false,
             position: 0.,
-            loops: 0,
+            motion: art::Motion::default(),
         }
     }
 }
@@ -82,7 +82,6 @@ impl Default for Player {
 #[derive(Default)]
 pub(super) struct Music {
     pub open: bool,
-    pub expanded: bool,
     pub height: Option<f32>,
     library: Option<Library>,
     songs: Vec<Song>,
@@ -102,16 +101,17 @@ pub(super) struct Music {
 
 impl Player {
     fn playing(&self) -> bool {
-        !self.paused && self.preview.is_some()
+        !self.paused
     }
     fn stop(&mut self) {
         self.preview = None;
         self.position = 0.;
-        self.loops = 0;
+        self.motion = art::Motion::default();
         self.paused = true;
         self.play_on_load = false;
     }
     fn seek(&mut self, frac: f32) {
+        self.motion = art::Motion::default();
         self.position = frac.clamp(0., 1.);
         if let Some(preview) = &self.preview {
             preview.seek(self.position);
@@ -124,11 +124,7 @@ impl Player {
             if play.handle.is_finished() {
                 self.stop()
             } else {
-                let next = play.position();
-                if self.repeat && next + 0.5 < self.position {
-                    self.loops = self.loops.wrapping_add(1);
-                }
-                self.position = next;
+                self.position = play.position();
             }
         }
     }
@@ -164,6 +160,12 @@ impl Player {
 }
 
 impl Music {
+    pub fn window_moved(&mut self) {
+        if self.playing() {
+            self.player.motion.moved = true;
+        }
+    }
+
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
@@ -276,6 +278,7 @@ impl Music {
                                     song.seconds = decoded.clip.seconds();
                                 }
                                 self.player.decoded = Some(decoded);
+                                self.player.motion = art::Motion::default();
                                 if std::mem::take(&mut self.player.play_on_load) && self.open {
                                     self.play();
                                 }

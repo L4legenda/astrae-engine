@@ -20,13 +20,12 @@ fn asset_copies_get_distinct_scene_ids_and_referenced_files_cannot_be_deleted() 
     let mut editor = Editor::new(project.path(), "astrae.exe".into()).unwrap();
     let mesh = Path::new("models/crate.glb");
     editor.add_model(mesh.into(), Vec3::ZERO).unwrap();
+    editor.request_delete_file(mesh).unwrap();
     assert!(
-        editor
-            .delete_file(mesh)
-            .unwrap_err()
-            .to_string()
-            .contains("открытая сцена")
+        matches!(editor.dialog.take(), Some(crate::editor::Dialog::DeleteFile(check, _))
+        if check.references.values().any(|open| *open))
     );
+    assert!(root.join(mesh).is_file());
     editor.save(editor.active, "Child.scene".into()).unwrap();
     editor.duplicate_file(Path::new("Child.scene")).unwrap();
     let copy = editor.browser.selected.clone().unwrap();
@@ -45,10 +44,18 @@ fn asset_copies_get_distinct_scene_ids_and_referenced_files_cannot_be_deleted() 
         .unwrap();
     editor.save(editor.active, "Parent.scene".into()).unwrap();
     let mut reopened = Editor::new(project.path(), "astrae.exe".into()).unwrap();
-    let error = reopened.delete_file(Path::new("Child.scene")).unwrap_err();
-    assert!(error.to_string().contains("Parent.scene"));
+    reopened
+        .request_delete_file(Path::new("Child.scene"))
+        .unwrap();
+    assert!(
+        matches!(reopened.dialog.take(), Some(crate::editor::Dialog::DeleteFile(check, _))
+        if check.references.contains_key("Parent.scene"))
+    );
     assert!(root.join("Child.scene").is_file());
-    reopened.delete_file(&copy).unwrap();
+    reopened.request_delete_file(&copy).unwrap();
+    let ctx = egui::Context::default();
+    reopened.advance_browser_deletion(0., &ctx);
+    reopened.advance_browser_deletion(0., &ctx);
     assert!(!root.join(copy).exists());
     assert!(root.join(second_copy).is_file());
 }

@@ -40,6 +40,8 @@ enum Phase {
 struct Journal {
     version: u32,
     paths: Paths,
+    #[serde(default)]
+    paired: bool,
     phase: Phase,
     records: Vec<Record>,
 }
@@ -82,8 +84,9 @@ impl Lock {
         let root = root.canonicalize()?;
         let state = root.join(".astrae-engine");
         fs::create_dir_all(&state)?;
+        let metadata = fs::symlink_metadata(&state)?;
         ensure!(
-            fs::symlink_metadata(&state)?.is_dir(),
+            metadata.is_dir() && !super::paths::is_link(&metadata),
             "Некорректная служебная папка проекта"
         );
         let file = OpenOptions::new()
@@ -110,13 +113,14 @@ impl Lock {
 
     fn require_idle(&self) -> Result<()> {
         ensure!(
-            self.read()?.is_none(),
+            !super::pair::pending(&self.root) && self.read()?.is_none(),
             "Сначала обновите ресурсы или откройте проект заново, чтобы восстановить перенос"
         );
         Ok(())
     }
 
     pub fn recover(&self) -> Result<Option<Paths>> {
+        super::pair::recover(&self.root)?;
         let Some(journal) = self.read()? else {
             return Ok(None);
         };
@@ -131,6 +135,12 @@ impl Lock {
                     missing(&old)? && !missing(&new)?,
                     "Пути изменились после прерванного переноса"
                 );
+                if journal.paired {
+                    ensure!(
+                        super::pair::read(&new)?.is_some(),
+                        "После переноса не найден файл правок"
+                    );
+                }
                 Ok(Some(journal.paths))
             }
         }
@@ -192,6 +202,7 @@ impl Lock {
         let (source, target) = self.locations(&paths)?;
         ensure!(!missing(&source)?, "Исходный ресурс отсутствует");
         validate_move(&source, &target, old, new)?;
+        let paired = source.is_file() && super::pair::read(&source)?.is_some();
         let writes = if let Some(plan) = plan {
             ensure!(
                 plan.root == self.root && plan.old == old && plan.new == new,
@@ -222,6 +233,7 @@ impl Lock {
         let journal = Journal {
             version: 1,
             paths,
+            paired,
             phase: Phase::Prepared,
             records,
         };
@@ -238,6 +250,12 @@ impl Lock {
         let (source, target) = self.locations(&journal.paths)?;
         ensure!(missing(&target)?, "Назначение уже существует");
         rename(&source, &target)?;
+        if journal.paired {
+            let side = target.with_extension("editdata");
+            ensure!(missing(&side)?, "Имя файла правок уже занято");
+            rename(&source.with_extension("editdata"), &side)?;
+            super::pair::read_files(&target, &side)?;
+        }
         for (record, pending) in journal.records.iter().zip(writes) {
             write(
                 &pending.path,
@@ -277,6 +295,21 @@ impl Lock {
                     );
                     bevy_scene_format::atomic_write(&path, &bytes, current)?;
                 }
+                if journal.paired {
+                    let before = old.with_extension("editdata");
+                    let after = new.with_extension("editdata");
+                    if missing(&before)? {
+                        ensure!(
+                            super::pair::read(&new)?.is_some(),
+                            "Не найден файл правок для отката"
+                        );
+                        rename(&after, &before)?;
+                    } else {
+                        // The main rename may have completed just before an
+                        // interruption. Do not join it to a replacement file.
+                        super::pair::read_files(&new, &before)?;
+                    }
+                }
                 rename(&new, &old)?;
             }
             _ => anyhow::bail!("Исходный и конечный пути конфликтуют. Журнал переноса сохранён"),
@@ -307,6 +340,13 @@ impl Lock {
         );
         safe_relative(&journal.paths.old)?;
         safe_relative(&journal.paths.new)?;
+        if journal.paired {
+            ensure!(
+                astrae_assets::files::is_glb(&journal.paths.old)
+                    && astrae_assets::files::is_glb(&journal.paths.new),
+                "Повреждён журнал пары"
+            );
+        }
         for record in &journal.records {
             safe_relative(&record.path)?;
         }
@@ -331,7 +371,7 @@ impl Lock {
         );
         match fs::symlink_metadata(&path) {
             Ok(metadata) => ensure!(
-                !metadata.file_type().is_symlink(),
+                !super::paths::is_link(&metadata),
                 "Символическая ссылка в пути переноса"
             ),
             Err(error) if error.kind() == ErrorKind::NotFound => {}

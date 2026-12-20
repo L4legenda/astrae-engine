@@ -106,7 +106,7 @@ enum Change {
     Reorder(u32, usize, usize),
     Speaker(u32, Option<String>),
     Title(String),
-    Text(u32, String),
+    Text(u32, crate::editor::narrative::text::Draft),
     Choice(u32, usize, String),
     Edit(u32),
     Menu(Popup),
@@ -215,7 +215,10 @@ fn apply(ui: &Ui, tab: &mut StoryTab, action: Change) -> Option<PathBuf> {
             };
             let n = doc.node_mut(id)?;
             match edit {
-                Change::Text(_, next) => n.set_text(next),
+                Change::Text(_, next) => {
+                    n.text = next.text;
+                    n.text_spans = next.spans;
+                }
                 Change::Choice(_, i, value) => {
                     n.choices.get_mut(i)?.text = value;
                 }

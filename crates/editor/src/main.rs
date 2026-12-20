@@ -6,6 +6,7 @@ mod components;
 mod editor;
 mod effects;
 mod files;
+mod images;
 mod launch;
 mod mcp;
 mod navigation;

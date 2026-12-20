@@ -25,7 +25,16 @@ def runtime_dependencies(package):
     return {line.split()[0] for line in tree.splitlines() if line.strip()} - {package}
 
 
+def verify_build_guide(guide):
+    text = guide.read_text(encoding="utf-8") if guide.is_file() else ""
+    for command in ("cargo astrae check", "cargo astrae test"):
+        if command not in text:
+            raise ValueError(f"{guide} must document '{command}'")
+
+
 def verify():
+    verify_build_guide(ROOT / "AGENTS.md")
+    verify_build_guide(ROOT / "crates/editor/templates/project-agents.md")
     engine = metadata(ROOT / "Cargo.toml")
     packages = {package["name"]: package for package in engine["packages"]}
     crates = (ROOT / "crates").resolve()
@@ -70,7 +79,13 @@ def verify():
             raise ValueError(f"{name} must use the shared protocol without importing {other}")
     if closure("astrae-editor-protocol"):
         raise ValueError("Editor protocol must remain independent of engine libraries")
-    for manifest in sorted((ROOT / "games").glob("*/Cargo.toml")):
+    for project in sorted((ROOT / "games").glob("*/")):
+        manifest = project / "Cargo.toml"
+        if not manifest.is_file() and not (project / "project.astraengine").is_file():
+            continue
+        verify_build_guide(project / "AGENTS.md")
+        if not manifest.is_file():
+            continue
         game = metadata(manifest)
         if Path(game["workspace_root"]).resolve() != manifest.parent.resolve():
             raise ValueError(f"{manifest} must be an independent workspace")

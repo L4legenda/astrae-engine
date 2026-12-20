@@ -715,8 +715,16 @@ impl Source {
         Arc::ptr_eq(&self.scene, &other.scene) && Arc::ptr_eq(&self.ids, &other.ids)
     }
 
-    pub(super) fn bind_assets(&mut self, index: &registry::Index) {
-        bind_scene_refs(Arc::make_mut(&mut self.scene), index);
+    pub(super) fn bind_assets(&mut self, index: &registry::Index, saving: bool) {
+        let scene = Arc::make_mut(&mut self.scene);
+        bind_scene_refs(scene, index);
+        if saving {
+            for resource in scene.resources.values_mut() {
+                if let Some(path) = &mut resource.path {
+                    index.save_ref(path, &mut resource.uid);
+                }
+            }
+        }
         self.links = Arc::new(instance_links(&self.scene, &self.ids));
     }
 
@@ -771,16 +779,18 @@ impl Source {
         })
     }
 
-    pub fn remap(&mut self, remap: impl Fn(&Path) -> PathBuf) {
-        remap_source(Arc::make_mut(&mut self.scene), &remap);
-        for path in Arc::make_mut(&mut self.links).values_mut() {
-            *path = remap(path);
+    pub fn remap(&mut self, remap: impl Fn(&Path) -> PathBuf) -> bool {
+        let mut changed = remap_source(Arc::make_mut(&mut self.scene), &remap);
+        for path in Arc::make_mut(&mut self.links).values_mut().chain(
+            Arc::make_mut(&mut self.inherited)
+                .values_mut()
+                .filter_map(|node| node.mesh.as_mut()),
+        ) {
+            let replacement = remap(path);
+            changed |= replacement != *path;
+            *path = replacement;
         }
-        for node in Arc::make_mut(&mut self.inherited).values_mut() {
-            if let Some(mesh) = &mut node.mesh {
-                *mesh = remap(mesh);
-            }
-        }
+        changed
     }
 
     pub fn is_inherited(&self, id: u64) -> bool {

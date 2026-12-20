@@ -93,7 +93,7 @@ fn browser_thumbnail_worker_delivers_textured_scenes() {
         loop {
             thumbnails.update(&ctx, 0);
             if thumbnails
-                .image(&ctx, &root, Path::new(name), Kind::Scene)
+                .image(&ctx, &root, Path::new(name), Kind::Scene,None)
                 .is_some()
             {
                 break;

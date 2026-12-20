@@ -30,7 +30,11 @@ impl Editor {
         }
         if matches!(
             self.dialog,
-            Some(Dialog::ConfirmClose { .. } | Dialog::Save { after: Some(_), .. })
+            Some(
+                Dialog::Project(_)
+                    | Dialog::ConfirmClose { .. }
+                    | Dialog::Save { after: Some(_), .. }
+            )
         ) {
             return;
         }
@@ -113,7 +117,7 @@ impl Editor {
     }
 
     pub fn close(&mut self, index: usize) {
-        let return_to_scene = index == self.active && self.tabs[index].is_model;
+        let return_to_scene = index == self.active && self.tabs[index].is_preview();
         self.tabs.remove(index);
         self.model_return = self.model_return.and_then(|previous| {
             (previous != index).then(|| previous - usize::from(index < previous))

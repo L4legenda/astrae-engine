@@ -1614,7 +1614,9 @@ pub fn references_external_texture(path: &Path, target: &Path) -> Result<bool> {
         .any(|texture| texture == target))
 }
 
-pub(crate) fn external_texture_paths(path: &Path) -> Result<Vec<PathBuf>> {
+/// Existing external images referenced by the model, resolved to canonical paths.
+/// Embedded textures have no separate file dependency.
+pub fn external_texture_paths(path: &Path) -> Result<Vec<PathBuf>> {
     use crate::files::ModelFormat;
     let Some(format) = ModelFormat::of_path(path) else {
         return Ok(Vec::new());

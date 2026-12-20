@@ -287,33 +287,48 @@ impl Workspace {
         }
     }
     pub fn remap(&mut self, root: &Path, old: &Path, new: &Path) {
+        self.remap_paths(old, new);
         for tab in &mut self.tabs {
-            tab.draft_revision = tab.draft_revision.wrapping_add(1);
-            tab.path = files::mapped(&tab.path, old, new);
+            if let Ok(rev) = Revision::read(&root.join(&tab.path)) {
+                tab.revision = rev;
+            }
+        }
+    }
+    pub(super) fn remap_paths(&mut self, old: &Path, new: &Path) {
+        for tab in &mut self.tabs {
+            let mut changed = tab.path.starts_with(old);
+            if changed {
+                tab.path = files::mapped(&tab.path, old, new);
+            }
             for doc in [&mut tab.content, &mut tab.saved]
                 .into_iter()
                 .chain(&mut tab.undo)
                 .chain(&mut tab.redo)
             {
-                doc.remap(old, new);
+                changed |= doc.remap(old, new);
             }
-            if let Ok(rev) = Revision::read(&root.join(&tab.path)) {
-                tab.revision = rev;
+            if changed {
+                tab.draft_revision = tab.draft_revision.wrapping_add(1);
+                tab.preview = None;
             }
-            tab.preview = None;
         }
     }
 }
 impl Editor {
+    #[cfg(test)]
     pub fn create_story(&mut self, character: bool) -> Result<()> {
+        self.create_story_in(self.browser.folder.clone(), character)
+    }
+    pub(crate) fn create_story_in(&mut self, folder: PathBuf, character: bool) -> Result<()> {
         crate::mcp::inspect::allow_write()?;
         let path = {
             let _lock = transfer::Lock::idle(&self.root)?;
-            astrae_dialogue::create(&self.root, &self.browser.folder, character)
-                .map_err(anyhow::Error::msg)?
+            crate::files::paths::checked(&self.root, &folder.join("new.dialog").to_string_lossy())?;
+            astrae_dialogue::create(&self.root, &folder, character).map_err(anyhow::Error::msg)?
         };
         self.refresh_after_change("Документ создан");
-        self.browser.selected = Some(path.clone());
+        self.browser.enter(folder);
+        self.browser.focus_file(path.clone());
         self.open_story(path)
     }
     pub(super) fn open_story(&mut self, path: PathBuf) -> Result<()> {

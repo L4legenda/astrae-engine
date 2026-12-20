@@ -34,6 +34,7 @@ struct Job {
     root: PathBuf,
     path: PathBuf,
     kind: Kind,
+    scene: Option<Box<Document>>,
     revision: u64,
     generation: u64,
 }
@@ -52,6 +53,8 @@ struct Worker {
 
 struct Cached {
     image: CachedImage,
+    dimensions: Option<egui::Vec2>,
+    revision: Option<(u64, u64)>,
     last_seen: u64,
 }
 
@@ -133,6 +136,7 @@ impl Thumbnails {
                 if complete.generation == self.generation
                     && let Some(entry) = self.entries.get_mut(&complete.path)
                 {
+                    entry.dimensions = complete.pixels.as_ref().map(|pixels| pixels.source_size);
                     entry.image = CachedImage::Ready(complete.pixels.map(|pixels| {
                         self.uploads += 1;
                         ctx.load_texture(
@@ -153,13 +157,33 @@ impl Thumbnails {
         }
     }
 
+    pub fn failed(&self, path: &Path) -> bool {
+        self.entries
+            .get(path)
+            .is_some_and(|entry| matches!(entry.image, CachedImage::Ready(None)))
+    }
+
+    pub fn dimensions(&self, path: &Path) -> Option<egui::Vec2> {
+        self.entries.get(path)?.dimensions
+    }
+
     pub fn image(
         &mut self,
         ctx: &Context,
         root: &Path,
         path: &Path,
         kind: Kind,
+        scene: Option<&crate::editor::Tab>,
     ) -> Option<&TextureHandle> {
+        let revision = scene.map(|tab| (tab.id, tab.scene_revision));
+        if self
+            .entries
+            .get(path)
+            .is_some_and(|entry| entry.revision != revision)
+        {
+            self.entries.remove(path);
+            self.invalidate_jobs();
+        }
         let frame = ctx.cumulative_frame_nr();
         let worker = self.worker.get_or_insert_with(|| {
             let (jobs, waiting) = mpsc::sync_channel::<Job>(24);
@@ -188,8 +212,11 @@ impl Thumbnails {
                         cached_folder = folder;
                         cached_assets = Assets::default();
                     }
-                    let pixels =
-                        thumbnail_with_assets(&job.root, &job.path, job.kind, &mut cached_assets);
+                    let pixels = if let Some(doc) = job.scene {
+                        scene_thumbnail(&job.root, &doc, &mut cached_assets)
+                    } else {
+                        thumbnail_with_assets(&job.root, &job.path, job.kind, &mut cached_assets)
+                    };
                     if job.generation != current.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -219,12 +246,15 @@ impl Thumbnails {
                 root: root.to_owned(),
                 path: path.to_owned(),
                 kind,
+                scene:scene.map(|tab|Box::new(tab.document.clone())),
                 revision: self.revision,
                 generation: self.generation,
             }) {
                 Ok(()) => {
                     self.entries.insert(path.to_owned(), Cached {
                         image: CachedImage::Pending(self.generation),
+                        dimensions:None,
+                        revision,
                         last_seen: frame,
                     });
                 }
@@ -262,20 +292,7 @@ fn thumbnail_with_assets(
         return None;
     }
     if matches!(kind, Kind::Image) {
-        let mut reader = image::ImageReader::open(path)
-            .ok()?
-            .with_guessed_format()
-            .ok()?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(128 << 20);
-        reader.limits(limits);
-        let resized = reader.decode().ok()?.thumbnail(356, 222).into_rgba8();
-        return Some(ColorImage::from_rgba_unmultiplied(
-            [resized.width() as usize, resized.height() as usize],
-            resized.as_raw(),
-        ));
+        return crate::images::decode(&path, [356, 222]).ok();
     }
     let drawables = if matches!(kind, Kind::Model) {
         load_model_drawables(assets, &path, Mat4::IDENTITY)?
@@ -285,26 +302,30 @@ fn thumbnail_with_assets(
         } else {
             Document::from_legacy(&path, root).ok()?
         };
-        let poses = doc.world_poses().ok()?;
-        let mut drawables = Vec::new();
-        for node in doc.nodes.iter().take(256) {
-            let (matrix, visible) = poses[&node.id];
-            if !visible || is_ceiling(&node.name) {
-                continue;
-            }
-            let Some(relative) = &node.mesh else {
-                continue;
-            };
-            let Ok(resolved) = resolve_asset_ref(root, relative, node.mesh_uid.as_deref()) else {
-                continue;
-            };
-            if let Some(mut added) = load_model_drawables(assets, &resolved, matrix) {
-                drawables.append(&mut added);
-            }
-        }
-        drawables
+        return scene_thumbnail(root, &doc, assets);
     };
-    render(assets, &drawables, matches!(kind, Kind::Scene))
+    render(assets, &drawables, false)
+}
+
+fn scene_thumbnail(root: &Path, doc: &Document, assets: &mut Assets) -> Option<ColorImage> {
+    let poses = doc.world_poses().ok()?;
+    let mut drawables = Vec::new();
+    for node in doc.nodes.iter().take(256) {
+        let (matrix, visible) = poses[&node.id];
+        if !visible || is_ceiling(&node.name) {
+            continue;
+        }
+        let Some(relative) = &node.mesh else {
+            continue;
+        };
+        let Ok(resolved) = resolve_asset_ref(root, relative, node.mesh_uid.as_deref()) else {
+            continue;
+        };
+        if let Some(mut added) = load_model_drawables(assets, &resolved, matrix) {
+            drawables.append(&mut added);
+        }
+    }
+    render(assets, &drawables, true)
 }
 
 /// Scene thumbnails show the interior like a cutaway; ceilings would hide it.
@@ -697,6 +718,8 @@ mod tests {
                 path.clone(),
                 Cached {
                     image: CachedImage::Pending(generation),
+                    dimensions: None,
+                    revision: None,
                     last_seen: 0,
                 },
             );

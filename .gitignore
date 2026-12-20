@@ -1,5 +1,5 @@
 # Local Cargo overrides and build output.
-/.cargo/config.toml
+/.cargo/local.toml
 /target/
 
 # Generated captures.

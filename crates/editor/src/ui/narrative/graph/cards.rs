@@ -317,25 +317,18 @@ impl Controls<'_, '_> {
         if r.on_hover_text("Открыть редактор текста").clicked() {
             self.actions.push(Change::Edit(n.id));
         }
-        let mut value = n.text.clone();
-        let field = widgets::field(
+        let (field, edit) = widgets::dialogue_field(
             &mut *self.ui,
             self.id.with("text"),
             c.area(14., top + 28., 332., 116.),
-            &mut value,
-            if line {
-                "Введите реплику…"
-            } else {
-                "Чем закончится разговор?"
-            },
+            n,
             z,
-            true,
         );
         if field.gained_focus() {
             *self.selected = n.id;
         }
-        if field.changed() && value != n.text {
-            self.actions.push(Change::Text(n.id, value));
+        if let Some(edit) = edit {
+            self.actions.push(Change::Text(n.id, edit));
         }
         if line {
             let count = n.answers().len();

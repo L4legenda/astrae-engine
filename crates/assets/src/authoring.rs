@@ -143,6 +143,7 @@ impl Node {
     pub fn load_mesh(&self, root: &Path, assets: &mut Assets) -> Result<Option<MeshId>> {
         self.mesh
             .as_ref()
+            .filter(|path| !crate::files::is_image_reference(path))
             .map(|path| {
                 let path = resolve_asset_ref(root, path, self.mesh_uid.as_deref())?;
                 assets.load_scene_mesh(&path)
@@ -403,13 +404,29 @@ impl Document {
     /// Resolve node mesh references against the project's asset manifest, updating
     /// both the current path hint and the stable UID.
     pub fn bind_assets(&mut self, root: &Path) -> Result<()> {
+        self.resolve_assets(root, false)
+    }
+
+    /// Missing resources have a synthetic runtime path. Store their original
+    /// hints and UIDs so saving an unrelated edit cannot break recovery.
+    pub fn bind_assets_for_save(&mut self, root: &Path) -> Result<()> {
+        self.resolve_assets(root, true)
+    }
+
+    fn resolve_assets(&mut self, root: &Path, saving: bool) -> Result<()> {
         let index = crate::registry::index(root)?;
         if let Some(source) = &mut self.native {
-            source.bind_assets(&index);
+            source.bind_assets(&index, saving);
         }
+        let bind = |path: &mut String, uid: &mut Option<String>| {
+            index.read_ref(path, uid);
+            if saving {
+                index.save_ref(path, uid);
+            }
+        };
         if let Some(map) = &mut self.environment.map {
             let mut path = path_string(map);
-            index.read_ref(&mut path, &mut self.environment.map_uid);
+            bind(&mut path, &mut self.environment.map_uid);
             *map = path.into();
         }
         for node in &mut self.nodes {
@@ -419,7 +436,7 @@ impl Document {
             let portability = path_string(mesh);
             let mut uid = node.mesh_uid.take();
             let mut path = portability.clone();
-            index.read_ref(&mut path, &mut uid);
+            bind(&mut path, &mut uid);
             if path != portability || mesh.to_string_lossy().contains('\\') {
                 *mesh = PathBuf::from(path);
             }

@@ -1,8 +1,14 @@
+#[cfg(test)]
+#[path = "../../../ai-tests/editor/browser_ui.rs"]
+mod browser_tests;
+mod creation;
 mod dialogs;
 mod empty;
 mod footer;
+mod image_viewer;
 mod music;
 mod narrative;
+mod settings;
 mod shortcuts;
 #[cfg(test)]
 pub(crate) use narrative::{show as story_canvas, toolbar as story_toolbar};
@@ -46,6 +52,7 @@ pub struct Shell {
     sidebar: Sidebar,
     model_view: View,
     viewing_model: Option<PathBuf>,
+    images: image_viewer::Viewer,
 }
 
 impl Default for Shell {
@@ -62,11 +69,16 @@ impl Default for Shell {
             sidebar: Sidebar::default(),
             model_view: View::model_view(),
             viewing_model: None,
+            images: Default::default(),
         }
     }
 }
 
 impl Shell {
+    pub fn window_moved(&mut self) {
+        self.music.window_moved();
+    }
+
     pub fn can_drag_window(&self, point: egui::Pos2) -> bool {
         self.title_drag_regions
             .iter()
@@ -85,6 +97,8 @@ impl Shell {
         let (window, placement) = window;
         let ctx = ui.ctx().clone();
         theme::track_focus(&ctx);
+        editor.poll_imports(&ctx);
+        editor.poll_browser(&ctx);
         if editor.active_scene().is_some() {
             view.bind_tab(editor);
         }
@@ -108,11 +122,15 @@ impl Shell {
         }
         egui::Panel::top("chrome")
             .frame(chrome(CHROME).inner_margin(egui::Margin::symmetric(12, 4)))
-            .exact_size(if editor.stories.active.is_some() {
-                52.
-            } else {
-                TOP
-            })
+            .exact_size(
+                if editor.stories.active.is_some()
+                    || editor.active_tab().is_some_and(|tab| tab.is_image())
+                {
+                    52.
+                } else {
+                    TOP
+                },
+            )
             .show_inside(ui, |ui| {
                 PanelBackground::new(theme::CHROME_STOPS)
                     .stars(StarPanel::Header)
@@ -128,8 +146,10 @@ impl Shell {
                 ui.spacing_mut().item_spacing.y = 3.;
                 let tool_top = ui.next_widget_position().y + 38.;
                 self.title_drag_regions = title_bar(ui, editor, view, window, placement, logo);
-                if editor.stories.active.is_none() {
-                    toolbar(ui, tool_top, editor, view);
+                if editor.stories.active.is_none()
+                    && !editor.active_tab().is_some_and(|tab| tab.is_image())
+                {
+                    toolbar(ui, tool_top, editor, view, &mut self.model_view);
                 }
             });
         if editor.stories.active.is_some() {
@@ -156,8 +176,14 @@ impl Shell {
         if editor.deletion.needs_frame() {
             ctx.request_repaint();
         }
-        if editor.stories.active.is_none() {
+        let showing_image = editor.active_tab().is_some_and(|tab| tab.is_image());
+        if editor.stories.active.is_none()
+            && !editor.active_tab().is_some_and(|tab| tab.is_preview())
+        {
             self.sidebar.show(ui, editor, view);
+        }
+        if !showing_image {
+            self.images.release();
         }
         let resizing = self.sidebar.resizing()
             || self.sidebar.dragging_node()
@@ -173,6 +199,9 @@ impl Shell {
                 if editor.stories.active.is_some() {
                     view.clear_interaction(editor);
                     narrative::show(ui, editor);
+                } else if showing_image {
+                    view.clear_interaction(editor);
+                    self.images.show(ui, editor, drawer_rect);
                 } else if self.viewing_model.is_some() {
                     view.clear_interaction(editor);
                     let outer = ui.available_rect_before_wrap();
@@ -195,7 +224,7 @@ impl Shell {
         }) {
             editor.dragged_model = None;
         }
-        dialogs::show(&ctx, editor);
+        dialogs::show(&ctx, editor, view);
     }
 
     pub fn render_view<'a>(
@@ -238,7 +267,15 @@ impl Shell {
         if !settled || editor.dialog.is_some() {
             self.drawer_grab_offset = None;
         }
-        let max_height = (workspace.height() - if music { 0. } else { 80. }).max(0.);
+        // Image tools, including project settings, are inside the central panel.
+        let reserved = if !music {
+            80.
+        } else if editor.active_tab().is_some_and(|tab| tab.is_image()) {
+            image_viewer::TOOLBAR_HEIGHT
+        } else {
+            0.
+        };
+        let max_height = (workspace.height() - reserved).max(0.);
         if progress == 0. || max_height == 0. {
             self.drawer.suspend_thumbnails();
             return None;
@@ -246,13 +283,9 @@ impl Shell {
         let min_height = if music { 368_f32 } else { theme::DRAWER_MIN }.min(max_height);
         let height = if music {
             self.drawer.suspend_thumbnails();
-            if self.music.expanded {
-                max_height
-            } else {
-                self.music
-                    .height
-                    .unwrap_or_else(|| (ctx.content_rect().height() * 0.68).clamp(448., 840.))
-            }
+            self.music
+                .height
+                .unwrap_or_else(|| (ctx.content_rect().height() * 0.68).clamp(448., 840.))
         } else {
             self.drawer_height
                 .unwrap_or(ctx.content_rect().height() * theme::DRAWER_RATIO)
@@ -312,7 +345,6 @@ impl Shell {
                 let next =
                     Some((workspace.bottom() - pointer.y + offset).clamp(min_height, max_height));
                 if music {
-                    self.music.expanded = false;
                     self.music.height = next;
                 } else {
                     self.drawer_height = next;

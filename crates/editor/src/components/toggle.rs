@@ -52,6 +52,18 @@ impl<'a> Toggle<'a> {
     }
 
     pub fn show(self, ui: &mut Ui, target: &'static str) -> bool {
+        let hint = self.hint;
+        self.show_with_tooltip(ui, target, |ui| {
+            ui.label(hint);
+        })
+    }
+
+    pub fn show_with_tooltip(
+        self,
+        ui: &mut Ui,
+        target: &'static str,
+        tooltip: impl FnOnce(&mut Ui),
+    ) -> bool {
         let size = match self.style {
             ToggleStyle::Shading => Vec2::new(29., 28.),
             ToggleStyle::Tool | ToggleStyle::Toolbar => Vec2::new(30., 29.),
@@ -134,6 +146,6 @@ impl<'a> Toggle<'a> {
         response.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, self.active, self.hint)
         });
-        response.on_hover_text(self.hint).clicked()
+        response.on_hover_ui(tooltip).clicked()
     }
 }

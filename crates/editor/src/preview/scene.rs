@@ -26,6 +26,7 @@ type ModelReference = (PathBuf, Option<String>);
 
 struct RenderNode {
     id: u64,
+    reference: bool,
     model: Mat4,
     mesh: MeshId,
 }
@@ -203,6 +204,7 @@ impl PreviewScene {
         self.legacy_lighting = doc.scene_lighting_with_poses(root, &poses);
         let mut errors = Vec::new();
         let mut models = HashMap::new();
+        let mut failed_models = HashSet::new();
         for node in &doc.nodes {
             let (model, visible) = poses[&node.id];
             if !visible {
@@ -223,20 +225,39 @@ impl PreviewScene {
                         self.model_paths.insert(resolved.clone());
                         return Ok(*mesh);
                     }
-                    let resolved = resolve_mesh(root, path, node.mesh_uid.as_deref())
-                        .map_err(|error| format!("{error:#}"))?;
+                    let resolved =
+                        resolve_mesh(root, path, node.mesh_uid.as_deref()).map_err(|error| {
+                            let mut name = path.to_string_lossy().replace('\\', "/");
+                            // Reopened scenes can contain a runtime placeholder.
+                            // Use the registry's last known name in the diagnostic.
+                            if name.starts_with(".astrae-engine/missing/")
+                                && let Ok(index) = astrae_assets::registry::index(root)
+                            {
+                                index.save_ref(&mut name, &mut node.mesh_uid.clone());
+                            }
+                            if error
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                            {
+                                format!("Файл не найден · {name}")
+                            } else {
+                                format!("{name} · {error:#}")
+                            }
+                        })?;
                     self.model_paths.insert(resolved.clone());
                     let mesh = self
                         .assets
                         .load_scene_mesh(&resolved)
-                        .map_err(|error| format!("{error:#}"))?;
+                        .map_err(|error| format!("{} · {error:#}", path.display()))?;
                     self.resolved_models.insert(reference, (resolved, mesh));
                     Ok(mesh)
                 });
             let mesh = match mesh {
                 Ok(mesh) => *mesh,
                 Err(error) => {
-                    errors.push(format!("{}: {error}", node.name));
+                    if failed_models.insert(path) {
+                        errors.push(error.clone());
+                    }
                     continue;
                 }
             };
@@ -268,6 +289,7 @@ impl PreviewScene {
             self.node_meshes.insert(node.id, mesh);
             self.nodes.push(RenderNode {
                 id: node.id,
+                reference: astrae_assets::files::is_image_reference(path),
                 model,
                 mesh,
             });
@@ -308,7 +330,7 @@ impl PreviewScene {
     }
 
     pub fn pick(&self, origin: Vec3, ray: Vec3) -> Option<u64> {
-        self.hit(origin, ray, f32::INFINITY).map(|(id, _)| id)
+        self.hit(origin, ray, f32::INFINITY, true).map(|(id, _)| id)
     }
 
     pub fn lights(&self) -> &[astrae_assets::lighting::WorldLight] {
@@ -322,12 +344,22 @@ impl PreviewScene {
     }
 
     pub fn surface_distance(&self, origin: Vec3, ray: Vec3, limit: f32) -> Option<f32> {
-        self.hit(origin, ray, limit).map(|(_, distance)| distance)
+        self.hit(origin, ray, limit, false)
+            .map(|(_, distance)| distance)
     }
 
-    fn hit(&self, origin: Vec3, ray: Vec3, mut best: f32) -> Option<(u64, f32)> {
+    fn hit(
+        &self,
+        origin: Vec3,
+        ray: Vec3,
+        mut best: f32,
+        include_references: bool,
+    ) -> Option<(u64, f32)> {
         let mut selected = None;
         for node in &self.nodes {
+            if node.reference && !include_references {
+                continue;
+            }
             let inverse = node.model.inverse();
             let start = inverse.transform_point3(origin);
             let dir = inverse.transform_vector3(ray);
@@ -535,6 +567,58 @@ mod tests {
         editor.activate(0);
         scene.sync_tab(editor.tab(), &root, false).unwrap();
         assert_eq!(scene.frame.objects.len(), 1);
+    }
+
+    #[test]
+    fn browser_missing_model_is_reported_once_and_clears_after_restoring() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let model = root.join("crate.glb");
+        let mut doc = Document::new("Room".into());
+        for id in 1..=27 {
+            doc.nodes.push(Node::new(
+                id,
+                format!("Crate {id}"),
+                Some("crate.glb".into()),
+            ));
+        }
+        let mut scene = PreviewScene::default();
+        scene.sync(&doc, &root, false).unwrap();
+        assert_eq!(scene.render_error(), Some("Файл не найден · crate.glb"));
+        assert!(scene.frame.objects.is_empty());
+
+        std::fs::write(&model, include_bytes!("../../../../assets/crate.glb")).unwrap();
+        scene.invalidate_files(&root, &BTreeSet::from([model]));
+        scene.sync(&doc, &root, false).unwrap();
+        assert_eq!(scene.render_error(), None);
+        assert_eq!(scene.frame.objects.len(), doc.nodes.len());
+    }
+
+    #[test]
+    fn browser_reopened_scene_shows_the_missing_filename_instead_of_a_uid() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let model = root.join("crate.glb");
+        std::fs::write(&model, include_bytes!("../../../../assets/crate.glb")).unwrap();
+        let mut scanner = astrae_assets::registry::Scanner::new(&root).unwrap();
+        scanner.run(None).unwrap();
+        let mut doc = Document::new("Room".into());
+        doc.nodes
+            .push(Node::new(1, "Crate".into(), Some("crate.glb".into())));
+        doc.bind_assets(&root).unwrap();
+        std::fs::remove_file(&model).unwrap();
+        scanner.run(None).unwrap();
+        doc.bind_assets(&root).unwrap();
+        assert!(
+            doc.nodes[0]
+                .mesh
+                .as_ref()
+                .unwrap()
+                .starts_with(".astrae-engine/missing")
+        );
+        let mut scene = PreviewScene::default();
+        scene.sync(&doc, &root, false).unwrap();
+        assert_eq!(scene.render_error(), Some("Файл не найден · crate.glb"));
     }
 
     #[test]

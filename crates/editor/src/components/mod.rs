@@ -3,6 +3,7 @@
 //! focus and painting behaviour.
 
 pub mod button;
+pub mod color;
 pub mod empty;
 pub mod fields;
 pub mod focus;
@@ -10,6 +11,7 @@ pub mod icon;
 pub mod input;
 pub mod menu;
 pub mod modal;
+pub mod number;
 pub mod panel;
 pub mod region;
 pub mod surface;

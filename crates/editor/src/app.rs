@@ -46,18 +46,19 @@ impl Workspace {
         scene: Option<PathBuf>,
     ) -> Result<Self> {
         let mut editor = Editor::for_project(project, player)?;
+        // Opening may have reconciled renamed scenes with their UUIDs.
+        let manifest = Manifest::read(&project.manifest_path)?;
         if let Some(scene) = scene {
             editor.open(scene)?;
-        } else if !editor.restore_tabs()
-            && let Some(scene) =
-                Manifest::read(&project.manifest_path)?.startup_scene(&project.asset_root)
+        } else if (!manifest.settings.restore_tabs || !editor.restore_tabs())
+            && let Some(scene) = manifest.startup_scene(&project.asset_root)
         {
             editor.open(scene)?;
         }
         Ok(Self {
             editor,
             shell: ui::Shell::default(),
-            view: View::default(),
+            view: View::for_project(manifest.settings.viewport),
         })
     }
 }
@@ -80,6 +81,7 @@ struct App {
     profile: Option<ProfileLog>,
     proxy: EventLoopProxy<Wake>,
     next_player_poll: Option<Instant>,
+    next_cache_check: Option<Instant>,
     mcp: bool,
     bridge: Option<crate::mcp::Bridge>,
     worker: Option<crate::mcp::worker::Config>,
@@ -305,6 +307,11 @@ impl ApplicationHandler<Wake> for App {
                 Mode::Manager(_) => events.exit(),
             },
             WindowEvent::Resized(size) => display.resize(size.width, size.height),
+            WindowEvent::Moved(_) => {
+                if let Mode::Workspace(workspace) = &mut self.mode {
+                    workspace.shell.window_moved();
+                }
+            }
             WindowEvent::Occluded(occluded) => {
                 display.repaint.set_occluded(occluded, Instant::now())
             }
@@ -416,6 +423,20 @@ impl ApplicationHandler<Wake> for App {
                 deadline = deadline.into_iter().chain(display.repaint.deadline()).min();
             }
         }
+        if let Some(next) = &mut self.next_cache_check {
+            if *next <= now {
+                *next = now + Duration::from_secs(15 * 60);
+                // Never walk the build cache on the UI thread or in a saved-project worker.
+                let _ = std::thread::Builder::new()
+                    .name("astrae-build-cache".into())
+                    .spawn(|| {
+                        if let Err(error) = astrae_build::maintain() {
+                            eprintln!("Astrae skipped build cache maintenance: {error}");
+                        }
+                    });
+            }
+            deadline = deadline.into_iter().chain([*next]).min();
+        }
         events.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
@@ -457,6 +478,7 @@ pub(super) fn run(
         profile: profile.map(ProfileLog::open).transpose()?,
         proxy: event_loop.create_proxy(),
         next_player_poll: None,
+        next_cache_check: worker.is_none().then(Instant::now),
         mcp,
         bridge: None,
         worker,

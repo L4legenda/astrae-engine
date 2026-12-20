@@ -1,0 +1,16 @@
+# Final binaries stay in Cargo's target directory. The scratch space belongs to
+# this checkout, even when QA uses a different --target-dir for the same build.
+include = ["compact.toml", { path = "local.toml", optional = true }]
+
+[build]
+build-dir = "{cargo-cache-home}/astrae/build-v1/{workspace-path-hash}"
+
+# Windows locks a running executable. Give the launcher a separate output
+# so `cargo astrae build --workspace` can update every ordinary binary.
+[profile.astrae-tool]
+inherits = "dev"
+debug = 0
+incremental = false
+
+[alias]
+astrae = ["run", "--quiet", "--locked", "--profile", "astrae-tool", "-p", "astrae-build", "--"]

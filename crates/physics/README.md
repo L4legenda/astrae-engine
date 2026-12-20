@@ -7,11 +7,11 @@
 Из корня репозитория на Windows или macOS запустите одну из команд.
 
 ```sh
-cargo run --release --locked -p astrae --example physics_lab
-cargo run --release --locked -p astrae --features nedo --example physics_lab -- --nedo
-cargo run --release --locked -p astrae --example physics_lab -- --capture physics.png --ticks 88
-cargo run --release --locked -p astrae --example physics_lab -- --sequence headless/physics --ticks 358
-cargo run --release --locked -p astrae --example physics_lab -- --bench --ticks 600
+cargo astrae run --release --locked -p astrae --example physics_lab
+cargo astrae run --release --locked -p astrae --features nedo --example physics_lab -- --nedo
+cargo astrae run --release --locked -p astrae --example physics_lab -- --capture physics.png --ticks 88
+cargo astrae run --release --locked -p astrae --example physics_lab -- --sequence headless/physics --ticks 358
+cargo astrae run --release --locked -p astrae --example physics_lab -- --bench --ticks 600
 ```
 
 В [демосцене](../app/examples/physics_lab/main.rs) мяч падает на ткань, персонаж в плаще шагает на месте, пресс сжимает упругий блок. **B** подбрасывает мяч, **W** переключает ветер, **пробел** ставит на паузу, **стрелки** вращают камеру и меняют расстояние, **R** сбрасывает сцену, **Esc** закрывает окно. `--sequence` пишет PNG через один тик, начиная с нулевого, для воспроизведения при 30 кадрах/с.
@@ -112,15 +112,15 @@ let mesh = garment.mesh().id();
 ## Проверки
 
 ```sh
-cargo test --locked -p astrae-physics --no-default-features
-cargo test --locked -p astrae-physics
-cargo test --locked --release -p astrae-physics --features nedo --test nedo -- --ignored --nocapture
+cargo astrae test --locked -p astrae-physics --no-default-features
+cargo astrae test --locked -p astrae-physics
+cargo astrae test --locked --release -p astrae-physics --features nedo --test nedo -- --ignored --nocapture
 ```
 
 Последняя команда требует Metal или Vulkan. Она сравнивает результат трёх итераций сети с эталоном, проверяет сброс после телепортации и затем рассчитывает 120 тиков ткани на движущихся креплениях. Чтобы воспроизвести эталон, запустите [nedo_reference.py](tests/nedo_reference.py) с путём к исходному файлу `2026-12-05.pt`. Только этому скрипту нужен NumPy.
 
-Отдельный [тест Clinic](../../games/clinic/src/character/garment_test.rs) запускает анимацию ходьбы, двигает капсулы ног и проверяет положение воротника и подола на протяжении 180 тиков. Ему нужны ресурсы соседнего проекта `Clinic-of-desires-astrae/assets`. Другой путь можно задать в переменной `CLINIC_ASSETS`.
+Отдельный [тест Clinic](../../games/clinic/src/character/garment_test.rs) запускает анимацию ходьбы, двигает капсулы ног и проверяет положение воротника и подола на протяжении 180 тиков. Ему нужны ресурсы соседнего проекта `Clinic-of-desires-astrae/assets`. Другой путь можно задать в переменной `CLINIC_ASSETS`. Сначала настройте общий каталог вывода по [инструкции Clinic](../../games/clinic/AGENTS.md).
 
 ```sh
-cargo test --locked --manifest-path games/clinic/Cargo.toml walking_character_drives_robe -- --nocapture
+cargo astrae test --locked --manifest-path games/clinic/Cargo.toml walking_character_drives_robe -- --nocapture
 ```

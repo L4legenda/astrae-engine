@@ -31,20 +31,26 @@ fn main() -> Result<()> {
                 }
                 _ => bail!("{USAGE}"),
             };
-            if let Some((assets, id)) = astrae_assets::project::scene_game(&scene, root.as_deref())?
+            let project = astrae_assets::project::scene_project(&scene, root.as_deref())?;
+            if let Some(project) = &project
+                && let Some(id) = &project.game
             {
-                let game = astrae_assets::project::game_player(&std::env::current_exe()?, &id)?;
+                let game = astrae_assets::project::game_player(&std::env::current_exe()?, id)?;
                 let status = std::process::Command::new(game)
                     .arg("--scene")
                     .arg(scene)
                     .arg("--asset-root")
-                    .arg(assets)
+                    .arg(&project.assets)
                     .status()?;
                 ensure!(status.success(), "Game {id} exited with {status}");
                 return Ok(());
             }
             let runtime = Input::Scene(scene).load_runtime(root.as_deref(), &mut assets)?;
-            window::run_runtime(runtime, &mut assets)
+            window::run_configured(
+                runtime,
+                &mut assets,
+                project.map(|p| p.window).unwrap_or_default(),
+            )
         }
         Some("--play") => {
             let path = PathBuf::from(args.next().ok_or_else(|| anyhow::anyhow!("{USAGE}"))?);

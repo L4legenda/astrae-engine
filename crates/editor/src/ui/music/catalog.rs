@@ -19,31 +19,17 @@ impl Music {
         let top = if r.height() < 345. { 42. } else { 52. };
         let y = (top - 30.) / 2.;
         let mut x = w - 40.;
-        if narrow {
+        if narrow && self.song().is_some() {
             if icon_button(
                 ui,
                 area(r, x, y, 30., 30.),
                 "music.hide_list",
-                Icon::Close,
+                Icon::Back,
                 "К треку · Esc",
             ) {
                 self.show_list = false;
             }
             x -= 36.;
-            if !self.busy()
-                && action(
-                    ui,
-                    area(r, x, y, 30., 30.),
-                    "music.create",
-                    Some(Icon::Plus),
-                    "Новый трек",
-                    true,
-                    true,
-                )
-            {
-                self.new_track();
-            }
-            x -= 35.;
         }
         if icon_button(
             ui,
@@ -88,7 +74,26 @@ impl Music {
             );
         }
         input.response.on_hover_text("Поиск по названию · Ctrl+F");
-        let list = area(r, 0., top + 42., w, r.height() - top - 42.);
+        let footer = if r.height() < 390. { 50. } else { 66. };
+        let bottom = r.bottom() - footer;
+        let create = Rect::from_center_size(
+            pos2(r.center().x, bottom + footer * 0.5),
+            vec2(w - 26., 34.),
+        );
+        p.hline(r.x_range(), bottom, Stroke::new(1.0_f32, theme::EDGE));
+        if action(
+            ui,
+            create,
+            "music.create",
+            Some(Icon::Plus),
+            "Новый трек",
+            true,
+            !self.busy(),
+        ) {
+            self.new_track();
+            return;
+        }
+        let list = r.with_min_y(search.bottom() + 11.).with_max_y(bottom);
         if !list.is_positive() {
             return;
         }
@@ -109,8 +114,11 @@ impl Music {
             } else {
                 "Ничего не найдено"
             };
-            p.text(
-                pos2(list.center().x, list.top() + 30.),
+            p.with_clip_rect(list).text(
+                pos2(
+                    list.center().x,
+                    list.top() + 30_f32.min(list.height() * 0.5),
+                ),
                 Align2::CENTER_CENTER,
                 msg,
                 FontId::proportional(13.),
@@ -122,6 +130,7 @@ impl Music {
         region.spacing_mut().item_spacing.y = 0.;
         let mut scroll = ScrollArea::vertical()
             .id_salt("library")
+            .min_scrolled_height(0.)
             .auto_shrink([false, false]);
         let h = if r.height() > 510. { 60. } else { 52. };
         if input.changed {

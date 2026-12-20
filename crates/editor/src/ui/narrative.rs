@@ -67,11 +67,7 @@ fn formatted(
     visible: usize,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob {
-        halign: match base.alignment {
-            TextAlign::Right => Align::RIGHT,
-            TextAlign::Center => Align::Center,
-            _ => Align::LEFT,
-        },
+        halign: text_align(base),
         justify: base.alignment == TextAlign::Justified,
         ..Default::default()
     };
@@ -82,12 +78,45 @@ fn formatted(
     job
 }
 
+fn text_align(format: &TextFormat) -> Align {
+    match format.alignment {
+        TextAlign::Right => Align::RIGHT,
+        TextAlign::Center => Align::Center,
+        _ => Align::LEFT,
+    }
+}
+
+// TextEdit expects every character in its current buffer to have a cursor
+// position. A newly pasted tag is decoded only after the edit is committed.
+fn edit_layout(
+    value: &str,
+    base: &TextFormat,
+    spans: &[text::TextSpan],
+    scale: f32,
+    width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        halign: text_align(base),
+        justify: base.alignment == TextAlign::Justified,
+        ..Default::default()
+    };
+    job.wrap.max_width = width;
+    for span in text::runs(value, base, spans) {
+        job.append(
+            &value[span.start..span.end],
+            0.,
+            run_format(&span.format, base, scale),
+        );
+    }
+    job
+}
+
 fn portrait(ui: &mut Ui, images: &mut Thumbnails, root: &Path, path: &str, size: f32) {
     let rect = ui
         .allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover())
         .0;
     ui.painter().rect_filled(rect, 8., WELL);
-    if let Some(tex) = images.image(ui.ctx(), root, Path::new(path), Kind::Image) {
+    if let Some(tex) = images.image(ui.ctx(), root, Path::new(path), Kind::Image, None) {
         let s = tex.size_vec2();
         egui::Image::new((tex.id(), s)).corner_radius(6.).paint_at(
             ui,
@@ -128,7 +157,7 @@ impl Assets<'_> {
         if let Some(path) = path
             && let Some(tex) = self
                 .images
-                .image(ui.ctx(), self.root, Path::new(path), Kind::Image)
+                .image(ui.ctx(), self.root, Path::new(path), Kind::Image, None)
         {
             let size = tex.size_vec2();
             let contained =
@@ -236,7 +265,7 @@ pub(crate) fn show(ui: &mut Ui, editor: &mut Editor) {
         }
         chrome::footer(ui, tab, canvas, ws.show_variables, assets.catalog);
         if let Some(session) = tab.text_edit.take() {
-            exit = long_text::show(ui.ctx(), tab, session);
+            exit = long_text::show(ui.ctx(), tab, session, &mut assets);
         } else if tab.preview.is_some() {
             preview_command = preview::show(ui, tab, &mut assets, &mut ws.tests);
         } else if !ws.show_variables {

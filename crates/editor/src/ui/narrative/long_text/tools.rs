@@ -15,10 +15,13 @@ pub(super) fn header(
     now: f64,
     find: &mut bool,
     shortcuts: bool,
+    kind: NodeKind,
+    speaker: &str,
 ) -> bool {
     let width = ui.available_width();
     let compact = width < 720.;
-    let clipboard = width >= 970.;
+    let expand =
+        ui.ctx().content_rect().width() >= 660. && ui.ctx().content_rect().height() >= 480.;
     let mut closed = false;
     if shortcuts {
         if key(ui, Modifiers::CTRL | Modifiers::SHIFT, Key::Z) || key(ui, Modifiers::CTRL, Key::Y) {
@@ -30,23 +33,51 @@ pub(super) fn header(
     ui.horizontal(|ui| {
         ui.set_height(32.);
         ui.spacing_mut().item_spacing.x = 4.;
-        let (label, _) =
-            ui.allocate_exact_size(vec2(if compact { 146. } else { 204. }, 32.), Sense::hover());
-        let text = if s.preview {
-            format!("Просмотр · #{}", s.node)
-        } else if compact {
-            format!("Текст · нода #{}", s.node)
-        } else {
-            format!("Редактор текста · #{}", s.node)
-        };
+        let heading = format!(
+            "{} #{}",
+            if kind == NodeKind::End {
+                "Завершение"
+            } else {
+                "Реплика"
+            },
+            s.node
+        );
+        let ink = if kind == NodeKind::End { BLUE } else { FOCUS };
+        let font = widgets::strong(if compact { 15. } else { 17. });
+        let title_width = ui
+            .painter()
+            .layout_no_wrap(heading.clone(), font.clone(), TEXT)
+            .size()
+            .x;
+        let (label, _) = ui.allocate_exact_size(vec2(title_width + 36., 32.), Sense::hover());
+        crate::components::icon::paint(
+            ui,
+            graph::symbol(kind),
+            ink,
+            label.left_center() + vec2(10., 0.),
+            18.,
+        );
         widgets::clipped_font(
             ui,
-            label,
-            &text,
-            widgets::strong(if compact { 15. } else { 17. }),
+            label.with_min_x(label.left() + 27.),
+            &heading,
+            font,
             TEXT,
         );
+        if s.dirty() {
+            ui.painter()
+                .circle_filled(label.right_center() - vec2(2., 0.), 2.5, FOCUS);
+        }
+        if !speaker.is_empty() && width >= 800. {
+            let w = (width - 736.)
+                .clamp(54., 176.)
+                .min(widgets::width(ui, speaker, 13.));
+            let (name, r) = ui.allocate_exact_size(vec2(w, 30.), Sense::hover());
+            widgets::clipped(ui, name, speaker, 13., MUTED);
+            r.on_hover_text(speaker);
+        }
         if !s.preview {
+            divider(ui);
             for (redo, symbol, hint) in [
                 (false, Icon::Undo, "Отменить · Ctrl+Z"),
                 (true, Icon::Redo, "Повторить · Ctrl+Shift+Z"),
@@ -63,13 +94,23 @@ pub(super) fn header(
                 }
             }
             if !compact {
-                divider(ui);
-                clipboard_tools(ui, s, now, true, clipboard);
+                clipboard_tools(ui, s, now, true, false);
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::icon_button(ui, Icon::Close, "Закрыть · Esc").clicked() {
                 closed = true;
+            }
+            if expand {
+                let (symbol, hint) = if s.expanded {
+                    (Icon::Minimize, "Обычный размер")
+                } else {
+                    (Icon::Maximize, "Развернуть редактор")
+                };
+                if widgets::icon_button(ui, symbol, hint).clicked() {
+                    s.expanded = !s.expanded;
+                    s.rewrite_fields = true;
+                }
             }
             divider(ui);
             let (symbol, title) = if s.preview {
@@ -107,14 +148,10 @@ pub(super) fn header(
                         .max_height((ui.ctx().content_rect().height() - 94.).max(80.))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing = vec2(3., 4.);
-                            if !clipboard {
-                                ui.horizontal_wrapped(|ui| {
-                                    clipboard_tools(ui, s, now, compact, true)
-                                });
-                                widgets::divider(ui);
-                            }
+                            ui.horizontal_wrapped(|ui| clipboard_tools(ui, s, now, compact, true));
+                            widgets::divider(ui);
                             let mut next = s.draft.clone();
-                            if width < 800. {
+                            if width < 820. {
                                 ui.horizontal(|ui| paragraph(ui, &mut next));
                                 ui.horizontal(|ui| {
                                     lists(ui, &mut next);
@@ -276,62 +313,69 @@ fn lists(ui: &mut Ui, next: &mut Draft) {
 
 fn spacing(ui: &mut Ui, next: &mut Draft) {
     let value = &mut next.format.line_height;
-    if tool(
+    let button = tool(
         ui,
         &format!("Интервал {}", value.to_string().replace('.', ",")),
         false,
         true,
     )
-    .on_hover_text("Межстрочный интервал")
-    .clicked()
-    {
-        *value = if *value < 1.4 {
-            1.5
-        } else if *value < 1.9 {
-            2.
-        } else {
-            1.2
-        };
-    }
+    .on_hover_text("Межстрочный интервал");
+    menu::popup(&button).show(|ui| {
+        for n in [1.0_f32, 1.2, 1.5, 1.75, 2., 2.5, 3.] {
+            if ui
+                .selectable_value(value, n, n.to_string().replace('.', ","))
+                .clicked()
+            {
+                ui.close();
+            }
+        }
+    });
 }
 
 pub(super) fn formatting(ui: &mut Ui, s: &mut Session, now: f64, shortcuts: bool) -> bool {
     let width = ui.available_width();
     let mut next = s.draft.clone();
     let selected = !next.selection.is_empty();
-    let style = next.selected_format();
+    let style = s.current_style();
     let mut group = None;
     let mut valid = true;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(3., 0.);
-        let down = tool(ui, "A−", false, selected)
-            .on_hover_text("Уменьшить размер шрифта")
-            .clicked();
         let id = ui.id().with("size");
-        if !ui.memory(|m| m.has_focus(id)) {
+        let focused = ui.memory(|m| m.has_focus(id));
+        let accept = focused && key(ui, Modifiers::NONE, Key::Enter);
+        if !focused {
             s.size_text = if selected && !next.all_selected(|f| f.font_size == style.font_size) {
                 "—".into()
             } else {
                 style.font_size.to_string()
             };
         }
-        let edit = input(ui, id, &mut s.size_text, "", 52., selected);
-        if selected && s.size_text != "—" {
+        let (_, rect) = ui.allocate_space(vec2(52., 30.));
+        let edit = widgets::field(ui, id, rect, &mut s.size_text, "", 1., false);
+        let edit = crate::components::number::draft(
+            ui,
+            rect,
+            edit,
+            &mut s.size_text,
+            crate::components::number::DraftNumber::Decimal {
+                range: 8.0..=72.,
+                mixed: Some(style.font_size),
+            },
+        );
+        if s.size_text != "—" {
             if let Ok(size @ 8.0..=72.0) = s.size_text.trim().replace(',', ".").parse::<f32>() {
                 if edit.changed() {
-                    next.paint(|f| f.font_size = size);
+                    s.style(&mut next, |f| f.font_size = size);
                     group = Some(Input::Size);
                 }
             } else {
                 valid = false;
             }
         }
-        let up = tool(ui, "A+", false, selected)
-            .on_hover_text("Увеличить размер шрифта")
-            .clicked();
-        if up || down {
-            let size = (style.font_size + if up { 1. } else { -1. }).clamp(8., 72.);
-            next.paint(|f| f.font_size = size);
+        if (accept && valid) || (!focused && edit.drag_stopped()) {
+            edit.surrender_focus();
+            s.rewrite_fields = true;
         }
         divider(ui);
         for (code, label, hint, flag) in [
@@ -340,26 +384,19 @@ pub(super) fn formatting(ui: &mut Ui, s: &mut Session, now: f64, shortcuts: bool
             (Some(Key::U), "U", "Подчёркивание · Ctrl+U", 2),
             (None, "S", "Зачёркивание", 3),
         ] {
-            let active = selected
-                && next.all_selected(|f| match flag {
-                    0 => f.bold,
-                    1 => f.italic,
-                    2 => f.underline,
-                    _ => f.strikethrough,
-                });
-            let (rect, r) = ui.allocate_exact_size(
-                Vec2::splat(30.),
-                if selected {
-                    Sense::click()
-                } else {
-                    Sense::hover()
-                },
-            );
-            let col = if selected {
-                widgets::selection(ui, &r, active, 1.)
-            } else {
-                theme::DISABLED_TEXT
+            let enabled = |f: &TextFormat| match flag {
+                0 => f.bold,
+                1 => f.italic,
+                2 => f.underline,
+                _ => f.strikethrough,
             };
+            let active = if selected {
+                next.all_selected(enabled)
+            } else {
+                enabled(&style)
+            };
+            let (rect, r) = ui.allocate_exact_size(Vec2::splat(30.), Sense::click());
+            let col = widgets::selection(ui, &r, active, 1.);
             let font = match flag {
                 0 => widgets::strong(16.),
                 1 => egui::FontId::new(16., egui::FontFamily::Name("NarrativeItalic".into())),
@@ -382,20 +419,15 @@ pub(super) fn formatting(ui: &mut Ui, s: &mut Session, now: f64, shortcuts: bool
             r.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::SelectableLabel,
-                    r.enabled() && selected,
+                    r.enabled(),
                     active,
                     hint,
                 )
             });
-            if r.on_hover_text(if selected {
-                hint
-            } else {
-                "Сначала выделите текст"
-            })
-            .clicked()
-                || selected && shortcuts && code.is_some_and(|k| key(ui, Modifiers::CTRL, k))
+            if r.on_hover_text(hint).clicked()
+                || shortcuts && code.is_some_and(|k| key(ui, Modifiers::CTRL, k))
             {
-                next.paint(|f| match flag {
+                s.style(&mut next, |f| match flag {
                     0 => f.bold = !active,
                     1 => f.italic = !active,
                     2 => f.underline = !active,
@@ -405,44 +437,39 @@ pub(super) fn formatting(ui: &mut Ui, s: &mut Session, now: f64, shortcuts: bool
         }
         let rgb = style.color.unwrap_or([TEXT.r(), TEXT.g(), TEXT.b()]);
         let title = format!("Цвет #{}", color::hex(rgb));
-        let caption = if width < 420. { "Цвет" } else { &title };
-        let (rect, r) = ui.allocate_exact_size(
-            vec2(widgets::width(ui, caption, 12.) + 20., 30.),
-            if selected {
-                Sense::click()
-            } else {
-                Sense::hover()
-            },
-        );
-        let ink = if selected {
-            widgets::plate(ui, &r, 6., false)
-        } else {
-            theme::DISABLED_TEXT
-        };
+        divider(ui);
+        let (rect, r) = ui.allocate_exact_size(vec2(86., 30.), Sense::click());
+        let ink = widgets::selection(ui, &r, s.color.is_some(), 1.);
         widgets::label(
             ui,
-            rect.left_center() + vec2(9., 0.),
+            rect.left_center() + vec2(30., 0.),
             Align2::LEFT_CENTER,
-            caption,
-            12.,
+            "Цвет",
+            13.,
             ink,
         );
         ui.painter().rect(
-            Rect::from_center_size(rect.right_center() - vec2(16., 0.), Vec2::splat(15.)),
+            Rect::from_center_size(rect.left_center() + vec2(15., 0.), Vec2::splat(15.)),
             4.,
             Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-            Stroke::new(1.0_f32, EDGE),
+            Stroke::new(1.0_f32, widgets::accent(TEXT, 0.26)),
             StrokeKind::Inside,
         );
-        r.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled() && selected, &title)
-        });
-        if r.on_hover_text(if selected {
-            "Выбрать цвет выделенного текста"
+        crate::components::icon::paint(
+            ui,
+            Icon::Down,
+            ink,
+            rect.right_center() - vec2(12., 0.),
+            14.,
+        );
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, r.enabled(), &title));
+        let hint = if selected {
+            "Цвет выделенного текста"
         } else {
-            "Сначала выделите текст"
-        })
-        .clicked()
+            "Цвет вводимого текста"
+        };
+        if r.on_hover_text(format!("{hint} · #{}", color::hex(rgb)))
+            .clicked()
         {
             s.color = Some(rgb);
         }
@@ -452,15 +479,6 @@ pub(super) fn formatting(ui: &mut Ui, s: &mut Session, now: f64, shortcuts: bool
             divider(ui);
             lists(ui, &mut next);
             spacing(ui, &mut next);
-        }
-        if width >= 990. && !selected {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new("Выделите текст для оформления")
-                        .size(12.)
-                        .color(MUTED),
-                );
-            });
         }
     });
     if !next.same_content(&s.draft) {

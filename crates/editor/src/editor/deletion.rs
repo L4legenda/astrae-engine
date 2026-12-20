@@ -19,7 +19,66 @@ use crate::files::{
 };
 use crate::project_manifest::{CatalogItem, Manifest};
 
-use super::Editor;
+use super::{Dialog, Editor};
+use crate::files::{operations, pair};
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct DeleteCheck {
+    pub path: PathBuf,
+    pub references: std::collections::BTreeMap<String, bool>,
+    pub edits: Option<blake3::Hash>,
+    digest: blake3::Hash,
+}
+
+impl DeleteCheck {
+    fn inspect(editor: &Editor, path: &Path) -> Result<Self> {
+        let root = &editor.root;
+        let source = astrae_assets::authoring::resolve_asset(root, path)?;
+        ensure!(
+            source.is_file() && !pair::sidecar(path),
+            "Выберите файл ресурса"
+        );
+        let (digest, edits) = match pair::read(&source)? {
+            Some((game, edit)) => (blake3::hash(&game), Some(blake3::hash(&edit))),
+            None => (
+                blake3::Hasher::new()
+                    .update_reader(std::fs::File::open(source)?)?
+                    .finalize(),
+                None,
+            ),
+        };
+        let index = registry::index(root)?;
+        // Saved paths come from directory entries, tabs may use portable '/' paths.
+        let label = |p: &Path| {
+            astrae_assets::files::portable_asset_path(p).unwrap_or_else(|| p.display().to_string())
+        };
+        let mut references: std::collections::BTreeMap<_, _> = operations::references(root, path)?
+            .into_iter()
+            .map(|p| (label(&p), false))
+            .collect();
+        for tab in &editor.tabs {
+            if operations::document_references(&tab.document, &index, root, path) {
+                references.insert(
+                    tab.source_path().map(label).unwrap_or_else(|| {
+                        format!("{} · без сохранения #{}", tab.document.name, tab.id + 1)
+                    }),
+                    true,
+                );
+            }
+        }
+        for tab in &editor.stories.tabs {
+            if tab.content.clone().remap(path, path) {
+                references.insert(label(&tab.path), true);
+            }
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            references,
+            edits,
+            digest,
+        })
+    }
+}
 
 pub(crate) const DELETE_DURATION: f32 = 0.88;
 pub(crate) const DELETE_MARGIN: f32 = 56.0;
@@ -28,7 +87,32 @@ pub(crate) const BLOCKED_DURATION: f32 = 2.6;
 pub(crate) struct DeletedFile {
     pub id: String,
     pub file: TrashedFile,
+    uid: Option<String>,
     pub snapshot: Arc<ColorImage>,
+}
+
+fn index_trash_change(
+    scanner: &mut registry::Scanner,
+    root: &Path,
+    path: &Path,
+    restore_uid: Option<&str>,
+) -> Result<Changes> {
+    let mut scope = BTreeSet::from([path.to_owned()]);
+    if astrae_assets::files::is_glb(path) {
+        scope.insert(path.with_extension("editdata"));
+    }
+    let mut changes = scanner.run(Some(&scope))?;
+    // A byte-identical duplicate can prevent digest-based recovery. Restoring
+    // from this session's trash gives us the exact previous identity.
+    if let (Some(uid), Some(name)) = (restore_uid, astrae_assets::files::portable_asset_path(path))
+        && registry::index(root)?.missing().any(|(id, _)| id == uid)
+    {
+        let linked = scanner.relink(uid, &name)?;
+        changes.moves.extend(linked.moves);
+        changes.companions.extend(linked.companions);
+        changes.refresh = true;
+    }
+    Ok(changes)
 }
 
 pub(crate) enum PendingStage {
@@ -43,6 +127,7 @@ pub(crate) enum PendingStage {
 }
 
 pub(crate) struct PendingDelete {
+    check: DeleteCheck,
     pub id: u64,
     pub path: PathBuf,
     pub stage: PendingStage,
@@ -246,8 +331,13 @@ impl Editor {
         let id = uuid::Uuid::new_v4().to_string();
         let snapshot = snapshot
             .unwrap_or_else(|| Arc::new(ColorImage::filled([2, 2], Color32::from_rgb(24, 24, 29))));
+        let uid = registry::index(&self.root).ok().and_then(|index| {
+            let name = astrae_assets::files::portable_asset_path(&file.original)?;
+            index.uid(&name).map(str::to_owned)
+        });
         self.deletion.history.push(DeletedFile {
             id: id.clone(),
+            uid,
             file,
             snapshot,
         });
@@ -263,6 +353,17 @@ impl Editor {
             )
         })?;
         Ok(self.deletion.history.pop().unwrap())
+    }
+
+    pub(crate) fn refresh_restored(&mut self, restored: &DeletedFile) {
+        let changes = index_trash_change(
+            &mut self.scanner.lock().unwrap(),
+            &self.root,
+            &restored.file.original,
+            restored.uid.as_deref(),
+        );
+        let scan = changes.map(|changes| self.apply_external_moves(&changes));
+        self.refresh_status("Файл восстановлен", scan, None);
     }
 
     pub fn is_file_open(&self, path: &Path) -> bool {
@@ -313,10 +414,26 @@ impl Editor {
             metadata.is_file() && !metadata.file_type().is_symlink(),
             "Удалять можно только обычные файлы внутри ассетов"
         );
+        let check = DeleteCheck::inspect(self, path)?;
+        if !check.references.is_empty() {
+            self.dialog = Some(Dialog::DeleteFile(Box::new(check), true));
+            return Ok(());
+        }
+        self.confirm_delete(check)
+    }
+
+    pub(crate) fn confirm_delete(&mut self, check: DeleteCheck) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
+        ensure!(!self.deletion.is_busy(), "Дождитесь завершения операции");
+        ensure!(
+            !self.is_file_open(&check.path),
+            "Сначала закройте вкладку файла"
+        );
         let id = self.deletion.next_id();
         self.deletion.pending = Some(PendingDelete {
             id,
-            path: path.to_owned(),
+            path: check.path.clone(),
+            check,
             stage: PendingStage::Waiting { frames: 2 },
             rect: None,
         });
@@ -356,7 +473,7 @@ impl Editor {
             }
             let message = format!("Удалён файл · {} · Ctrl+Z — восстановить", path.display());
             let lock = transfer::Lock::idle(&self.root);
-            self.refresh_trash_change(path, None, message, lock, wake);
+            self.refresh_trash_change(path, None, None, message, lock, wake);
         }
         let blocked_done = self
             .deletion
@@ -395,34 +512,17 @@ impl Editor {
             return;
         }
         let path = pending.path.clone();
+        let approved = pending.check.clone();
         let snapshot = Arc::new(
             image.unwrap_or_else(|| ColorImage::filled([2, 2], Color32::from_rgb(24, 24, 29))),
         );
         let removed = (|| -> Result<TrashedFile> {
             let _lock = transfer::Lock::idle(&self.root)?;
             anyhow::ensure!(!self.is_file_open(&path), "Сначала закройте вкладку файла");
-            if astrae_assets::files::is_narrative(&path) || astrae_assets::files::is_image(&path) {
-                anyhow::ensure!(
-                    !self
-                        .stories
-                        .tabs
-                        .iter()
-                        .any(|t| t.content.clone().remap(&path, &path)),
-                    "Документ используется в открытой вкладке"
-                );
-                for file in self.browser.entries.iter().filter(|entry| {
-                    !entry.directory
-                        && entry.path != path
-                        && astrae_assets::files::is_narrative(&entry.path)
-                }) {
-                    let mut content = astrae_dialogue::Content::read(&self.root, &file.path)
-                        .map_err(anyhow::Error::msg)?;
-                    anyhow::ensure!(
-                        !content.remap(&path, &path),
-                        "Ресурс используется в {}",
-                        file.path.display()
-                    );
-                }
+            let current = DeleteCheck::inspect(self, &path)?;
+            if current != approved {
+                self.dialog = Some(Dialog::DeleteFile(Box::new(current), true));
+                anyhow::bail!("Файл или список ссылок изменился. Проверьте ещё раз");
             }
             Ok(trash::remove(&self.root, &path)?)
         })();
@@ -458,7 +558,7 @@ impl Editor {
         // Restoring may interrupt an in-flight deletion animation. The file,
         // when it was already moved to trash, is the latest history entry.
         let lock = transfer::Lock::idle(&self.root)?;
-        self.restore_trash_entry()?;
+        let restored = self.restore_trash_entry()?;
         self.deletion.pending = None;
         self.deletion.restoring = None;
         let message = format!("Восстановлен файл · {}", original.display());
@@ -467,12 +567,19 @@ impl Editor {
             .join(&original)
             .metadata()
             .map_or(0, |meta| meta.len());
-        self.refresh_trash_change(original.clone(), Some(bytes), message, Ok(lock), wake);
+        self.refresh_trash_change(
+            original.clone(),
+            Some(bytes),
+            restored.uid,
+            message,
+            Ok(lock),
+            wake,
+        );
         let parent = original.parent().unwrap_or(Path::new("")).to_owned();
         if self.browser.folder != parent {
             self.browser.enter(parent);
         }
-        self.browser.selected = Some(original.clone());
+        self.browser.focus_file(original.clone());
         let id = self.deletion.next_id();
         self.deletion.restoring = Some(RestoreAnimation {
             path: original,
@@ -488,23 +595,34 @@ impl Editor {
         &mut self,
         path: PathBuf,
         bytes: Option<u64>,
+        restore_uid: Option<String>,
         message: String,
         lock: Result<transfer::Lock>,
         wake: &EguiContext,
     ) {
         self.browser.update_file(path.clone(), bytes);
+        if astrae_assets::files::is_glb(&path) {
+            let side = path.with_extension("editdata");
+            let size = self.root.join(&side).metadata().ok().map(|m| m.len());
+            self.browser.update_file(side, size);
+        }
         self.status.clone_from(&message);
         let (finished, result) = mpsc::channel();
         let scanner = self.scanner.clone();
         let root = self.root.clone();
         let manifest_path = self.manifest_path.clone();
         let entries = self.browser.entries.clone();
-        let scope = BTreeSet::from([path.clone()]);
+        let changed_path = path.clone();
         let wake = wake.clone();
         std::thread::spawn(move || {
             let update = match lock {
                 Ok(_lock) => {
-                    let scan = scanner.lock().unwrap().run(Some(&scope));
+                    let scan = index_trash_change(
+                        &mut scanner.lock().unwrap(),
+                        &root,
+                        &changed_path,
+                        restore_uid.as_deref(),
+                    );
                     let manifest = (|| {
                         let index = scan.is_ok().then(|| registry::index(&root)).transpose()?;
                         let manifest = Manifest::sync(
@@ -556,6 +674,7 @@ impl Editor {
         let update = self.deletion.index_update.take().unwrap();
         self.changed_files.insert(self.root.join(&update.path));
         let scan = result.scan.map(|changes| {
+            self.apply_external_moves(&changes);
             self.changed_files
                 .extend(changes.modified.iter().map(|path| self.root.join(path)));
             for (old, new) in changes.moves {
@@ -563,6 +682,7 @@ impl Editor {
                     .extend([self.root.join(old), self.root.join(new)]);
             }
         });
+        self.browser.update_missing(&self.root);
         let manifest = result.manifest.map(|project| {
             if let Some((title, catalog)) = project
                 && self.browser.revision == update.revision
@@ -597,8 +717,10 @@ impl Drop for Editor {
         if let Some(update) = self.deletion.index_update.take() {
             let _ = update.result.recv();
         }
-        if let Err(error) = trash::empty(&self.root) {
-            eprintln!("Не удалось очистить корзину при выходе: {error}");
+        for entry in &self.deletion.history {
+            if let Err(error) = trash::discard(&self.root, &entry.file) {
+                eprintln!("Не удалось очистить запись корзины при выходе: {error}");
+            }
         }
     }
 }

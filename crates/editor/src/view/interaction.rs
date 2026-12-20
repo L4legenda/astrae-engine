@@ -58,7 +58,7 @@ impl View {
         if !enabled || pointer.escape {
             self.cancel_gesture(editor);
         }
-        if pointer.escape && !model {
+        if pointer.escape && !model && editor.dialog.is_none() {
             self.stop_pilot(editor);
         }
         if let Some(pilot) = &mut self.pilot
@@ -145,8 +145,13 @@ impl View {
         {
             self.navigation = Navigation::start(&pointer, model);
         }
+        if model && can_start && ui.input(|i| i.key_pressed(egui::Key::F)) {
+            self.reset_model_camera();
+        }
         let mut camera = self.camera();
-        let can_zoom = self.navigation.is_some() && inside && pointer.right_press.is_none();
+        let can_zoom = (self.navigation.is_some() || (model && can_start))
+            && inside
+            && pointer.right_press.is_none();
         if (can_start && pointer.pressed[0])
             || self.navigation.is_some()
             || (can_zoom && pointer.wheel != 0.)
@@ -188,21 +193,38 @@ impl View {
             painter.image(texture, self.rect, uv(), Color32::WHITE);
         }
         editor.tab().free_view = Some(self.free);
+        if let Some(error) = preview.scene.render_error() {
+            let mut visible = self.rect;
+            visible.max.y = visible.bottom().min(panel_bottom);
+            if visible.height() >= 30. && visible.width() >= 40. {
+                let mut lines = error.lines();
+                let first = lines.next().unwrap_or(error);
+                let summary = match lines.count() {
+                    0 => first.to_owned(),
+                    n => format!("{first} · ещё {n}"),
+                };
+                let bounds = Rect::from_min_max(
+                    visible.left_bottom() + egui::vec2(12., -26.),
+                    visible.right_bottom() - egui::vec2(12., 6.),
+                );
+                let message = egui::RichText::new(summary)
+                    .size(12.)
+                    .color(theme::ERROR)
+                    .background_color(theme::CHROME);
+                ui.place(
+                    bounds,
+                    egui::Label::new(message).truncate().selectable(false),
+                )
+                .on_hover_text(error);
+            }
+        }
         if model {
             return;
         }
 
         let rect = self.rect;
         if !self.piloting() {
-            self.place_asset(
-                ui,
-                editor,
-                preview.scene,
-                &pointer,
-                inside && !resizing,
-                camera,
-                preview.placement,
-            );
+            self.place_asset(ui, editor, &preview, &pointer, inside && !resizing, camera);
             let make_gizmo = |tab: &crate::editor::Tab| {
                 Gizmo::new(
                     tab,
@@ -237,7 +259,8 @@ impl View {
                 hot = Some(drag.handle);
                 if let Some(pos) = pointer.pos {
                     let tab = editor.tab();
-                    let (nodes, camera) = drag.apply(&mut tab.document, pos, self.snap);
+                    let (nodes, camera) =
+                        drag.apply(&mut tab.document, pos, self.snap.then_some(self.steps));
                     if nodes {
                         tab.mark_scene_changed();
                     } else if camera {
@@ -398,15 +421,6 @@ impl View {
                 .inner
         {
             self.toggle_pilot_next_frame = true;
-        }
-        if let Some(error) = preview.scene.render_error() {
-            painter.text(
-                rect.left_bottom() + egui::vec2(12., -12.),
-                egui::Align2::LEFT_BOTTOM,
-                error,
-                egui::FontId::proportional(12.),
-                theme::ERROR,
-            );
         }
     }
 

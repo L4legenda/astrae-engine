@@ -104,6 +104,16 @@ impl Canvas {
     fn type_text(&mut self, text: &str) {
         self.frame(vec![Event::Text(text.into())]);
     }
+    fn scroll_number(&mut self, text: &str, steps: f32) {
+        let pos = label(&self.settle(), text);
+        self.frame(vec![Event::PointerMoved(pos)]);
+        self.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0., steps),
+            phase: egui::TouchPhase::Move,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
     fn line_mut(&mut self) -> &mut astrae_dialogue::DialogueNode {
         let Content::Dialogue(doc) = &mut self.editor.stories.current_mut().unwrap().content else {
             unreachable!()
@@ -416,6 +426,181 @@ fn preview_shortcuts_keep_original_choice_numbers_and_reveal_the_source() {
     assert!(tab.preview.is_none());
     assert_eq!(tab.selected, 3);
     assert_eq!(tab.content, before);
+}
+
+#[test]
+fn formatted_line_uses_visible_offsets_in_card_and_editor() {
+    let mut ui = Canvas::new();
+    let raw = "Наш [b]позывной[/b] — [color=#efbe7d]завтра[/color].";
+    let plain = "Наш позывной — завтра.";
+    ui.line_mut().text = raw.into();
+    let stored = ui.line().clone();
+    let check = |out: &FullOutput| {
+        let mut found = false;
+        for item in &out.shapes {
+            let Shape::Text(t) = &item.shape else {
+                continue;
+            };
+            assert!(!t.galley.text().contains("[color="));
+            if t.galley.text() == plain {
+                found = true;
+                let sections = &t.galley.job.sections;
+                assert!(
+                    sections
+                        .iter()
+                        .any(|s| &plain[s.byte_range.clone()] == "завтра"
+                            && s.format.color == egui::Color32::from_rgb(239, 190, 125))
+                );
+                assert!(
+                    sections
+                        .iter()
+                        .any(|s| &plain[s.byte_range.clone()] == "позывной"
+                            && s.format.font_id.family
+                                == egui::FontFamily::Name("NarrativeBold".into()))
+                );
+            }
+        }
+        assert!(found);
+    };
+    let card = ui.settle();
+    check(&card);
+    ui.click("Редактор");
+    check(&ui.settle());
+    let session = ui
+        .editor
+        .stories
+        .current()
+        .unwrap()
+        .text_edit
+        .as_ref()
+        .unwrap();
+    assert_eq!(session.draft.text, plain);
+    assert!(!session.dirty());
+    ui.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(ui.line(), &stored);
+    let card = ui.settle();
+    ui.click_at(label(&card, plain));
+    ui.key(Key::End, Modifiers::CTRL);
+    ui.type_text(" Точно.");
+    assert_eq!(ui.line().text, format!("{plain} Точно."));
+    assert!(
+        ui.line()
+            .text_spans
+            .iter()
+            .any(|s| &ui.line().text[s.start..s.end] == "завтра"
+                && s.format.color == Some([239, 190, 125]))
+    );
+}
+
+#[test]
+fn wheel_and_drag_adjust_font_size_without_moving_the_graph() {
+    let mut ui = Canvas::new();
+    ui.line_mut().text = "Астра".into();
+    ui.click("Редактор");
+    ui.click("Выделить всё");
+    let zoom = ui.editor.stories.current().unwrap().zoom;
+    let at = label(&ui.settle(), "17");
+    ui.frame(vec![Event::PointerMoved(at)]);
+    let scroll = |y| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0., y),
+        phase: egui::TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    ui.frame(vec![scroll(1.)]);
+    label(&ui.settle(), "18");
+    ui.frame(vec![scroll(-2.)]);
+    label(&ui.settle(), "16");
+    ui.pointer(at, true);
+    ui.frame(vec![Event::PointerMoved(at + vec2(60., 0.))]);
+    label(&ui.settle(), "26");
+    let left = at - vec2(12., 0.);
+    ui.frame(vec![Event::PointerMoved(left)]);
+    ui.pointer(left, false);
+    label(&ui.settle(), "14");
+    ui.key(Key::Enter, Modifiers::CTRL);
+    assert_eq!(ui.line().text_spans[0].format.font_size, 14.);
+    assert_eq!(ui.editor.stories.current().unwrap().zoom, zoom);
+}
+
+#[test]
+fn font_size_field_replaces_the_value_and_returns_focus_to_the_line() {
+    let mut ui = Canvas::new();
+    ui.line_mut().text = "Астра".into();
+    ui.click("Редактор");
+    ui.click("Выделить всё");
+    ui.click("17");
+    ui.type_text("24");
+    ui.key(Key::Enter, Modifiers::NONE);
+    ui.key(Key::End, Modifiers::CTRL);
+    ui.click("24");
+    ui.type_text("18");
+    ui.key(Key::Enter, Modifiers::NONE);
+    ui.type_text("!");
+    ui.key(Key::Enter, Modifiers::CTRL);
+    let line = ui.line();
+    assert_eq!(line.text, "Астра!");
+    assert_eq!(line.text_spans[0].format.font_size, 24.);
+    assert_eq!(line.text_spans[1].format.font_size, 18.);
+}
+
+#[test]
+fn formatting_the_caret_only_styles_new_typing() {
+    let mut ui = Canvas::new();
+    ui.line_mut().text = "Позывной ".into();
+    ui.click("Редактор");
+    ui.settle();
+    ui.key(Key::B, Modifiers::CTRL);
+    ui.type_text("Астра");
+    ui.key(Key::B, Modifiers::CTRL);
+    ui.type_text("!");
+    ui.key(Key::Enter, Modifiers::CTRL);
+    let n = ui.line();
+    assert_eq!(n.text, "Позывной Астра!");
+    assert_eq!(n.text_spans.len(), 1);
+    let bold = &n.text_spans[0];
+    assert_eq!(&n.text[bold.start..bold.end], "Астра");
+    assert!(bold.format.bold);
+}
+
+#[test]
+fn search_highlights_across_styles_and_paste_restores_the_visible_caret() {
+    let mut ui = Canvas::new();
+    ui.line_mut().text = "Сиг[b]нал[/b]. Сигнал.".into();
+    ui.click("Редактор");
+    ui.settle();
+    ui.key(Key::F, Modifiers::CTRL);
+    ui.type_text("сигнал");
+    let frame = ui.settle();
+    let value = "Сигнал. Сигнал.";
+    let styled = frame
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(t) if t.galley.text() == value => Some(&t.galley.job.sections),
+            _ => None,
+        })
+        .unwrap();
+    let hits: String = styled
+        .iter()
+        .filter(|s| s.format.background != egui::Color32::TRANSPARENT)
+        .map(|s| &value[s.byte_range.clone()])
+        .collect();
+    assert_eq!(hits, "СигналСигнал");
+    ui.key(Key::Escape, Modifiers::NONE);
+    ui.key(Key::End, Modifiers::CTRL);
+    ui.frame(vec![Event::Paste(" [color=#efbe7d]Астра[/color]".into())]);
+    ui.settle();
+    ui.type_text("!");
+    ui.key(Key::Enter, Modifiers::CTRL);
+    let node = ui.line();
+    assert_eq!(node.text, "Сигнал. Сигнал. Астра!");
+    assert_eq!(node.text_spans[1].format.color, Some([239, 190, 125]));
+    assert_eq!(
+        &node.text[node.text_spans[0].start..node.text_spans[0].end],
+        "нал"
+    );
 }
 
 #[test]
@@ -782,7 +967,9 @@ fn compact_rules_keep_apply_visible_and_reject_invalid_numbers() {
     ui.editor.stories.current_mut().unwrap().popup = Some(Popup::Condition(1, None));
     ui.click("Хотя бы одно");
     ui.click("Да");
-    ui.click("17");
+    ui.scroll_number("17", -1.);
+    assert_eq!(ui.line(), &before);
+    ui.click("16");
     ui.key(Key::A, Modifiers::CTRL);
     ui.type_text("-");
     label(&ui.settle(), "Введите целое число.");
@@ -1020,13 +1207,28 @@ fn line_portrait_is_local_and_preserves_character_metadata() {
 }
 
 #[test]
+fn channel_wheel_updates_the_hex_preview_before_applying() {
+    let mut ui = Canvas::new();
+    let before = ui.line().clone();
+    ui.click("Редактор");
+    ui.click("Выделить всё");
+    ui.click("Цвет");
+    ui.scroll_number("241", -2.);
+    label(&ui.settle(), "EFEEE6");
+    assert_eq!(ui.line(), &before);
+    ui.click("ОК");
+    ui.key(Key::Enter, Modifiers::CTRL);
+    assert_eq!(ui.line().text_spans[0].format.color, Some([239, 238, 230]));
+}
+
+#[test]
 fn text_styles_and_color_are_cancellable_and_commit_as_one_edit() {
     let mut ui = Canvas::new();
     let before = ui.line().clone();
     ui.click("Редактор");
     ui.click("Выделить всё");
     ui.click("B");
-    ui.click("Цвет #F1EEE6");
+    ui.click("Цвет");
     let dlg = ui.settle();
     label(&dlg, "Цвет выделенного текста");
     ui.key(Key::Escape, Modifiers::NONE);
@@ -1041,7 +1243,7 @@ fn text_styles_and_color_are_cancellable_and_commit_as_one_edit() {
     assert!(session.color.is_none());
     assert_eq!(session.draft.selected_format().color, None);
     assert_eq!(&before, ui.line());
-    ui.click("Цвет #F1EEE6");
+    ui.click("Цвет");
     ui.click("F1EEE6");
     ui.key(Key::A, Modifiers::CTRL);
     ui.frame(vec![Event::Text("#7FB7FF".into())]);
@@ -1219,7 +1421,9 @@ fn preview_test_values_remain_local_and_reset_together() {
     ui.editor.preview_story().unwrap();
     ui.click("+ Тестовые значения");
     ui.click("Да");
-    ui.click("17");
+    ui.scroll_number("17", 2.);
+    assert_eq!(ui.editor.stories.tests.get(&2), Some(&Value::Number(19)));
+    ui.click("19");
     ui.key(Key::A, Modifiers::CTRL);
     ui.frame(vec![Event::Text("-3".into())]);
     let sheet = ui.settle();

@@ -85,7 +85,7 @@ pub(super) fn title_bar(
                                 tab,
                                 editor.stories.active.is_none() && editor.active == i,
                             );
-                            if let Some(command) = scene_menu(&open, !tab.is_model) {
+                            if let Some(command) = scene_menu(&open, !tab.is_preview()) {
                                 action = Some((i, command));
                             }
                             if open.clicked() {
@@ -187,7 +187,13 @@ pub(crate) fn scene_tab(ui: &mut Ui, tab: &Tab, active: bool) -> (egui::Response
         ui,
         tab.id,
         &tab.document.name,
-        if tab.is_model { Icon::Box } else { Icon::Layer },
+        if tab.is_model {
+            Icon::Box
+        } else if tab.is_image() {
+            Icon::Picture
+        } else {
+            Icon::Layer
+        },
         tab.dirty_for_display(),
         active,
     )

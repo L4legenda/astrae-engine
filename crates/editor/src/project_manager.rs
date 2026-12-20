@@ -17,6 +17,14 @@ use projects::{Recents, Sort};
 
 pub use projects::{Project, Store};
 
+pub(crate) fn reveal_asset(root: &Path, relative: &Path) -> Result<()> {
+    if relative.as_os_str().is_empty() {
+        return native::reveal(root);
+    }
+    let path = astrae_assets::authoring::resolve_asset(root, relative)?;
+    native::reveal(&path)
+}
+
 pub enum Action {
     CreateForm,
     OpenForm,

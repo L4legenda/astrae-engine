@@ -36,6 +36,8 @@ pub(super) fn shortcuts(
         editor.browser.visible = !editor.browser.visible;
     }
     if editor.browser.visible
+        && !ctx.text_edit_focused()
+        && !egui::Popup::is_any_open(ctx)
         && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::N))
     {
         view.cancel_gesture(editor);
@@ -117,35 +119,18 @@ pub(super) fn shortcuts(
     if ctx.text_edit_focused() {
         return;
     }
-    if editor.browser.visible && editor.browser.hovered_inside {
-        if mods.ctrl && !mods.shift && editor.can_restore_deleted_file() && ctrl(Key::Z) {
-            let result = editor.restore_last_deleted_file(ctx);
-            editor.report(result);
-            return;
-        }
-        if let Some(path) = editor
-            .browser
-            .hovered
-            .clone()
-            .or_else(|| editor.browser.selected.clone())
-            && editor
-                .browser
-                .entries
-                .iter()
-                .any(|entry| entry.path == path && !entry.directory)
-            && clicked(Key::Delete)
-        {
-            let result = editor.request_delete_file(&path);
-            editor.report(result);
-            return;
-        }
-    }
     if editor.active_tab().is_some() && ctrl(Key::W) {
         view.finish_editing(editor);
         editor.ask_close(editor.active);
         return;
     }
-    if !has_scene {
+    // Drawer hotkeys run after layout, when the actual row under this
+    // frame's pointer is known. Never apply them to a selected scene node.
+    if !has_scene
+        || editor.browser.under_pointer(ctx)
+        || (editor.browser.visible
+            && (editor.browser.bounds == egui::Rect::NOTHING || ctx.pointer_hover_pos().is_none()))
+    {
         return;
     }
     if mods.ctrl

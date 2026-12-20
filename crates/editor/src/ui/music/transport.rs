@@ -1,5 +1,5 @@
 use super::{Music, timeline, widgets::*};
-use crate::theme::{self, CHROME, DISABLED_TEXT, EDGE, FOCUS, HOVER, MUTED, TEXT, WELL};
+use crate::theme::{self, DISABLED_TEXT, EDGE, FOCUS, HOVER, MUTED, TEXT, WELL};
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Ui, Vec2, pos2, vec2};
 
 enum Control {
@@ -168,10 +168,8 @@ impl Music {
 
     pub fn transport(&mut self, ui: &mut Ui, r: Rect) {
         let p = ui.painter_at(r);
-        p.rect_filled(r, 0., CHROME);
-        p.hline(r.x_range(), r.top(), Stroke::new(1.0_f32, EDGE));
-        let compact = r.width() < 630.;
-        let tiny = r.width() < 420.;
+        let compact = r.width() < 550.;
+        let tiny = r.width() < 345.;
         let mid = r.center().y;
         let center = |x: f32| Pos2::new(r.left() + x, mid);
         let button = |x: f32, sz: f32| Rect::from_center_size(center(x), Vec2::splat(sz));
@@ -291,7 +289,10 @@ impl Music {
                 self.player.level(),
                 0.05,
             );
-            if let Some(next) = level {
+            let wheel = crate::components::number::wheel(ui, &response);
+            if let Some(next) = level.or_else(|| {
+                (wheel != 0).then(|| (self.player.level() + wheel as f32 * 0.05).clamp(0., 1.))
+            }) {
                 self.player.volume = next;
                 self.player.muted = false;
                 self.player.volume_changed();

@@ -578,7 +578,7 @@ fn form(ui: &mut Ui, state: &mut State, library: bool) -> Option<FormAction> {
         small(ui, "Значение по умолчанию", 12., MUTED);
         if form.integer {
             let rect = ui.allocate_space(vec2(ui.available_width(), 36.)).1;
-            if widgets::field(ui, number_id, rect, &mut form.number, "0", 1., false).changed() {
+            if widgets::integer(ui, number_id, rect, &mut form.number).changed() {
                 state.error.clear();
             }
         } else {
@@ -1004,7 +1004,7 @@ fn condition(ui: &mut Ui, state: &mut State, catalog: &Catalog) -> bool {
                             Value::Number(n) => {
                                 let input = state.numbers.entry(i).or_insert_with(|| n.to_string());
                                 let (id, rect) = ui.allocate_space(vec2(value_width, 36.));
-                                widgets::field(ui, id.with("number"), rect, input, "0", 1., false);
+                                widgets::integer(ui, id.with("number"), rect, input);
                                 if let Ok(number) = input.trim().parse() {
                                     *n = number;
                                 } else {

@@ -13,14 +13,32 @@ use crate::{
     theme::{AMBER, ERROR, MUTED},
 };
 
-pub(super) fn show(ctx: &egui::Context, editor: &mut Editor) {
+pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, view: &mut crate::view::View) {
     let Some(mut dialog) = editor.dialog.take() else {
         return;
     };
     let keep = match &mut dialog {
-        Dialog::Folder { name, focus, error } => {
-            Some(folder_dialog(ctx, editor, name, focus, error))
-        }
+        Dialog::DeleteFile(check, focus) => Some(delete_dialog(ctx, editor, check, focus)),
+        Dialog::Relink {
+            uid,
+            old,
+            query,
+            error,
+        } => Some(relink_dialog(ctx, editor, uid, old, query, error)),
+        Dialog::Move {
+            old,
+            path,
+            focus,
+            error,
+        } => Some(move_dialog(ctx, editor, old, path, focus, error)),
+        Dialog::Project(draft) => Some(super::settings::show(ctx, editor, view, draft)),
+        Dialog::Create(form) => Some(super::creation::show(ctx, editor, form)),
+        Dialog::Folder {
+            folder,
+            name,
+            focus,
+            error,
+        } => Some(folder_dialog(ctx, editor, folder, name, focus, error)),
         Dialog::ConfirmClose {
             request,
             focus,
@@ -42,11 +60,15 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor) {
         return;
     }
     let title = match dialog {
-        Dialog::Save { .. } | Dialog::ConfirmClose { .. } | Dialog::Folder { .. } => unreachable!(),
-        Dialog::Move { .. } => "Переименование / перенос",
-        Dialog::DeleteFile(_) => "Удалить файл",
+        Dialog::Save { .. }
+        | Dialog::ConfirmClose { .. }
+        | Dialog::Folder { .. }
+        | Dialog::Create(_)
+        | Dialog::Project(_) => unreachable!(),
+        Dialog::Move { .. } | Dialog::DeleteFile(..) | Dialog::Relink { .. } => unreachable!(),
         Dialog::Import(_) => "Импорт из Bevy",
         Dialog::Report(_) => "Результат импорта",
+        Dialog::ProjectError(_) => "Настройки проекта",
         Dialog::Rename { .. } => "Переименовать объект",
     };
     let mut keep = true;
@@ -57,24 +79,15 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor) {
             ui.label(RichText::new(title).size(21.));
             let mut result = Ok(());
             match &mut dialog {
-                Dialog::Save { .. } | Dialog::ConfirmClose { .. } | Dialog::Folder { .. } => {
+                Dialog::Save { .. }
+                | Dialog::ConfirmClose { .. }
+                | Dialog::Folder { .. }
+                | Dialog::Create(_)
+                | Dialog::Project(_) => {
                     unreachable!()
                 }
-                Dialog::Move { old, path } => {
-                    ui.label("Новый путь внутри assets");
-                    ui.add(TextInput::new(path, ""));
-                    if ui.add(Button::action("Применить")).clicked() {
-                        result = editor.move_file(old, Path::new(path.trim()));
-                        keep = result.is_err();
-                    }
-                }
-                Dialog::DeleteFile(path) => {
-                    ui.label(path.display().to_string());
-                    ui.label("Редактор проверит ссылки перед удалением.");
-                    if ui.add(Button::action("Удалить")).clicked() {
-                        result = editor.delete_file(path);
-                        keep = result.is_err();
-                    }
+                Dialog::Move { .. } | Dialog::DeleteFile(..) | Dialog::Relink { .. } => {
+                    unreachable!()
                 }
                 Dialog::Import(path) => {
                     ui.label("Полный путь к сцене Bevy");
@@ -110,9 +123,12 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor) {
                         keep = false;
                     }
                 }
+                Dialog::ProjectError(error) => {
+                    ui.label(RichText::new(error.as_str()).color(ERROR));
+                }
                 Dialog::Report(warnings) => {
                     egui::ScrollArea::vertical()
-                        .max_height(380.)
+                        .max_height((ctx.content_rect().height() - 170.).clamp(60., 380.))
                         .show(ui, |ui| {
                             for warning in warnings {
                                 ui.label(warning.as_str());
@@ -142,6 +158,243 @@ fn scene_modal<R>(
     Modal::new(egui::Id::new(key), content_width)
         .spacing(16.)
         .show(ctx, contents)
+}
+
+fn relink_dialog(
+    ctx: &egui::Context,
+    editor: &mut Editor,
+    uid: &str,
+    old: &Path,
+    query: &mut String,
+    error: &mut Option<String>,
+) -> bool {
+    let mut choice = None;
+    let modal = scene_modal(ctx, "relink", |ui| {
+        ui.label(RichText::new("Указать файл").size(21.));
+        ui.label(RichText::new(format!("Не найден · {}", old.display())).color(AMBER));
+        ui.add(TextInput::new(query, "Найти замену в проекте…"));
+        let filter = query.trim().to_lowercase();
+        let mut count = 0;
+        egui::ScrollArea::vertical()
+            .max_height((ctx.content_rect().height() * 0.36).min(280.))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for entry in &editor.browser.entries {
+                    if entry.directory || !crate::files::same_extension(&entry.path, old) {
+                        continue;
+                    }
+                    if astrae_assets::authoring::SceneFormat::of_path(&entry.path)
+                        != astrae_assets::authoring::SceneFormat::of_path(old)
+                    {
+                        continue;
+                    }
+                    let name = entry.path.to_string_lossy().replace('\\', "/");
+                    if !name.to_lowercase().contains(&filter) {
+                        continue;
+                    }
+                    count += 1;
+                    if ui
+                        .add(egui::Button::new(&name).truncate().frame(false))
+                        .on_hover_text(name)
+                        .clicked()
+                    {
+                        choice = Some(entry.path.clone());
+                    }
+                }
+                if count == 0 {
+                    ui.label(
+                        RichText::new("Нет файлов этого формата. Добавьте файл в проект.")
+                            .color(MUTED),
+                    );
+                }
+            });
+        if let Some(msg) = error.as_deref() {
+            ui.label(RichText::new(msg).color(ERROR));
+        }
+        ui.add(Button::dialog("Отмена", false)).clicked()
+    });
+    if modal.inner || modal.should_close() {
+        return false;
+    }
+    if let Some(path) = choice {
+        match editor.relink(uid, &path) {
+            Ok(()) => return false,
+            Err(e) => *error = Some(format!("{e:#}")),
+        }
+    }
+    true
+}
+
+fn delete_dialog(
+    ctx: &egui::Context,
+    editor: &mut Editor,
+    check: &crate::editor::deletion::DeleteCheck,
+    focus: &mut bool,
+) -> bool {
+    let modal = scene_modal(ctx, "trash_asset", |ui| {
+        let file = check.path.file_name().unwrap_or_default().to_string_lossy();
+        ui.add(egui::Label::new(RichText::new(format!("Удалить «{file}»?")).size(21.)).truncate())
+            .on_hover_text(check.path.display().to_string());
+        if check.references.is_empty() {
+            ui.label("Файл или список ссылок изменился. Подтвердите удаление ещё раз.");
+        } else {
+            ui.label(
+                RichText::new("Ресурс станет недоступен в этих документах. Ссылки сохранятся.")
+                    .color(AMBER),
+            );
+            egui::Frame::new()
+                .fill(crate::theme::WELL)
+                .inner_margin(10)
+                .corner_radius(7)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() * 0.3).min(195.))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            for (path, open) in &check.references {
+                                ui.horizontal(|ui| {
+                                    let (_, rect) = ui.allocate_space(egui::Vec2::splat(16.));
+                                    crate::components::icon::paint_rect(
+                                        ui,
+                                        crate::theme::Icon::Layer,
+                                        crate::theme::GOLD,
+                                        rect,
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if *open {
+                                            ui.label(
+                                                RichText::new("Открыт").color(MUTED).size(12.),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.add(egui::Label::new(path).truncate())
+                                                    .on_hover_text(path);
+                                            },
+                                        );
+                                    });
+                                });
+                            }
+                        });
+                });
+        }
+        if check.edits.is_some() {
+            let edit = check.path.with_extension("editdata");
+            ui.add(
+                egui::Label::new("Вместе с моделью в корзину попадёт файл правок .editdata.")
+                    .wrap(),
+            )
+            .on_hover_text(edit.display().to_string());
+        }
+        ui.label(
+            RichText::new(
+                "До выхода из редактора удаление можно отменить через Ctrl+Z в файловом менеджере.",
+            )
+            .size(13.)
+            .color(MUTED),
+        );
+        ui.with_layout(
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                let remove = ui.add(Button::dialog("Всё равно удалить", false).tint(ERROR));
+                let cancel = ui.add(Button::dialog("Отмена", false));
+                crate::mcp::inspect::response(ui, "browser.delete.confirm", "button", &remove);
+                crate::mcp::inspect::response(ui, "browser.delete.cancel", "button", &cancel);
+                if *focus && !ui.is_sizing_pass() {
+                    cancel.request_focus();
+                    *focus = false;
+                }
+                (remove.clicked(), cancel.clicked())
+            },
+        )
+        .inner
+    });
+    if modal.inner.1 || modal.should_close() {
+        return false;
+    }
+    if modal.inner.0 {
+        let result = editor.confirm_delete(check.clone());
+        editor.report(result);
+        return false;
+    }
+    true
+}
+
+fn move_dialog(
+    ctx: &egui::Context,
+    editor: &mut Editor,
+    old: &Path,
+    path: &mut String,
+    focus: &mut bool,
+    error: &mut Option<String>,
+) -> bool {
+    let modal = scene_modal(ctx, "move_asset", |ui| {
+        ui.label(RichText::new("Переименовать или переместить").size(20.));
+        ui.label(
+            RichText::new("Путь внутри папки ассетов")
+                .size(13.)
+                .color(MUTED),
+        );
+        let mut field = TextInput::new(path, "Новый путь").show(ui);
+        crate::mcp::inspect::response(ui, "browser.rename.path", "text", &field.response);
+        if *focus && !ui.is_sizing_pass() {
+            use egui::text::{CCursor, CCursorRange};
+            let start = path.rfind('/').map_or(0, |i| i + 1);
+            let name = &path[start..];
+            let stem = if editor.root.join(old).is_dir() {
+                name
+            } else {
+                name.strip_suffix(astrae_assets::authoring::LEGACY_SUFFIX)
+                    .or_else(|| Path::new(name).file_stem()?.to_str())
+                    .unwrap_or(name)
+            };
+            let a = path[..start].chars().count();
+            field.state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(a),
+                CCursor::new(a + stem.chars().count()),
+            )));
+            field.state.store(ctx, field.response.id);
+            field.response.request_focus();
+            *focus = false;
+        }
+        if let Some(text) = error.as_deref() {
+            ui.label(RichText::new(text).color(ERROR));
+        }
+        ui.with_layout(
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                let ok = ui.add(Button::dialog("Применить", true));
+                crate::mcp::inspect::response(ui, "browser.rename.confirm", "button", &ok);
+                let cancel = ui.add(Button::dialog("Отмена", false));
+                (
+                    ok.clicked()
+                        || (field.response.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))),
+                    cancel.clicked(),
+                )
+            },
+        )
+        .inner
+    });
+    if modal.inner.1 || modal.should_close() {
+        return false;
+    }
+    if modal.inner.0 {
+        let new = Path::new(path.trim());
+        if new == old {
+            return false;
+        }
+        match editor.move_file(old, new) {
+            Ok(()) => {
+                // The old search term may no longer match the renamed card.
+                editor.browser.reveal(new.to_owned());
+                return false;
+            }
+            Err(e) => *error = Some(format!("{e:#}")),
+        }
+    }
+    true
 }
 
 fn close_dialog(
@@ -274,6 +527,7 @@ fn save_dialog(
 fn folder_dialog(
     ctx: &egui::Context,
     editor: &mut Editor,
+    folder: &Path,
     name: &mut String,
     focus: &mut bool,
     error: &mut Option<String>,
@@ -285,7 +539,7 @@ fn folder_dialog(
         .spacing(13.)
         .show(ctx, |ui| {
             ui.label(RichText::new("Создать папку").size(21.));
-            let location = crate::browser_ui::asset_location(&editor.browser.folder);
+            let location = crate::browser_ui::asset_location(folder);
             ui.add(
                 egui::Label::new(
                     RichText::new(format!("В папке: {location}"))
@@ -329,7 +583,7 @@ fn folder_dialog(
         return false;
     }
     if create {
-        match editor.create_folder(Path::new(name.trim())) {
+        match editor.create_folder_in(folder, Path::new(name.trim())) {
             Ok(()) => return false,
             Err(failure) => {
                 *error = Some(format!("{failure:#}"));

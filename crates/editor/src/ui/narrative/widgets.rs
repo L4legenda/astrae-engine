@@ -283,6 +283,88 @@ pub(super) fn field(
     response
 }
 
+pub(super) fn integer(ui: &mut Ui, id: Id, rect: Rect, value: &mut String) -> Response {
+    let edit = field(ui, id, rect, value, "0", 1., false);
+    crate::components::number::draft(
+        ui,
+        rect,
+        edit,
+        value,
+        crate::components::number::DraftNumber::Integer,
+    )
+}
+
+pub(super) fn dialogue_field(
+    ui: &mut Ui,
+    id: Id,
+    r: Rect,
+    node: &astrae_dialogue::DialogueNode,
+    z: f32,
+) -> (Response, Option<crate::editor::narrative::text::Draft>) {
+    use crate::editor::narrative::text::Draft;
+    let mut draft = Draft::from_node(node);
+    let hint = if node.kind == NodeKind::Line {
+        "Введите реплику…"
+    } else {
+        "Чем закончится разговор?"
+    };
+    let inner = r.shrink2(vec2(10., 9.) * z);
+    gradient(ui, r, 7. * z, theme::WELL_STOPS);
+    let padding = ui.interact(r, id.with("padding"), Sense::CLICK);
+    let response = region(ui, id, inner, true, |ui| {
+        let scale = 14. * z / TextFormat::default().font_size;
+        let mut layout = |ui: &Ui, buffer: &dyn egui::TextBuffer, width: f32| {
+            ui.painter().layout_job(edit_layout(
+                buffer.as_str(),
+                &draft.format,
+                &draft.spans,
+                scale,
+                width,
+            ))
+        };
+        ui.add(
+            egui::TextEdit::multiline(&mut draft.text)
+                .id(id)
+                .frame(Frame::NONE)
+                .desired_width(inner.width())
+                .min_size(inner.size())
+                .desired_rows(1)
+                .font(FontId::proportional(14. * z))
+                .horizontal_align(text_align(&draft.format))
+                .hint_text(RichText::new(hint).size(14. * z).color(MUTED))
+                .layouter(&mut layout),
+        )
+    });
+    field_frame(ui, &response, padding, z);
+    if !response.changed() {
+        return (response, None);
+    }
+    let previous = Draft::from_node(node);
+    if draft.text == previous.text {
+        return (response, None);
+    }
+    draft.spans = text::remap(&previous.text, &draft.text, &draft.format, &previous.spans);
+    if draft.text.contains('[')
+        && let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id)
+        && let Some(range) = state.cursor.char_range()
+    {
+        let caret = draft
+            .text
+            .char_indices()
+            .nth(range.primary.index)
+            .map_or(draft.text.len(), |(i, _)| i);
+        draft.selection = caret..caret;
+        if draft.resolve_tags() {
+            let at = egui::text::CCursor::new(draft.text[..draft.selection.end].chars().count());
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(at)));
+            state.store(ui.ctx(), id);
+        }
+    }
+    (response, Some(draft))
+}
+
 fn edit_region(
     ui: &mut Ui,
     id: Id,
@@ -291,6 +373,31 @@ fn edit_region(
     hint: &str,
     font: f32,
     multi: bool,
+) -> Response {
+    region(ui, id, inner, multi, |ui| {
+        let edit = if multi {
+            egui::TextEdit::multiline(value)
+        } else {
+            egui::TextEdit::singleline(value)
+        };
+        ui.add(
+            edit.id(id)
+                .desired_width(inner.width())
+                .min_size(inner.size())
+                .hint_text(RichText::new(hint).size(font).color(MUTED))
+                .vertical_align(if multi { Align::Min } else { Align::Center })
+                .font(FontId::proportional(font))
+                .frame(Frame::NONE),
+        )
+    })
+}
+
+fn region(
+    ui: &mut Ui,
+    id: Id,
+    inner: Rect,
+    multi: bool,
+    text: impl FnOnce(&mut Ui) -> Response,
 ) -> Response {
     let mut child = ui.new_child(
         UiBuilder::new()
@@ -306,22 +413,6 @@ fn edit_region(
     child.visuals_mut().selection.bg_fill = Color32::from_rgb(74, 56, 36);
     child.visuals_mut().override_text_color = Some(TEXT);
     child.spacing_mut().interact_size = Vec2::ZERO;
-    let mut text = |ui: &mut Ui| {
-        let edit = if multi {
-            egui::TextEdit::multiline(value)
-        } else {
-            egui::TextEdit::singleline(value)
-        };
-        ui.add(
-            edit.id(id)
-                .desired_width(inner.width())
-                .min_size(inner.size())
-                .hint_text(RichText::new(hint).size(font).color(MUTED))
-                .vertical_align(if multi { Align::Min } else { Align::Center })
-                .font(FontId::proportional(font))
-                .frame(Frame::NONE),
-        )
-    };
     if multi {
         egui::ScrollArea::vertical()
             .id_salt("body")

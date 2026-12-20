@@ -5,6 +5,7 @@ use glam::Vec3;
 
 use crate::{
     components::{
+        color::edit_color,
         fields::{NumberField, Vector3Field},
         icon,
         text::{self, TextWrap},
@@ -16,6 +17,10 @@ use crate::{
 };
 
 use super::outliner::{button_info, row_surface};
+
+#[cfg(test)]
+#[path = "../../../../ai-tests/editor/inspector.rs"]
+mod tests;
 
 pub(super) const LIGHT_KINDS: [LightKind; 4] = [
     LightKind::Point,
@@ -101,7 +106,7 @@ pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str, entries: 
                 tab.document.nodes[index].parent = before.nodes[index].parent;
                 ui.label(RichText::new("Группа уже находится внутри объекта").color(AMBER));
             }
-            tab.checkpoint(before);
+            checkpoint(ui, tab, before);
         }
     } else if tab.selection.active() == Some(Target::Camera) {
         let mut camera = tab.document.camera;
@@ -128,7 +133,7 @@ pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str, entries: 
         if camera != tab.document.camera {
             let before = tab.document.clone();
             tab.document.camera = camera;
-            tab.checkpoint(before);
+            checkpoint(ui, tab, before);
         }
     } else if tab.selection.active() == Some(Target::Environment) {
         let mut light = tab.document.light;
@@ -210,12 +215,36 @@ pub(super) fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str, entries: 
             },
         );
         if tab.document.light != before.light || tab.document.environment != before.environment {
-            tab.checkpoint(before);
+            checkpoint(ui, tab, before);
         }
     }
     if !found && !query.is_empty() {
         ui.label(RichText::new("Свойства не найдены").size(12.).color(MUTED));
     }
+}
+
+/// Keep the first snapshot of a drag. Further pointer moves still invalidate
+/// the preview, but only continue the edit if no other command intervened.
+fn checkpoint(ui: &Ui, tab: &mut Tab, before: Document) {
+    let Some((drag, start)) = ui
+        .ctx()
+        .dragged_id()
+        .zip(ui.input(|i| i.pointer.press_start_time()))
+    else {
+        tab.checkpoint(before);
+        return;
+    };
+    let key = drag.with(("property-edit", tab.id));
+    if ui.data(|d| d.get_temp(key)) == Some((start, tab.draft_revision())) {
+        if tab.selection.active() == Some(Target::Camera) {
+            tab.mark_document_changed();
+        } else {
+            tab.mark_scene_changed();
+        }
+    } else {
+        tab.checkpoint(before);
+    }
+    ui.data_mut(|d| d.insert_temp(key, (start, tab.draft_revision())));
 }
 
 pub(super) fn light_label(kind: LightKind) -> &'static str {
@@ -415,13 +444,6 @@ fn section(
             }
         });
     true
-}
-
-fn edit_color(ui: &mut Ui, value: &mut [f32; 3]) {
-    let mut color = *value;
-    if ui.color_edit_button_rgb(&mut color).changed() {
-        *value = color;
-    }
 }
 
 fn number(

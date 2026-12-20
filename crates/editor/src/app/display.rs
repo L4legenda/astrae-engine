@@ -131,6 +131,7 @@ impl Display {
         if manager {
             effects::install_manager_ambience(&mut ui, &gpu.device, config.format);
         } else {
+            effects::install_music(&mut ui, &gpu.device, config.format);
             effects::narrative::install(&mut ui, &gpu.device, config.format);
             effects::install_handles(&mut ui, &gpu.device, config.format);
         }
@@ -273,7 +274,7 @@ impl Display {
                 editor,
                 self.render_size(),
                 output.pixels_per_point,
-                if editor.active_tab().is_some() {
+                if editor.active_tab().is_some_and(|tab| !tab.is_image()) {
                     self.scene.render_error()
                 } else {
                     None
@@ -291,7 +292,7 @@ impl Display {
             return Ok(());
         }
         let view = shell.render_view(editor, view);
-        let render_scene = editor.active_tab().is_some();
+        let render_scene = editor.active_tab().is_some_and(|tab| !tab.is_image());
         if render_scene {
             self.preview.resize(
                 &self.surface.gpu,

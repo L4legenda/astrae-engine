@@ -62,10 +62,6 @@ fn add_nodes(ui: &mut Ui, tab: &mut StoryTab, compact: bool) {
 
 pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
     let blocked = editor.stories.show_variables;
-    let Some(tab) = editor.stories.current_mut() else {
-        return;
-    };
-    let graph = matches!(tab.content, Content::Dialogue(_));
     let area = Rect::from_min_size(
         egui::pos2(ui.max_rect().left(), top),
         vec2(ui.available_width(), TOOLBAR_HEIGHT),
@@ -76,18 +72,33 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
         area.bottom() - 0.5,
         Stroke::new(1.0_f32, EDGE),
     );
+    let area = area.shrink2(vec2(12., 0.));
+    // Breakpoints describe the whole bar. Reserve the new action from the
+    // flexible gap so existing commands keep their labels at the same widths.
+    let w = area.width();
+    let area = crate::ui::settings::toolbar_button(ui, area, editor, true);
+    let Some(tab) = editor.stories.current_mut() else {
+        return;
+    };
+    let graph = matches!(tab.content, Content::Dialogue(_));
     let mut row = ui.new_child(
         UiBuilder::new()
             .id_salt(("story-tools", tab.id))
-            .max_rect(area.shrink2(vec2(12., 0.)))
+            .max_rect(area)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    if blocked || tab.popup.is_some() || tab.preview.is_some() || tab.text_edit.is_some() {
+    row.set_clip_rect(row.clip_rect().intersect(area));
+    if editor.dialog.is_some()
+        || blocked
+        || tab.popup.is_some()
+        || tab.preview.is_some()
+        || tab.text_edit.is_some()
+    {
         row.disable();
         row.set_opacity(1.);
     }
-    row.spacing_mut().item_spacing.x = 4.;
-    let w = row.available_width();
+    let gap = if w < 900. { 2. } else { 4. };
+    row.spacing_mut().item_spacing.x = gap;
     let mut variables = false;
     if !graph || w >= 1100. {
         let (r, _) =
@@ -155,11 +166,12 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
             widgets::width(&row, title, 13.) + 22.
         }
     };
-    let actions = 2. * 34.
-        + 17.
+    let actions = 2. * (30. + gap)
+        + 13.
+        + gap
         + cmd_width(save_title)
         + if graph {
-            cmd_width(play_title) + 4.
+            cmd_width(play_title) + gap
         } else {
             0.
         };

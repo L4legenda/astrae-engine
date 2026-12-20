@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
-use astrae_assets::{Assets, Scene};
+use astrae_assets::{
+    Assets, Scene,
+    project::{PlayerWindow, WindowMode},
+};
 use astrae_platform::WindowSurface;
 use glam::Vec3;
 use winit::application::ApplicationHandler;
@@ -11,7 +14,7 @@ use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{DeviceEvent, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::game_loop::{Controls, GameLoop};
 use crate::runtime::{CameraUpdate, Runtime};
@@ -22,7 +25,13 @@ pub fn run(scene: Scene, assets: &mut Assets) -> Result<()> {
 }
 
 pub fn run_runtime(runtime: Runtime, assets: &mut Assets) -> Result<()> {
+    run_configured(runtime, assets, PlayerWindow::default())
+}
+
+pub fn run_configured(runtime: Runtime, assets: &mut Assets, settings: PlayerWindow) -> Result<()> {
+    settings.validate()?;
     let mut app = WindowApp {
+        settings,
         assets,
         runtime,
         display: None,
@@ -44,7 +53,12 @@ struct Display {
 }
 
 impl Display {
-    fn new(events: &ActiveEventLoop, runtime: &mut Runtime, assets: &mut Assets) -> Result<Self> {
+    fn new(
+        events: &ActiveEventLoop,
+        runtime: &mut Runtime,
+        assets: &mut Assets,
+        settings: PlayerWindow,
+    ) -> Result<Self> {
         let window = Arc::new(
             events.create_window(
                 astrae_platform::window::astrae_attributes()
@@ -53,11 +67,21 @@ impl Display {
                     } else {
                         "Astrae Engine v0.2"
                     })
-                    .with_inner_size(LogicalSize::new(1280, 720)),
+                    .with_inner_size(LogicalSize::new(settings.width, settings.height))
+                    .with_resizable(settings.resizable || settings.mode != WindowMode::Windowed)
+                    .with_maximized(settings.mode == WindowMode::Maximized)
+                    .with_fullscreen(
+                        (settings.mode == WindowMode::Fullscreen)
+                            .then_some(Fullscreen::Borderless(None)),
+                    ),
             )?,
         );
         let size = window.inner_size();
-        let surface = WindowSurface::new(window.clone(), true)?;
+        let mut surface = WindowSurface::new(window.clone(), true)?;
+        if !settings.vsync {
+            surface.config.present_mode = wgpu::PresentMode::AutoNoVsync;
+            surface.reconfigure();
+        }
         let mut renderer = SceneRenderer::new(
             &surface.gpu,
             surface.config.format,
@@ -113,6 +137,7 @@ impl Display {
 }
 
 struct WindowApp<'a> {
+    settings: PlayerWindow,
     assets: &'a mut Assets,
     runtime: Runtime,
     display: Option<Display>,
@@ -125,7 +150,7 @@ struct WindowApp<'a> {
 impl ApplicationHandler for WindowApp<'_> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.display.is_none() {
-            match Display::new(events, &mut self.runtime, self.assets) {
+            match Display::new(events, &mut self.runtime, self.assets, self.settings) {
                 Ok(display) => {
                     display.window.request_redraw();
                     self.display = Some(display);

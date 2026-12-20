@@ -10,11 +10,14 @@ use astrae_assets::{
 };
 use bevy_scene_format::Revision;
 
+pub mod model;
 pub mod operations;
+pub mod pair;
+pub mod paths;
 pub mod transfer;
 pub mod trash;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
     pub directory: bool,
@@ -84,10 +87,10 @@ pub fn save_scene(
         "файл уже существует"
     );
     let mut snapshot = document.clone();
-    snapshot.bind_assets(root)?;
     if snapshot.native.is_none() {
         snapshot.native = saved_source.cloned();
     }
+    snapshot.bind_assets_for_save(root)?;
     let (bytes, source) = if native::is_source(path) {
         let (bytes, source) = native::save(&snapshot, mode == SaveMode::Copy)?;
         source.validate_instances(root)?;
@@ -112,18 +115,23 @@ pub fn mapped(path: &Path, old: &Path, new: &Path) -> PathBuf {
     }
 }
 
-pub fn remap(doc: &mut Document, old: &Path, new: &Path) {
-    if let Some(source) = &mut doc.native {
-        source.remap(|path| mapped(path, old, new));
-    }
-    if let Some(path) = &mut doc.environment.map {
-        *path = mapped(path, old, new);
-    }
-    for node in &mut doc.nodes {
-        if let Some(mesh) = &mut node.mesh {
-            *mesh = mapped(mesh, old, new);
+pub fn remap(doc: &mut Document, old: &Path, new: &Path) -> bool {
+    let mut changed = doc
+        .native
+        .as_mut()
+        .is_some_and(|source| source.remap(|path| mapped(path, old, new)));
+    for path in doc
+        .environment
+        .map
+        .iter_mut()
+        .chain(doc.nodes.iter_mut().filter_map(|node| node.mesh.as_mut()))
+    {
+        if path.starts_with(old) {
+            *path = mapped(path, old, new);
+            changed = true;
         }
     }
+    changed
 }
 
 #[cfg(test)]
@@ -137,6 +145,17 @@ struct PendingWrite {
     bytes: Vec<u8>,
 }
 
+pub fn same_extension(a: &Path, b: &Path) -> bool {
+    let ext = |p: &Path| {
+        p.extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    };
+    let (a, b) = (ext(a), ext(b));
+    a == b || (matches!(a.as_str(), "jpeg" | "jpg") && matches!(b.as_str(), "jpeg" | "jpg"))
+}
+
 fn validate_move(source: &Path, target: &Path, old: &Path, new: &Path) -> Result<()> {
     ensure!(!target.exists(), "назначение уже существует");
     ensure!(
@@ -144,6 +163,20 @@ fn validate_move(source: &Path, target: &Path, old: &Path, new: &Path) -> Result
         "нельзя переместить папку внутрь себя"
     );
     if source.is_file() {
+        ensure!(
+            !pair::sidecar(old) && !pair::sidecar(new),
+            "Переносите файл правок вместе с моделью"
+        );
+        ensure!(
+            same_extension(old, new),
+            "При переименовании сохраните расширение файла"
+        );
+        if project_files::is_glb(new) {
+            ensure!(
+                pair::free(&target.with_extension("editdata"))?,
+                "Имя файла правок уже занято"
+            );
+        }
         ensure!(
             project_files::is_character(old) == project_files::is_character(new)
                 && project_files::is_dialogue(old) == project_files::is_dialogue(new),
@@ -166,9 +199,56 @@ fn validate_move(source: &Path, target: &Path, old: &Path, new: &Path) -> Result
     Ok(())
 }
 
+fn is_texture(path: &Path) -> bool {
+    project_files::is_image(path)
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "tif" | "tiff" | "exr" | "hdr" | "dds" | "ktx" | "ktx2"
+                )
+            })
+}
+
+// A relative URI in a binary model cannot follow editor path redirects. Moving
+// an entire subtree preserves relative paths, as does renaming a model in place.
+fn check_texture_move(root: &Path, files: &[Entry], old: &Path, new: &Path) -> Result<()> {
+    let textures_moved = files
+        .iter()
+        .any(|e| !e.directory && e.path.starts_with(old) && is_texture(&e.path));
+    let canonical = root.canonicalize()?;
+    for entry in files
+        .iter()
+        .filter(|e| !e.directory && project_files::is_model(&e.path))
+    {
+        let model = &entry.path;
+        let changed_parent =
+            model.starts_with(old) && mapped(model, old, new).parent() != model.parent();
+        if !textures_moved && !changed_parent {
+            continue;
+        }
+        let textures = astrae_assets::model::external_texture_paths(&root.join(model))
+            .with_context(|| format!("Не удалось проверить текстуры {}", model.display()))?;
+        for texture in textures {
+            let relative = texture.strip_prefix(&canonical).unwrap_or(&texture);
+            ensure!(
+                changed_parent == relative.starts_with(old),
+                "Переместите модель «{}» вместе с текстурой «{}» в общей папке",
+                model.display(),
+                relative.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn reference_writes(root: &Path, old: &Path, new: &Path) -> Result<Vec<PendingWrite>> {
+    let entries = scan(root)?;
+    check_texture_move(root, &entries, old, new)?;
     let mut writes = Vec::new();
-    for entry in scan(root)?.into_iter().filter(|entry| !entry.directory) {
+    for entry in entries.into_iter().filter(|entry| !entry.directory) {
         let path = root.join(&entry.path);
         let previous;
         let change = if project_files::is_narrative(&entry.path) {

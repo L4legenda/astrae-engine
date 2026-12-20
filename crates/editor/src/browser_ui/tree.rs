@@ -48,7 +48,7 @@ pub(super) fn folder_row(
     path: &Path,
     depth: usize,
     action: &mut Option<Action>,
-) {
+) -> bool {
     let root = path.as_os_str().is_empty();
     let open = root || browser.expanded.contains(path);
     let indent = (3. + 14. * depth as f32).min(ui.available_width() * 0.45);
@@ -77,7 +77,18 @@ pub(super) fn folder_row(
     {
         *action = Some(Action::Expand(path.to_owned()));
     }
-    let response = ui.interact(item, ui.id().with(path), Sense::click());
+    let response = ui.interact(
+        item,
+        ui.id().with(path),
+        if root {
+            Sense::click()
+        } else {
+            Sense::click_and_drag()
+        },
+    );
+    if !root && response.drag_started_by(egui::PointerButton::Primary) {
+        response.dnd_set_drag_payload(path.to_owned());
+    }
     let drop_target = folder_drop(&response, path, action);
     Surface::new(4.)
         .active(active || drop_target)
@@ -108,8 +119,11 @@ pub(super) fn folder_row(
         *action = Some(Action::Enter(path.to_owned()));
     }
     if !root {
-        menu(&response, &browser.folder, Some((path, true)), action);
+        menu(&response, path, Some((path, true)), action);
+    } else {
+        menu(&response, path, None, action);
     }
+    ui.rect_contains_pointer(row)
 }
 
 #[cfg(test)]

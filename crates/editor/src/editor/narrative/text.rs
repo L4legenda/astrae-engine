@@ -11,6 +11,55 @@ pub(crate) struct Draft {
     pub selection: Range<usize>,
 }
 impl Draft {
+    pub(crate) fn from_node(node: &DialogueNode) -> Self {
+        let mut draft = Self {
+            text: node.text.clone(),
+            format: node.text_format.normalized(),
+            spans: node.text_spans.clone(),
+            selection: node.text.len()..node.text.len(),
+        };
+        if !draft.resolve_tags() && !draft.spans.is_empty() {
+            draft.spans = rich::compact(&draft.text, &draft.format, &draft.spans);
+        }
+        draft
+    }
+
+    // Both editors need a buffer whose offsets match the visible text. Decode
+    // legacy tags into the native styles of a draft, never into the open file.
+    pub(crate) fn resolve_tags(&mut self) -> bool {
+        if !self.text.contains('[') || !self.text.contains(']') {
+            return false;
+        }
+        let mut plain = String::with_capacity(self.text.len());
+        let mut spans = Vec::new();
+        let base = self.format.character();
+        let mut selection = 0..0;
+        for (part, format) in rich::styled_runs(&self.text, &self.format, &self.spans, usize::MAX) {
+            // Each run borrows its source slice. Count only visible bytes up to
+            // each selection endpoint, even if the caret was inside a tag.
+            let offset = part.as_ptr() as usize - self.text.as_ptr() as usize;
+            let visible = |at: usize| at.saturating_sub(offset).min(part.len());
+            selection.start += visible(self.selection.start);
+            selection.end += visible(self.selection.end);
+            let start = plain.len();
+            plain.push_str(part);
+            if format != base {
+                spans.push(rich::TextSpan {
+                    start,
+                    end: plain.len(),
+                    format,
+                });
+            }
+        }
+        if plain.len() == self.text.len() {
+            return false;
+        }
+        self.selection = selection;
+        self.spans = rich::compact(&plain, &self.format, &spans);
+        self.text = plain;
+        true
+    }
+
     pub(crate) fn paint(&mut self, change: impl FnMut(&mut TextFormat)) {
         if self.selection.is_empty() {
             return;
@@ -24,9 +73,14 @@ impl Draft {
         );
     }
     pub(crate) fn selected_format(&self) -> TextFormat {
+        let at = if self.selection.is_empty() {
+            self.selection.start.saturating_sub(1)
+        } else {
+            self.selection.start
+        };
         rich::runs(&self.text, &self.format, &self.spans)
             .into_iter()
-            .find(|s| s.start <= self.selection.start && self.selection.start < s.end)
+            .find(|s| s.start <= at && at < s.end)
             .map_or_else(|| self.format.character(), |s| s.format)
     }
     pub(crate) fn all_selected(&self, test: impl Fn(&TextFormat) -> bool) -> bool {
@@ -68,15 +122,12 @@ pub(crate) struct Session {
     pub size_text: String,
     pub swatches: Vec<[u8; 3]>,
     pub color: Option<[u8; 3]>,
+    pub expanded: bool,
+    typing_style: Option<TextFormat>,
 }
 impl Session {
     pub fn new(node: &DialogueNode) -> Self {
-        let draft = Draft {
-            text: node.text.clone(),
-            format: node.text_format.normalized(),
-            spans: rich::compact(&node.text, &node.text_format, &node.text_spans),
-            selection: node.text.len()..node.text.len(),
-        };
+        let draft = Draft::from_node(node);
         Self {
             node: node.id,
             original: draft.clone(),
@@ -95,6 +146,28 @@ impl Session {
             size_text: String::new(),
             swatches: Vec::new(),
             color: None,
+            expanded: false,
+            typing_style: None,
+        }
+    }
+    pub fn current_style(&self) -> TextFormat {
+        self.typing_style
+            .as_ref()
+            .filter(|_| self.draft.selection.is_empty())
+            .cloned()
+            .unwrap_or_else(|| self.draft.selected_format())
+    }
+
+    /// At a caret the toolbar changes future typing, never the whole line.
+    pub fn style(&mut self, next: &mut Draft, mut change: impl FnMut(&mut TextFormat)) {
+        if next.selection.is_empty() {
+            let mut style = self.current_style();
+            change(&mut style);
+            self.typing_style = Some(style);
+            self.group = None;
+            self.rewrite_fields = true;
+        } else {
+            next.paint(change);
         }
     }
     pub fn replace_matches(&mut self, all: bool, now: f64) {
@@ -141,10 +214,29 @@ impl Session {
         !self.draft.same_content(&self.original)
     }
 
-    pub fn edit(&mut self, next: Draft, group: Option<Input>, now: f64) {
+    pub fn edit(&mut self, mut next: Draft, group: Option<Input>, now: f64) {
         if next.same_content(&self.draft) {
+            if next.selection != self.draft.selection {
+                self.typing_style = None;
+            }
             self.draft.selection = next.selection;
             return;
+        }
+        if group == Some(Input::Body)
+            && self.draft.selection.is_empty()
+            && next.selection.is_empty()
+            && next.text.len() > self.draft.text.len()
+            && let Some(style) = &self.typing_style
+        {
+            let end = next.selection.end;
+            let start = end.saturating_sub(next.text.len() - self.draft.text.len());
+            next.spans = rich::apply(&next.text, &next.format, &next.spans, start..end, |f| {
+                *f = style.clone()
+            });
+        }
+        self.typing_style = None;
+        if next.text != self.draft.text && next.resolve_tags() {
+            self.rewrite_fields = true;
         }
         let coalesce = group.is_some_and(|kind| {
             self.group
@@ -178,6 +270,7 @@ impl Session {
         if let Some(previous) = from.pop() {
             to.push(std::mem::replace(&mut self.draft, previous));
             self.group = None;
+            self.typing_style = None;
             self.rewrite_fields = true;
         }
     }

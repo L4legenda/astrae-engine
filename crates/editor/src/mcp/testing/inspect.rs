@@ -42,8 +42,12 @@ pub(crate) fn pending_asset() {
         }
     })
 }
+pub(crate) fn live_input() -> bool {
+    synthetic() && !SAVED.get()
+}
+
 pub(crate) fn allow_tab_change() -> bool {
-    if synthetic() && !SAVED.get() {
+    if live_input() {
         block(
             "Сценарий привязан к одной вкладке. Для смены вкладки завершите тест и используйте tab_open, tab_activate или tab_close",
         );
@@ -52,7 +56,7 @@ pub(crate) fn allow_tab_change() -> bool {
     true
 }
 pub(crate) fn allow_write() -> Result<()> {
-    if synthetic() && !SAVED.get() {
+    if live_input() {
         block("Для записи в проект используйте явную команду MCP");
         return Err(reject(
             "explicit_command_required",

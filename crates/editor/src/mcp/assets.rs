@@ -11,72 +11,7 @@ use std::{collections::HashMap, fs, io::Read};
 mod scan;
 pub(super) use scan::{Scan, inventory};
 
-pub fn is_link(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.is_symlink()
-    }
-}
-
-// Apply the same portable name rules before asking Windows to resolve a DOS
-// device name, including when it is followed by an ordinary extension.
-fn reserved_name(part: &str) -> bool {
-    let stem = part
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end()
-        .to_ascii_lowercase();
-    if matches!(
-        stem.as_str(),
-        "con" | "prn" | "aux" | "nul" | "conin$" | "conout$"
-    ) {
-        return true;
-    }
-    stem.strip_prefix("com")
-        .or_else(|| stem.strip_prefix("lpt"))
-        .is_some_and(|suffix| {
-            let mut chars = suffix.chars();
-            matches!(chars.next(), Some('1'..='9' | '¹' | '²' | '³')) && chars.next().is_none()
-        })
-}
-
-/// Validate the real ancestors as well as the text. Even a missing destination
-/// must have an existing project parent, without symlinks or junctions.
-pub fn checked(root: &Path, raw: &str) -> Result<PathBuf> {
-    let portable = raw.replace('\\', "/");
-    let path = PathBuf::from(&portable);
-    ensure!(
-        kinds::is_portable_asset_path(&portable)
-            && kinds::relevant(&path)
-            && !portable
-                .chars()
-                .any(|c| c.is_control() || "<>\"|?*".contains(c))
-            && !portable
-                .split('/')
-                .any(|p| p.ends_with([' ', '.']) || p.len() > 255 || reserved_name(p)),
-        "Ожидался относительный путь ресурса"
-    );
-    let base = root.canonicalize()?;
-    let mut part = base.clone();
-    for c in path.components() {
-        part.push(c);
-        match part.symlink_metadata() {
-            Ok(m) => ensure!(
-                !is_link(&m) && part.canonicalize()?.starts_with(&base),
-                "Ссылка выходит за границы проекта"
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && part == base.join(&path) => {}
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(path)
-}
+pub use crate::files::paths::{checked, is_link};
 pub fn existing(root: &Path, raw: &str) -> Result<PathBuf> {
     let path = checked(root, raw)?;
     let absolute = root
@@ -89,8 +24,11 @@ pub fn existing(root: &Path, raw: &str) -> Result<PathBuf> {
 
 pub fn vacant(root: &Path, path: &Path) -> Result<()> {
     let aliases = Redirects::read(root)?;
-    let free =
-        |p: &Path| -> Result<bool> { Ok(!root.join(p).try_exists()? && aliases.resolve(p)? == p) };
+    let free = |p: &Path| -> Result<bool> {
+        Ok(!root.join(p).try_exists()?
+            && aliases.resolve(p)? == p
+            && (!kinds::is_glb(p) || files::pair::free(&root.join(p).with_extension("editdata"))?))
+    };
     if free(path)? {
         return Ok(());
     }
@@ -124,6 +62,23 @@ pub fn version(revision: Revision) -> String {
         Revision::Content(hash) => blake3::Hash::from_bytes(hash).to_hex().to_string(),
     }
 }
+fn companion(root: &Path, path: &Path) -> Result<Option<PathBuf>> {
+    if !kinds::is_glb(path) || !root.join(path).is_file() {
+        return Ok(None);
+    }
+    let side = path.with_extension("editdata");
+    let absolute = root.join(&side);
+    if files::pair::free(&absolute)? {
+        return Ok(None);
+    }
+    let meta = absolute.symlink_metadata()?;
+    ensure!(
+        !is_link(&meta) && meta.is_file(),
+        "Файл правок заменён ссылкой или каталогом"
+    );
+    Ok(Some(side))
+}
+
 fn fingerprint(
     root: &Path,
     path: &Path,
@@ -164,6 +119,10 @@ fn fingerprint(
         }
     } else {
         hash.update(b"file").update(include(full)?.as_bytes());
+        if let Some(edit) = companion(root, path)? {
+            hash.update(b"editdata")
+                .update(include(root.join(edit))?.as_bytes());
+        }
     }
     Ok(hash.finalize().to_hex().to_string())
 }
@@ -203,7 +162,8 @@ pub fn list(root: &Path, a: &api::AssetList, task: &jobs::Task) -> Result<Reply>
     let mut entries = vec![];
     for e in files::scan(root)? {
         task.check()?;
-        if folder.as_ref().is_some_and(|f| e.path.parent() != Some(f))
+        if (!e.directory && files::pair::sidecar(&e.path))
+            || folder.as_ref().is_some_and(|f| e.path.parent() != Some(f))
             || a.kind
                 .as_ref()
                 .is_some_and(|k| k != kind(&e.path, e.directory))
@@ -221,6 +181,20 @@ pub fn list(root: &Path, a: &api::AssetList, task: &jobs::Task) -> Result<Reply>
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         digest.update(&modified.as_nanos().to_le_bytes());
+        if let Some(side) = companion(root, &e.path)? {
+            let meta = root.join(side).symlink_metadata()?;
+            digest
+                .update(b"editdata")
+                .update(&meta.len().to_le_bytes())
+                .update(
+                    &meta
+                        .modified()?
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos()
+                        .to_le_bytes(),
+                );
+        }
         entries.push(e);
     }
     let version = digest.finalize().to_hex().to_string();
@@ -343,6 +317,8 @@ pub fn run(ed: &mut Editor, cmd: &Command) -> Result<Reply> {
             // This is precisely the entry being restored, not an occupied alias.
             let resolved = Redirects::read(&ed.root)?.resolve(&p)?;
             if ed.root.join(&p).try_exists()?
+                || (kinds::is_glb(&p)
+                    && !files::pair::free(&ed.root.join(&p).with_extension("editdata"))?)
                 || resolved != p
                     && !registry::index(&ed.root)?
                         .missing()
@@ -350,11 +326,11 @@ pub fn run(ed: &mut Editor, cmd: &Command) -> Result<Reply> {
             {
                 return Err(reject("name_conflict", "Исходное имя уже занято"));
             }
-            ed.restore_trash_entry()?;
-            ed.refresh_after_change("Файл восстановлен");
+            let restored = ed.restore_trash_entry()?;
+            ed.refresh_restored(&restored);
             ed.browser.selected = Some(p.clone());
             let mut reply = Reply::ok(json!({"path":rel(&p)}));
-            reply.effects = json!({"written_files":[rel(&p)]});
+            reply.effects = json!({"written_files":restored.file.paths().iter().map(|p|rel(p)).collect::<Vec<_>>()});
             Ok(index_status(ed, reply))
         }
         _ => unreachable!(),

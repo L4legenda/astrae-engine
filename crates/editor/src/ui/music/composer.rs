@@ -187,24 +187,28 @@ fn number(
     title: &str,
     value: u16,
     range: std::ops::RangeInclusive<u16>,
-    unit: &str,
+    unit: &'static str,
 ) -> u16 {
     let lo = *range.start();
     let span = (*range.end() - lo) as f32;
-    let rect = area(r, 6., 20., r.width() - 12., 24.);
-    let value = (value - lo) as f32 / span;
-    let (response, next) = slider(ui, rect, id, title, value, 1. / span);
-    let value = next.unwrap_or(value);
-    let n = (value * span).round() as u16 + lo;
-    transport::line(ui.painter(), rect, value, FOCUS);
-    label(ui, area(r, 0., 0., r.width() - 72., 20.), title, 13., MUTED);
-    ui.painter().text(
-        r.right_top() + vec2(0., 10.),
-        Align2::RIGHT_CENTER,
-        format!("{n}{unit}"),
-        FontId::proportional(13.),
-        TEXT,
+    let rect = area(r, 6., 22., r.width() - 12., 22.);
+    let fraction = |n| (n - lo) as f32 / span;
+    let (response, next) = slider(ui, rect, id, title, fraction(value), 1. / span);
+    let mut n = next.map_or(value, |x| (x * span).round() as u16 + lo);
+    let wheel = crate::components::number::wheel(ui, &response);
+    n = i64::from(n)
+        .saturating_add(wheel)
+        .clamp(lo.into(), (*range.end()).into()) as u16;
+    label(ui, area(r, 0., 0., r.width() - 84., 22.), title, 13., MUTED);
+    let field = ui.place(
+        area(r, r.width() - 78., 0., 78., 22.),
+        crate::components::number::value(&mut n, range, 1., |v| {
+            v.max_decimals(0).suffix(unit).update_while_editing(false)
+        }),
     );
+    inspect::response(ui, format_args!("{id}.value"), "number", &field);
+    focus(ui, &field);
+    transport::line(ui.painter(), rect, fraction(n), FOCUS);
     focus(ui, &response);
     n
 }

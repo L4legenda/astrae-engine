@@ -11,7 +11,7 @@
 ```bat
 cd /d "G:\Astrae-engine"
 set "CARGO_TARGET_DIR=G:\Astrae-Editor-Checks\mcp\target"
-cargo build --locked --release -p astrae-editor -p astrae-mcp -p astrae
+cargo astrae build --locked --release -p astrae-editor -p astrae-mcp -p astrae
 "%CARGO_TARGET_DIR%\release\astrae-editor.exe" --mcp --project "G:\Astrae-engine" --open scene.json
 ```
 
@@ -256,7 +256,7 @@ set "QA=G:\Astrae-Editor-Checks\mcp"
 set "CARGO_TARGET_DIR=%QA%\target"
 set "BIN=%CARGO_TARGET_DIR%\release"
 set "PYTHONDONTWRITEBYTECODE=1"
-cargo test --locked --workspace
+cargo astrae test --locked --workspace
 python ai-tests\architecture.py --player "%BIN%\astrae.exe"
 python ai-tests\mcp\verify.py "%BIN%" "%QA%\acceptance-01"
 python ai-tests\mcp\sdk.py "%BIN%" "%QA%\sdk-01" --calls "%QA%\acceptance-01\calls.json"

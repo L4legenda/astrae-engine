@@ -6,23 +6,24 @@ use std::{
 use anyhow::Result;
 use astrae_assets::{Assets, Material, authoring::resolve_asset};
 use astrae_render::{Frame, Gpu, RenderObject, SceneMaterials};
-use egui::{Color32, Painter, Rect, Stroke, TextureId, Vec2};
+use egui::{Color32, Painter, Rect, Stroke, Vec2};
 use glam::{Mat4, Vec3};
 
 use crate::{
     editor::Editor,
+    files::model::reference::Reference,
     navigation::{CameraView, Pointer, aspect, project},
-    preview::PreviewScene,
+    preview::{PreviewScene, ViewportContent},
 };
 
 use super::View;
 
 const MAX_DISTANCE: f32 = 200.;
 const POSITION_LIMIT: f32 = 1000.;
-const SNAP_STEP: f32 = 0.25;
 
 pub(crate) struct PlacementPreview {
     path: PathBuf,
+    reference: Option<Reference>,
     assets: Assets,
     materials: SceneMaterials,
     position: Vec3,
@@ -60,7 +61,14 @@ impl PlacementJob {
 impl PlacementPreview {
     fn load(root: &Path, path: PathBuf) -> Result<Self> {
         let mut assets = Assets::default();
-        let id = assets.load_scene_mesh(&resolve_asset(root, &path)?)?;
+        let reference = astrae_assets::files::is_image(&path)
+            .then(|| Reference::prepare(root, &path))
+            .transpose()?;
+        let id = if let Some(image) = &reference {
+            image.preview(&mut assets)?
+        } else {
+            assets.load_scene_mesh(&resolve_asset(root, &path)?)?
+        };
         let mesh = assets.mesh(id);
         let radius = mesh.radius;
         let (min, max) = mesh
@@ -85,6 +93,7 @@ impl PlacementPreview {
         materials.prepare_all(&mut assets, &frame);
         Ok(Self {
             path,
+            reference,
             assets,
             materials,
             position: Vec3::ZERO,
@@ -92,6 +101,16 @@ impl PlacementPreview {
             min,
             max,
         })
+    }
+
+    fn place(self, editor: &mut Editor, point: Vec3) -> Result<()> {
+        if let Some(reference) = self.reference {
+            editor.add_reference(reference, point)
+        } else {
+            editor.add_loaded_model(self.path, point)?;
+            editor.status = "Модель размещена".into();
+            Ok(())
+        }
     }
 
     fn anchor(&self) -> Vec3 {
@@ -168,10 +187,8 @@ impl View {
                         editor.report(Err(anyhow::anyhow!("Точка размещения вне диапазона")));
                         continue;
                     }
-                    match editor.add_loaded_model(preview.path, position) {
-                        Ok(()) => editor.status = "Модель размещена".into(),
-                        Err(error) => editor.report(Err(error)),
-                    }
+                    let result = preview.place(editor, position);
+                    editor.report(result);
                 }
                 Ok(None) => self.placement_drops.push_back((contact, job)),
                 Err(error) => editor.report(Err(error)),
@@ -183,11 +200,10 @@ impl View {
         &mut self,
         ui: &egui::Ui,
         editor: &mut Editor,
-        scene: &PreviewScene,
+        viewport: &ViewportContent<'_>,
         pointer: &Pointer,
         inside: bool,
         camera: CameraView,
-        texture: Option<TextureId>,
     ) {
         if pointer.escape {
             self.placement_drops.clear();
@@ -211,8 +227,10 @@ impl View {
             return;
         };
         let (origin, ray) = camera.ray(self.rect, cursor);
-        let hit = scene.surface_distance(origin, ray, MAX_DISTANCE);
-        let Some(contact) = placement_contact(origin, ray, hit, self.snap) else {
+        let hit = viewport.scene.surface_distance(origin, ray, MAX_DISTANCE);
+        let Some(contact) =
+            placement_contact(origin, ray, hit, self.snap.then_some(self.steps.movement))
+        else {
             return;
         };
         if astrae_assets::authoring::native::is_source(path) {
@@ -259,7 +277,7 @@ impl View {
                     {
                         self.placement_drops.push_back((contact, job));
                         editor.dragged_model = None;
-                        editor.status = "Загрузка модели для размещения…".into();
+                        editor.status = "Загрузка ресурса для размещения…".into();
                     }
                     return;
                 }
@@ -280,7 +298,7 @@ impl View {
         preview.position = position;
         let painter = ui.painter_at(self.rect);
         if !pointer.released[0]
-            && let Some(texture) = texture
+            && let Some(texture) = viewport.placement
         {
             preview.visible = true;
             painter.image(
@@ -292,11 +310,11 @@ impl View {
         }
         preview.paint(&painter, camera, self.rect, contact);
         if pointer.released[0]
-            && let Some(path) = editor.dragged_model.take()
+            && editor.dragged_model.take().is_some()
+            && let Some(preview) = self.placement_preview.take()
         {
-            let result = editor.add_loaded_model(path, position);
+            let result = preview.place(editor, position);
             editor.report(result);
-            self.placement_preview = None;
         }
     }
 }
@@ -305,7 +323,7 @@ fn bounded(position: Vec3) -> bool {
     position.is_finite() && position.abs().max_element() <= POSITION_LIMIT
 }
 
-fn placement_contact(origin: Vec3, ray: Vec3, hit: Option<f32>, snap: bool) -> Option<Vec3> {
+fn placement_contact(origin: Vec3, ray: Vec3, hit: Option<f32>, snap: Option<f32>) -> Option<Vec3> {
     let surface = hit
         .filter(|distance| (0. ..=MAX_DISTANCE).contains(distance))
         .map(|distance| origin + ray * distance)
@@ -324,11 +342,11 @@ fn placement_contact(origin: Vec3, ray: Vec3, hit: Option<f32>, snap: bool) -> O
     if !bounded(point) {
         return None;
     }
-    let snapped = (point / SNAP_STEP).round() * SNAP_STEP;
+    let Some(step) = snap else { return Some(point) };
+    let snapped = (point / step).round() * step;
     let offset = snapped - origin;
     Some(
-        if snap
-            && bounded(snapped)
+        if bounded(snapped)
             && offset.dot(ray) >= 0.
             && offset.length_squared() <= MAX_DISTANCE * MAX_DISTANCE
         {
@@ -346,13 +364,17 @@ mod tests {
     #[test]
     fn placement_prefers_the_surface_and_snaps_on_a_quarter_metre_grid() {
         let origin = Vec3::new(1.12, 10., -0.37);
-        let surface = placement_contact(origin, -Vec3::Y, Some(2.6), true);
+        let surface = placement_contact(origin, -Vec3::Y, Some(2.6), Some(0.25));
         assert_eq!(surface, Some(Vec3::new(1., 7.5, -0.25)));
-        let floor = placement_contact(origin, -Vec3::Y, None, false);
+        assert_eq!(
+            placement_contact(origin, -Vec3::Y, Some(2.6), Some(0.5)),
+            Some(Vec3::new(1., 7.5, -0.5))
+        );
+        let floor = placement_contact(origin, -Vec3::Y, None, None);
         assert_eq!(floor, Some(Vec3::new(origin.x, 0., origin.z)));
         let near_origin = Vec3::new(0.1, 1., 0.);
         assert_eq!(
-            placement_contact(near_origin, Vec3::X, Some(0.01), true),
+            placement_contact(near_origin, Vec3::X, Some(0.01), Some(0.25)),
             Some(near_origin + Vec3::X * 0.01)
         );
     }

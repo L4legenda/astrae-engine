@@ -7,7 +7,7 @@ use crate::{
         icon,
         text::{self, TextWrap},
     },
-    editor::Browser,
+    editor::Editor,
     effects::paint_button_fx,
     files::Entry,
     theme::{
@@ -17,18 +17,19 @@ use crate::{
     thumbnails::{Kind, Thumbnails},
 };
 
-use super::{Action, file_size, filename, folder_drop, menu, stem};
+use super::{Action, file_size, filename, folder_drop, menu};
 
 pub(super) fn card(
     ui: &mut Ui,
     thumbnails: &mut Thumbnails,
-    root: &Path,
-    browser: &Browser,
+    editor: &Editor,
     entry: &Entry,
+    height: f32,
     hidden: bool,
 ) -> egui::Response {
+    let browser = &editor.browser;
     let model = !entry.directory && astrae_assets::files::is_model(&entry.path);
-    let (rect, _) = ui.allocate_exact_size(vec2(CARD, CARD_HEIGHT), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(CARD, height), Sense::hover());
     let response = ui.interact(rect, ui.id().with(&entry.path), Sense::click_and_drag());
     crate::mcp::inspect::response(
         ui,
@@ -52,7 +53,13 @@ pub(super) fn card(
         Color32::from_rgb(22, 22, 29)
     };
     painter.rect_filled(rect, 10., background);
-    let inner = Rect::from_min_size(rect.min + vec2(1., 1.), vec2(CARD - 2., PREVIEW));
+    let compact = height < CARD_HEIGHT;
+    let preview_height = if compact {
+        (height - 45.).min(PREVIEW)
+    } else {
+        PREVIEW
+    };
+    let inner = Rect::from_min_size(rect.min + vec2(1., 1.), vec2(CARD - 2., preview_height));
     let top_corners = egui::CornerRadius {
         nw: 9,
         ne: 9,
@@ -66,34 +73,54 @@ pub(super) fn card(
         .to_string_lossy()
         .to_uppercase();
     let catalog = browser.catalog_item(&entry.path);
-    let name = catalog.map_or_else(|| filename(&entry.path), |item| item.label.as_str().into());
+    let meta = browser.describe(&entry.path);
+    let name = meta
+        .map(|m| m.name.as_str())
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| catalog.map(|c| c.label.as_str()))
+        .map_or_else(|| filename(&entry.path), Into::into);
+    let portrait = meta
+        .and_then(|m| m.portraits.first())
+        .map(|p| Path::new(&p.path));
     let scene = !entry.directory && astrae_assets::files::is_scene_path(&entry.path);
     let picture = !entry.directory && astrae_assets::files::is_image(&entry.path);
-    let (icon, accent, label, preview) = if entry.directory {
+    let (icon, accent, mut label, preview) = if entry.directory {
         (Icon::Folder, MUTED, "Папка".into(), None)
     } else if model {
         (
             Icon::Box,
             BLUE,
-            format!(
-                "{extension} · {}",
-                catalog
-                    .filter(|item| !item.category.is_empty())
-                    .map_or_else(|| stem(&entry.path), |item| item.category.as_str().into())
-            ),
+            if let Some(catalog) = catalog {
+                if catalog.category.is_empty() {
+                    filename(&entry.path).into_owned()
+                } else {
+                    format!("{} · {}", filename(&entry.path), catalog.category)
+                }
+            } else {
+                format!("{extension} · {}", file_size(entry.bytes))
+            },
             Some(Kind::Model),
         )
     } else if scene {
         (
             Icon::Layer,
             AMBER,
-            format!("Сцена · {}", stem(&entry.path)),
+            format!("Сцена · {}", filename(&entry.path)),
             Some(Kind::Scene),
         )
     } else if astrae_assets::files::is_dialogue(&entry.path) {
         (Icon::Dialogue, BLUE, "Диалог".to_owned(), None)
     } else if astrae_assets::files::is_character(&entry.path) {
-        (Icon::Character, AMBER, "Персонаж".to_owned(), None)
+        (
+            Icon::Character,
+            AMBER,
+            "Персонаж".to_owned(),
+            portrait.map(|_| Kind::Image),
+        )
+    } else if extension == "FOG" {
+        (Icon::Fog, BLUE, "Пресет тумана".to_owned(), None)
+    } else if entry.path.to_string_lossy().ends_with(".env.json") {
+        (Icon::Fog, GREEN, "Окружение".to_owned(), None)
     } else if picture {
         (
             Icon::Picture,
@@ -118,10 +145,24 @@ pub(super) fn card(
         )
     };
     painter.rect_filled(inner, top_corners, WELL);
-    let thumb = preview.and_then(|kind| thumbnails.image(ui.ctx(), root, &entry.path, kind));
+    let path = portrait.unwrap_or(&entry.path);
+    let open = if scene {
+        editor
+            .tabs
+            .iter()
+            .find(|tab| tab.source_path() == Some(path))
+    } else {
+        None
+    };
+    let thumb = preview
+        .and_then(|kind| thumbnails.image(ui.ctx(), &editor.root, path, kind, open))
+        .cloned();
     if let Some(thumb) = thumb {
         let size = thumb.size_vec2();
-        let area = if picture {
+        if picture && let Some(dims) = thumbnails.dimensions(path) {
+            label = format!("{extension} · {:.0} × {:.0}", dims.x, dims.y);
+        }
+        let area = if compact || picture || portrait.is_some() {
             let factor = (inner.width() / size.x).min(inner.height() / size.y);
             Rect::from_center_size(inner.center(), size * factor)
         } else {
@@ -132,18 +173,40 @@ pub(super) fn card(
         } else {
             egui::CornerRadius::ZERO
         };
+        if picture || portrait.is_some() {
+            crate::images::checker(ui, area.shrink(1.), 9.);
+        }
         egui::Image::new((thumb.id(), area.size()))
             .corner_radius(rounded)
             .paint_at(ui, area);
     } else {
-        let size = if entry.directory { 57. } else { 47. };
+        let hint_space = if preview.is_some() && compact {
+            16.
+        } else {
+            0.
+        };
+        let size = (inner.height() - hint_space - 8.).min(if entry.directory { 57. } else { 47. });
         icon::paint(
             ui,
             icon,
             if entry.directory { GOLD } else { accent },
-            inner.center(),
+            inner.center() - vec2(0., hint_space * 0.5),
             size,
         );
+        if preview.is_some() {
+            let failed = thumbnails.failed(path);
+            painter.text(
+                inner.center_bottom() - vec2(0., if compact { 2. } else { 12. }),
+                Align2::CENTER_BOTTOM,
+                if failed {
+                    "Нет превью"
+                } else {
+                    "Загрузка…"
+                },
+                FontId::proportional(11.),
+                if failed { AMBER } else { MUTED },
+            );
+        }
         if matches!(icon, Icon::File) {
             let ext = if extension.is_empty() {
                 "FILE".to_owned()
@@ -168,18 +231,27 @@ pub(super) fn card(
     text::paint(
         ui,
         Rect::from_min_max(
-            pos2(rect.left() + 8., inner.bottom() + 7.),
-            pos2(rect.right() - 8., inner.bottom() + 38.),
+            pos2(
+                rect.left() + 8.,
+                inner.bottom() + if compact { 4. } else { 7. },
+            ),
+            pos2(
+                rect.right() - 8.,
+                inner.bottom() + if compact { 21. } else { 38. },
+            ),
         ),
         &name,
         13.,
         TEXT,
-        TextWrap::Lines(2),
+        TextWrap::Lines(if compact { 1 } else { 2 }),
     );
     text::paint(
         ui,
         Rect::from_min_max(
-            pos2(rect.left() + 8., inner.bottom() + 43.),
+            pos2(
+                rect.left() + 8.,
+                inner.bottom() + if compact { 23. } else { 43. },
+            ),
             pos2(rect.right() - 8., rect.bottom() - 2.),
         ),
         &label,
@@ -195,7 +267,7 @@ pub(super) fn card(
             StrokeKind::Inside,
         );
     }
-    response
+    response.on_hover_text(format!("{}\n{} · {}", name, entry.path.display(), label))
 }
 
 pub(super) fn card_action(
@@ -216,6 +288,7 @@ pub(super) fn card_action(
         response.dnd_set_drag_payload(entry.path.clone());
         if !entry.directory
             && (astrae_assets::files::is_model(&entry.path)
+                || astrae_assets::files::is_image(&entry.path)
                 || astrae_assets::authoring::native::is_source(&entry.path))
         {
             *action = Some(Action::Drag(entry.path.clone()));

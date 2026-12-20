@@ -171,6 +171,26 @@ mod tests {
     }
 
     #[test]
+    fn browser_preview_tabs_restore_as_read_only_with_the_same_selection() {
+        let (dir, root) = crate::checks::project();
+        image::RgbaImage::new(4, 4)
+            .save(root.join("alpha.png"))
+            .unwrap();
+        let project = Project::open(dir.path()).unwrap();
+        let mut first = Editor::for_project(&project, None).unwrap();
+        first.open("models/crate.glb".into()).unwrap();
+        first.open("alpha.png".into()).unwrap();
+        let saved = first.changed_tabs().unwrap();
+        let mut reopened = Editor::for_project(&project, None).unwrap();
+        saved.restore(&mut reopened);
+        assert_eq!(reopened.tabs.len(), 2);
+        assert!(reopened.tabs[0].is_model);
+        assert!(reopened.active_tab().unwrap().is_image());
+        assert!(reopened.active_scene().is_none());
+        assert!(reopened.tabs.iter().all(|tab| !tab.dirty()));
+    }
+
+    #[test]
     fn mixed_tabs_keep_order_selection_and_survive_missing_and_renamed_files() {
         let dir = tempfile::tempdir().unwrap();
         let assets = dir.path().join("assets");

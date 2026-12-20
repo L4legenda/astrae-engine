@@ -40,6 +40,8 @@ fn tint([r, g, b]: [u8; 3]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+const LIMITS: [f32; 6] = [360., 100., 100., 255., 255., 255.];
+
 #[derive(Clone)]
 struct Picker {
     hsv: Hsva,
@@ -90,11 +92,7 @@ impl Picker {
         let Ok(x) = self.values[i].trim().replace(',', ".").parse::<f32>() else {
             return;
         };
-        let scale = match i {
-            0 => 360.,
-            1 | 2 => 100.,
-            _ => 255.,
-        };
+        let scale = LIMITS[i];
         if !(0.0..=scale).contains(&x) {
             return;
         }
@@ -113,72 +111,10 @@ impl Picker {
     }
 
     fn spectrum(&mut self, ui: &mut Ui, swatches: &[[u8; 3]], height: f32) {
-        let (bounds, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-        let plane = bounds.with_max_x(bounds.right() - 26.);
-        let strip = bounds.with_min_x(bounds.right() - 18.);
-        for (i, rect) in [plane, strip].into_iter().enumerate() {
-            let r = ui.interact(rect, ui.id().with(("spectrum", i)), Sense::click_and_drag());
-            let label = if i == 0 {
-                "Насыщенность и яркость"
-            } else {
-                "Цветовой тон"
-            };
-            r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Slider, r.enabled(), label)
-            });
-            if r.is_pointer_button_down_on()
-                && let Some(p) = r.interact_pointer_pos()
-            {
-                let mut c = self.hsv;
-                let t = ((p - rect.min) / rect.size()).clamp(Vec2::ZERO, Vec2::splat(1.));
-                if i == 0 {
-                    c.s = t.x;
-                    c.v = 1. - t.y;
-                } else {
-                    c.h = 1. - t.y;
-                }
-                self.set(c, None);
-            }
+        let mut color = self.hsv;
+        if crate::components::color::spectrum(ui, &mut color, height) {
+            self.set(color, None);
         }
-        // Interpolate a small grid instead of uploading the whole 220px plane on drag.
-        let mut mesh = egui::Mesh::default();
-        for j in 0..=16 {
-            for i in 0..=16 {
-                let (x, y) = (i as f32 / 16., j as f32 / 16.);
-                let color = tint(rgb(Hsva::new(self.hsv.h, x, 1. - y, 1.)));
-                mesh.colored_vertex(plane.lerp_inside(vec2(x, y)), color);
-                if i < 16 && j < 16 {
-                    let k = 17 * j + i;
-                    mesh.add_triangle(k, k + 1, k + 17);
-                    mesh.add_triangle(k + 1, k + 18, k + 17);
-                }
-            }
-        }
-        for j in 0..=6 {
-            let y = j as f32 / 6.;
-            let color = tint(rgb(Hsva::new(1. - y, 1., 1., 1.)));
-            let k = mesh.vertices.len() as u32;
-            mesh.colored_vertex(strip.lerp_inside(vec2(0., y)), color);
-            mesh.colored_vertex(strip.lerp_inside(vec2(1., y)), color);
-            if j < 6 {
-                mesh.add_triangle(k, k + 1, k + 2);
-                mesh.add_triangle(k + 1, k + 3, k + 2);
-            }
-        }
-        ui.painter().add(mesh);
-        let marker = plane.lerp_inside(vec2(self.hsv.s, 1. - self.hsv.v));
-        ui.painter_at(plane)
-            .circle_stroke(marker, 5.5, Stroke::new(2.0_f32, Color32::BLACK));
-        ui.painter_at(plane)
-            .circle_stroke(marker, 4., Stroke::new(1.0_f32, Color32::WHITE));
-        ui.painter().rect(
-            Rect::from_center_size(strip.lerp_inside(vec2(0.5, 1. - self.hsv.h)), vec2(24., 5.)),
-            1.,
-            Color32::WHITE,
-            Stroke::new(1.0_f32, Color32::BLACK),
-            StrokeKind::Inside,
-        );
         if height >= 160. {
             ui.label(RichText::new("Образцы").color(MUTED).size(12.));
         }
@@ -252,26 +188,37 @@ impl Picker {
                         12.,
                         MUTED,
                     );
-                    let r = input(
-                        ui,
-                        ui.id().with(i),
-                        &mut self.values[i],
-                        "",
-                        if i == 6 { 144. } else { 58. },
-                        true,
-                    );
+                    let id = ui.id().with(i);
+                    let (_, slot) = ui.allocate_space(vec2(if i == 6 { 144. } else { 58. }, 30.));
+                    let text = &mut self.values[i];
+                    let edit = widgets::field(ui, id, slot, text, "", 1., false);
+                    let r = if i == 6 {
+                        edit
+                    } else {
+                        crate::components::number::draft(
+                            ui,
+                            slot,
+                            edit,
+                            text,
+                            crate::components::number::DraftNumber::Decimal {
+                                range: 0.0..=LIMITS[i],
+                                mixed: None,
+                            },
+                        )
+                    };
                     if r.changed() {
                         self.update(i);
                     }
                     if self.invalid == Some(i) {
                         ui.painter().rect_stroke(
-                            r.rect.expand2(vec2(9., 5.)),
+                            slot,
                             5.,
                             Stroke::new(1.0_f32, theme::ERROR),
                             StrokeKind::Inside,
                         );
                     }
-                    if r.gained_focus()
+                    if i == 6
+                        && r.gained_focus()
                         && let Some(mut edit) = TextEdit::load_state(ui.ctx(), r.id)
                     {
                         edit.cursor.set_char_range(Some(CCursorRange::two(
@@ -322,7 +269,14 @@ pub(super) fn show(ctx: &Context, id: Id, s: &mut Session) {
                 let gap = if tight { 5. } else { 10. };
                 ui.spacing_mut().item_spacing = vec2(8., gap);
                 ui.horizontal(|ui| {
-                    widgets::heading(ui, "Цвет выделенного текста");
+                    widgets::heading(
+                        ui,
+                        if s.draft.selection.is_empty() {
+                            "Цвет вводимого текста"
+                        } else {
+                            "Цвет выделенного текста"
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         close = widgets::icon_button(ui, Icon::Close, "Закрыть выбор цвета · Esc")
                             .clicked();
@@ -407,7 +361,7 @@ pub(super) fn show(ctx: &Context, id: Id, s: &mut Session) {
         });
     if !close && p.invalid.is_none() && (apply || enter) {
         let mut next = s.draft.clone();
-        next.paint(|f| f.color = Some(rgb(p.hsv)));
+        s.style(&mut next, |f| f.color = Some(rgb(p.hsv)));
         s.edit(next, None, ctx.input(|i| i.time));
         close = true;
     }

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "title": "Astrae-engine",
+  "asset_root": "assets",
+  "scenes": [
+    {
+      "file": "scene.json",
+      "uid": "fd19a784-5997-408d-83c1-b5bb9ab3e958"
+    }
+  ],
+  "catalog": []
+}

@@ -85,6 +85,10 @@ impl Scan {
             }
             _ => return Ok(None),
         };
+        ensure!(
+            root.join(&path).is_dir() || !files::pair::sidecar(&path),
+            "Укажите основной файл GLB"
+        );
         if let Some(to) = &to {
             ensure!(!to.starts_with(&path), "Нельзя перенести папку внутрь себя");
             vacant(root, to)?;
@@ -166,7 +170,9 @@ impl Scan {
                 }
             })?;
         for (p, from) in on_disk {
-            refs.push(json!({"path":rel(&from),"asset":rel(&p),"fixed":native::is_packed(&from)||kinds::is_model(&from)}));
+            let fixed = native::is_packed(&from)
+                || (kinds::is_model(&from) && !(directory && from.starts_with(path)));
+            refs.push(json!({"path":rel(&from),"asset":rel(&p),"fixed":fixed}));
         }
         task.check()?;
         let plan = if let Some(to) = &self.to {
@@ -234,6 +240,10 @@ impl Prepared {
             )),
             Command::AssetMove(_) => {
                 let to = self.to.clone().context("Нет назначения")?;
+                let mut moved = vec![json!({"from":rel(&p),"to":rel(&to)})];
+                if let Some(side) = companion(&root, &p)? {
+                    moved.push(json!({"from":rel(&side),"to":rel(&to.with_extension("editdata"))}));
+                }
                 let result = ed.move_file_checked(&p, &to, || {
                     self.recheck(&root)?;
                     Ok(self.plan.take())
@@ -248,7 +258,8 @@ impl Prepared {
                     },
                     Err(e) => return Err(e),
                 };
-                reply.effects = json!({"moved":[{"from":rel(&p),"to":rel(&to)}],"written_files":written,"references":self.refs});
+                reply.effects =
+                    json!({"moved":moved,"written_files":written,"references":self.refs});
                 Ok(index_status(ed, reply))
             }
             Command::AssetTrash(_) => {
@@ -261,13 +272,14 @@ impl Prepared {
                 }
                 self.recheck(&root)?;
                 let entry = files::trash::remove(&root, &p)?;
+                let trashed = entry.paths().iter().map(|p| rel(p)).collect::<Vec<_>>();
                 let id = ed.remember_deletion(entry, None);
                 if ed.browser.selected.as_ref() == Some(&p) {
                     ed.browser.selected = None;
                 }
                 ed.refresh_after_change("Файл перемещён в корзину");
                 let mut reply = Reply::ok(json!({"path":rel(&p),"deletion_id":id}));
-                reply.effects = json!({"trashed":[rel(&p)]});
+                reply.effects = json!({"trashed":trashed});
                 Ok(index_status(ed, reply))
             }
             Command::TabSave(a) => {

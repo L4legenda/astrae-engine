@@ -12,11 +12,17 @@ use astrae_assets::{
 };
 use bevy_scene_format::Scene;
 
-use super::scan;
+use super::{pair, scan};
 
 pub fn duplicate(root: &Path, relative: &Path) -> Result<PathBuf> {
     let original = resolve_asset(root, relative)?;
-    ensure!(original.is_file(), "Выберите файл для дублирования");
+    ensure!(
+        original.is_file() && !pair::sidecar(relative),
+        "Выберите основной файл для дублирования"
+    );
+    if let Some((game, edit)) = pair::read(&original)? {
+        return pair::publish(root, relative, &game, &edit, Some(1));
+    }
     let directory = original.parent().context("Отсутствует папка файла")?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     if native::is_source(relative) && native::legacy_json(&original)?.is_none() {
@@ -42,8 +48,15 @@ pub(crate) fn import_file(root: &Path, folder: &Path, source: &Path) -> Result<P
         "Имя файла не поддерживается в проекте"
     );
     let target = project_files::destination(root, &relative)?;
+    ensure!(
+        !pair::sidecar(source),
+        "Перетащите GLB вместе с файлом правок"
+    );
     if target == source.canonicalize()? {
         return Ok(relative);
+    }
+    if let Some((game, edit)) = pair::read(source)? {
+        return pair::publish(root, &relative, &game, &edit, Some(0));
     }
     let mut temporary =
         tempfile::NamedTempFile::new_in(target.parent().context("Нет папки назначения")?)?;
@@ -57,6 +70,25 @@ fn persist_copy(
     mut temporary: tempfile::NamedTempFile,
     first_number: usize,
 ) -> Result<PathBuf> {
+    temporary.as_file().sync_all()?;
+    for number in first_number.. {
+        let copy = copy_name(relative, number)?;
+        let destination = project_files::destination(root, &copy)?;
+        if project_files::is_glb(&copy) && !pair::free(&destination.with_extension("editdata"))? {
+            continue;
+        }
+        match temporary.persist_noclobber(destination) {
+            Ok(_) => return Ok(copy),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                temporary = error.file;
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    unreachable!()
+}
+
+pub(super) fn copy_name(relative: &Path, number: usize) -> Result<PathBuf> {
     let name = relative
         .file_name()
         .context("Отсутствует имя файла")?
@@ -72,24 +104,12 @@ fn persist_copy(
     };
     let (stem, extension) = name.split_at(split);
     let parent = relative.parent().unwrap_or(Path::new(""));
-    temporary.as_file().sync_all()?;
-    for number in first_number.. {
-        let suffix = match number {
-            0 => String::new(),
-            1 => " — копия".into(),
-            _ => format!(" — копия {number}"),
-        };
-        let copy = parent.join(format!("{stem}{suffix}{extension}"));
-        let destination = project_files::destination(root, &copy)?;
-        match temporary.persist_noclobber(destination) {
-            Ok(_) => return Ok(copy),
-            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
-                temporary = error.file;
-            }
-            Err(error) => return Err(error.error.into()),
-        }
-    }
-    unreachable!()
+    let suffix = match number {
+        0 => String::new(),
+        1 => " — копия".into(),
+        _ => format!(" — копия {number}"),
+    };
+    Ok(parent.join(format!("{stem}{suffix}{extension}")))
 }
 
 pub fn document_references(document: &Document, index: &Index, root: &Path, target: &Path) -> bool {
@@ -138,31 +158,9 @@ pub(crate) fn references_many(
     if targets.is_empty() {
         return Ok(vec![]);
     }
-    let mut textures = Vec::new();
-    for (id, target) in targets.iter().enumerate() {
-        if target
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "png"
-                        | "jpeg"
-                        | "jpg"
-                        | "webp"
-                        | "gif"
-                        | "bmp"
-                        | "tga"
-                        | "tif"
-                        | "tiff"
-                        | "ico"
-                        | "exr"
-                        | "hdr"
-                )
-            })
-        {
-            textures.push((id, resolve_asset(root, target)?));
-        }
+    let mut textures = std::collections::HashMap::new();
+    for target in targets.iter().filter(|path| super::is_texture(path)) {
+        textures.insert(resolve_asset(root, target)?, target);
     }
     let mut result = Vec::new();
     for entry in scan(root)?.into_iter().filter(|e| !e.directory) {
@@ -211,10 +209,15 @@ pub(crate) fn references_many(
                     collect(&mut |target| Ok(doc.remap(target, target)))?;
                 }
                 SceneFormat::Flat if project_files::is_model(&entry.path) => {
-                    for (id, path) in &textures {
-                        check()?;
-                        if astrae_assets::model::references_external_texture(&absolute, path)? {
-                            result.push((targets[*id].clone(), entry.path.clone()));
+                    if !textures.is_empty() {
+                        let mut seen = std::collections::HashSet::new();
+                        for path in astrae_assets::model::external_texture_paths(&absolute)? {
+                            check()?;
+                            if let Some(&target) = textures.get(&path)
+                                && seen.insert(target)
+                            {
+                                result.push((target.clone(), entry.path.clone()));
+                            }
                         }
                     }
                 }

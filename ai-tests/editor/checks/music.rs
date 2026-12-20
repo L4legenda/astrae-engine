@@ -4,6 +4,28 @@ use astrae_music::{Draft, Style};
 use egui::{Frame, Pos2, RawInput, Rect, vec2};
 use std::path::Path;
 
+#[test]
+fn window_moves_hold_the_wave_without_rewinding_playback() {
+    let mut motion = art::Motion::default();
+    let initial = motion.sample(1., true, 59.9, [0.1; 3]);
+    for (now, cursor) in [(1.02, 59.92), (1.18, 0.08), (2.5, 1.4)] {
+        motion.moved = true;
+        assert_eq!(motion.sample(now, true, cursor, [1.; 3]), initial);
+        assert_eq!(motion.sample(now + 0.01, true, cursor, [0.; 3]), initial);
+    }
+    let resumed = motion.sample(3., true, 1.9, [1.; 3]);
+    assert!((0. ..=0.034).contains(&(resumed.0 - initial.0)));
+    assert!(resumed.0 > initial.0);
+    assert!(resumed.1[0] > 0.1 && resumed.1[0] < 0.5);
+    assert_eq!(motion.sample(4., false, 1.9, [1.; 3]), resumed);
+    let mut player = Player {
+        motion,
+        ..Default::default()
+    };
+    player.seek(0.5);
+    assert_eq!(player.motion.sample(5., true, 30., [0.; 3]).0, 30.);
+}
+
 fn poll(music: &mut Music, editor: &Editor, ctx: &Context, until: impl Fn(&Music) -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(8);
     loop {
@@ -158,6 +180,39 @@ fn both_local_render_and_external_publication_reach_the_drawer() {
 }
 
 #[test]
+fn composer_numbers_edit_the_score_and_respect_the_tempo_limit() {
+    use egui::{Event, MouseWheelUnit, TouchPhase, pos2};
+    let ctx = Context::default();
+    theme::style(&ctx);
+    let mut music = Music::default();
+    music.new_track();
+    let mut time = 0.;
+    let mut frame = |events| {
+        time += 1. / 60.;
+        let mut input = raw([300, 550], 1., time);
+        input.events = events;
+        let _ = ctx.run_ui(input, |ui| music.composer(ui, ui.max_rect()));
+        let score = &music.form.as_ref().unwrap().score;
+        (score.bpm, score.bars)
+    };
+    let wheel = |n| Event::MouseWheel {
+        unit: MouseWheelUnit::Line,
+        delta: vec2(0., n),
+        phase: TouchPhase::Move,
+        modifiers: Modifiers::NONE,
+    };
+    let bpm = Event::PointerMoved(pos2(245., 246.));
+    let bars = Event::PointerMoved(pos2(245., 296.));
+    frame(vec![]);
+    frame(vec![bpm.clone()]);
+    assert_eq!(frame(vec![wheel(1.)]), (49., 8));
+    frame(vec![bars]);
+    assert_eq!(frame(vec![wheel(100.)]), (49., 61));
+    frame(vec![bpm]);
+    assert_eq!(frame(vec![wheel(-100.)]), (30., 37));
+}
+
+#[test]
 fn keyboard_and_pointer_operate_the_real_drawer() {
     use egui::{Event, PointerButton, pos2};
     let (dir, _) = crate::checks::project();
@@ -176,7 +231,7 @@ fn keyboard_and_pointer_operate_the_real_drawer() {
         .unwrap();
     shell.music.select(i);
     shell.music.player.decoded = Some(Decoded::read(&shell.music.song().unwrap().file).unwrap());
-    shell.music.expanded = true;
+    shell.music.height = Some(600.);
     let mut time = 0.;
     let mut step = |shell: &mut Shell, editor: &mut Editor, events: Vec<Event>| {
         time += 1. / 30.;
@@ -204,16 +259,15 @@ fn keyboard_and_pointer_operate_the_real_drawer() {
     assert!(shell.music.open);
     assert!(!editor.browser.visible);
     shell.drawer_progress = 1.;
-    click(&mut shell, &mut editor, pos2(845., 42.));
-    assert!(shell.music.replay.is_some());
+    shell.music.replay = Some(0.);
     click(&mut shell, &mut editor, pos2(768., 366.));
     assert!(shell.music.replay.is_none());
     assert!((0.4..0.6).contains(&shell.music.player.position));
     click(&mut shell, &mut editor, pos2(426., 533.));
     assert!(!shell.music.player.repeat);
-    click(&mut shell, &mut editor, pos2(1080., 533.));
+    click(&mut shell, &mut editor, pos2(1070., 533.));
     assert!((0.4..0.65).contains(&shell.music.player.volume));
-    click(&mut shell, &mut editor, pos2(980., 41.));
+    click(&mut shell, &mut editor, pos2(134., 533.));
     assert!(shell.music.form.is_some());
     click(&mut shell, &mut editor, pos2(218., 208.));
     assert!(
@@ -337,9 +391,12 @@ fn music_drawer_gpu() {
     let mut renderer = egui_wgpu::Renderer::new(&gpu.device, format, Default::default());
     crate::effects::install_buttons(&mut renderer, &gpu.device, format, false);
     crate::effects::install_stars(&mut renderer, &gpu.device, format);
+    crate::effects::install_music(&mut renderer, &gpu.device, format);
+    let playback = std::env::var("ASTRAE_MUSIC_PLAYBACK").ok();
 
     for (name, size, dpi) in [
         ("library", [1400, 660], 1.),
+        ("playback", [1400, 660], 1.),
         ("creation", [1320, 640], 1.),
         ("replay", [1240, 580], 1.),
         ("composer", [1160, 608], 1.),
@@ -362,10 +419,19 @@ fn music_drawer_gpu() {
         };
         let music = &mut shell.music;
         music.open = true;
-        music.expanded = true;
+        music.height = Some(size[1] as f32);
         if name != "empty" {
             music.songs = songs.clone();
-            let i = if name == "master" {
+            let i = if name == "playback"
+                && let Some(title) = &playback
+            {
+                Some(
+                    songs
+                        .iter()
+                        .position(|s| s.title == *title)
+                        .expect("playback track"),
+                )
+            } else if name == "master" {
                 songs.iter().position(|s| s.score.is_none())
             } else {
                 songs
@@ -379,6 +445,11 @@ fn music_drawer_gpu() {
             music.player.decoded = Some(Decoded::read(&song.file).unwrap());
             music.player.position = 0.355;
             match name {
+                "playback" => {
+                    // Drive the cursor at a fixed rate without opening an audio device.
+                    music.player.paused = false;
+                    music.player.position = 0.;
+                }
                 "creation" => {
                     music.player.stop();
                     music.job = Some(Creation {
@@ -422,13 +493,24 @@ fn music_drawer_gpu() {
             None
         };
         let duration = shell.music.replay_seconds();
-        let frames = if animation.is_some() {
+        let frames = if name == "playback" {
+            if playback.is_some() { 239 } else { 3 }
+        } else if animation.is_some() {
             (duration * 20.) as usize + 13
         } else {
             0
         };
+        let mut previous = Vec::new();
         for index in 0..=frames {
-            let now = if index == 0 {
+            let now = if name == "playback" {
+                let t = index as f64 / 30.;
+                let seconds = shell.music.song().unwrap().seconds;
+                shell.music.player.position = (t / seconds).fract() as f32;
+                if playback.is_none() && index == 3 {
+                    shell.music.player.paused = true;
+                }
+                20. + t
+            } else if index == 0 {
                 20.
             } else {
                 let start = 21.;
@@ -442,7 +524,15 @@ fn music_drawer_gpu() {
                     &ctx,
                     &mut shell,
                     &mut editor,
-                    raw(size, dpi, now + i as f64 * 0.02),
+                    raw(
+                        size,
+                        dpi,
+                        if name == "playback" {
+                            now
+                        } else {
+                            now + i as f64 * 0.02
+                        },
+                    ),
                 );
                 assert!((out.pixels_per_point - dpi).abs() < 0.01);
                 for (id, delta) in &out.textures_delta.set {
@@ -479,6 +569,30 @@ fn music_drawer_gpu() {
             gpu.queue
                 .submit(buffers.into_iter().chain([encoder.finish()]));
             let pixels = target.rgba(&gpu).unwrap();
+            if name == "playback" && playback.is_none() {
+                // Only the shader is visible in this strip (no title or playhead).
+                let strip: Vec<_> = pixels
+                    .chunks_exact(size[0] as usize * 4)
+                    .skip(90)
+                    .take(90)
+                    .flat_map(|row| &row[480 * 4..])
+                    .copied()
+                    .collect();
+                if index == 3 {
+                    assert!(strip == previous, "waves moved on pause");
+                } else if index > 0 {
+                    let changed = strip
+                        .iter()
+                        .zip(&previous)
+                        .filter(|(a, b)| a.abs_diff(**b) > 3)
+                        .count();
+                    assert!(changed > strip.len() / 100, "waves did not animate");
+                }
+                previous = strip;
+                if index > 0 {
+                    continue;
+                }
+            }
             if index > 0
                 && let Some(encoder) = animation.as_mut()
             {
@@ -504,8 +618,13 @@ fn music_drawer_gpu() {
             if let Some(folder) = std::env::var_os("ASTRAE_MUSIC_PREVIEW_DIR") {
                 let folder = PathBuf::from(folder);
                 std::fs::create_dir_all(&folder).unwrap();
+                let file = if name == "playback" && playback.is_some() {
+                    format!("{name}-{index:03}.png")
+                } else {
+                    format!("{name}.png")
+                };
                 image::save_buffer(
-                    folder.join(format!("{name}.png")),
+                    folder.join(file),
                     &pixels,
                     size[0],
                     size[1],

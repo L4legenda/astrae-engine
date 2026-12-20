@@ -129,6 +129,14 @@ pub(super) fn navigation(
             galley,
             TEXT,
         );
+        if super::folder_drop(&response, path, action) {
+            path_ui.painter().rect_stroke(
+                rect,
+                6.,
+                egui::Stroke::new(1.5_f32, crate::theme::GOLD),
+                egui::StrokeKind::Inside,
+            );
+        }
         if response.clicked() {
             *action = Some(Action::Enter(path.to_owned()));
         }

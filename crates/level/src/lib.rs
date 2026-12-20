@@ -187,7 +187,9 @@ pub fn load_with_pivots(
         if !visible {
             continue;
         }
-        if let Some(relative) = &node.mesh {
+        if let Some(relative) = &node.mesh
+            && !astrae_assets::files::is_image_reference(relative)
+        {
             let model_path = astrae_assets::authoring::resolve_asset_ref(
                 root,
                 relative,

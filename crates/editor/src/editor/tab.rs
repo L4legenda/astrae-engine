@@ -80,6 +80,16 @@ impl Tab {
         }
     }
 
+    pub(crate) fn is_image(&self) -> bool {
+        self.path
+            .as_deref()
+            .is_some_and(astrae_assets::files::is_image)
+    }
+
+    pub(crate) fn is_preview(&self) -> bool {
+        self.is_model || self.is_image()
+    }
+
     pub(crate) fn projected(&self) -> bool {
         self.projected
     }
@@ -125,22 +135,49 @@ impl Tab {
     }
 
     pub(super) fn remap_assets(&mut self, old: &Path, new: &Path) {
-        if let Some(source) = &mut self.imported_from {
+        // A registry change can map an internal missing-file placeholder back
+        // to a path that the document already holds. Keep its revision stable.
+        let mut changed = false;
+        if let Some(source) = &mut self.imported_from
+            && source.starts_with(old)
+        {
             *source = files::mapped(source, old, new);
+            changed = true;
         }
-        if let Some(path) = &mut self.path {
+        let preview = self.is_preview();
+        if let Some(path) = &mut self.path
+            && path.starts_with(old)
+        {
             *path = files::mapped(path, old, new);
+            changed = true;
+            if preview {
+                let name = if self.is_model {
+                    path.file_stem()
+                } else {
+                    path.file_name()
+                };
+                if let Some(name) = name {
+                    self.document.name = name.to_string_lossy().into_owned();
+                    if self.is_model
+                        && let Some(node) = self.document.nodes.first_mut()
+                    {
+                        node.name.clone_from(&self.document.name);
+                    }
+                }
+            }
         }
-        files::remap(&mut self.document, old, new);
+        changed |= files::remap(&mut self.document, old, new);
         for doc in self
             .saved
             .iter_mut()
             .chain(&mut self.undo)
             .chain(&mut self.redo)
         {
-            files::remap(doc, old, new);
+            changed |= files::remap(doc, old, new);
         }
-        self.mark_scene_changed();
+        if changed {
+            self.mark_scene_changed();
+        }
     }
 
     #[cfg(test)]
@@ -149,7 +186,7 @@ impl Tab {
     }
 
     pub fn dirty(&self) -> bool {
-        !self.is_model
+        !self.is_preview()
             && self.saved.as_ref().is_none_or(|saved| {
                 let current = &self.document;
                 // Undo keeps the source metadata for restoring opaque native entities.
@@ -289,6 +326,27 @@ impl Tab {
             self.selection.prune(&self.document);
         }
     }
+    pub(super) fn insert_model(
+        &mut self,
+        root: &Path,
+        path: PathBuf,
+        position: Vec3,
+    ) -> anyhow::Result<()> {
+        let name = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let mut node = Node::new(self.next_id, name, Some(path));
+        node.transform.translation = position.into();
+        // Only install the node and its undo entry once all references resolve.
+        let mut document = self.document.clone();
+        document.nodes.push(node);
+        document.bind_assets(root)?;
+        self.replace_scene(document, self.next_id);
+        Ok(())
+    }
+
     pub fn insert(&mut self, name: String, mesh: Option<PathBuf>, position: Vec3) {
         let mut node = Node::new(self.next_id, name, mesh);
         node.transform.translation = position.into();

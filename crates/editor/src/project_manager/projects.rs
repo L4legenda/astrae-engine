@@ -16,6 +16,9 @@ use crate::{
 
 use super::starter;
 
+const GUIDE_NAME: &str = "AGENTS.md";
+const PROJECT_GUIDE: &[u8] = include_bytes!("../../templates/project-agents.md");
+
 pub struct Project {
     pub root: PathBuf,
     pub name: String,
@@ -82,6 +85,11 @@ impl Project {
             }
         };
         let asset_root = Self::resolve_assets(&root, &manifest.asset_root)?;
+        // Older projects can be read-only or already have their own instructions.
+        let guide = root.join(GUIDE_NAME);
+        if fs::symlink_metadata(&guide).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            let _ = files::atomic_create(&guide, PROJECT_GUIDE);
+        }
         Ok(Self {
             root,
             name: manifest.title.clone(),
@@ -164,6 +172,7 @@ impl Project {
             .map(|model| (assets.join(model.file), model.bytes))
             .chain([
                 (assets.join(starter::STARTER), scene.as_slice()),
+                (root.join(GUIDE_NAME), PROJECT_GUIDE),
                 (manifest_path.clone(), manifest_bytes.as_slice()),
             ])
         {
@@ -321,6 +330,22 @@ impl Store {
         self.update(|entries| entries.remember(project))?;
         Ok(())
     }
+
+    pub(crate) fn rename_recent(&self, root: &Path, name: &str) -> Result<()> {
+        if self
+            .read()?
+            .entries
+            .iter()
+            .any(|entry| entry.path == root && entry.name != name)
+        {
+            self.update(|list| {
+                if let Some(entry) = list.entries.iter_mut().find(|e| e.path == root) {
+                    entry.name = name.into();
+                }
+            })?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +359,10 @@ mod tests {
     fn creates_a_native_starter_and_preserves_an_existing_project() {
         let temp = tempfile::tempdir().unwrap();
         let project = Project::create(temp.path(), "Orbit", true, false).unwrap();
+        assert_eq!(
+            fs::read(project.root.join("AGENTS.md")).unwrap(),
+            PROJECT_GUIDE
+        );
         assert_eq!(Project::open(&project.root).unwrap().name, "Orbit");
         let reopened = Project::open(&project.manifest_path).unwrap();
         assert_eq!(reopened.root, project.root);
@@ -355,6 +384,10 @@ mod tests {
     fn starter_loads_all_meshes_without_overwriting_the_selected_folder() {
         let temp = tempfile::tempdir().unwrap();
         let project = Project::create(temp.path(), "Orbit", false, true).unwrap();
+        assert_eq!(
+            fs::read(project.root.join("AGENTS.md")).unwrap(),
+            PROJECT_GUIDE
+        );
         let assets = project.root.join("assets");
         let doc = Document::read(&assets.join(STARTER)).unwrap();
         assert_eq!(doc.nodes.len(), 3);
@@ -368,6 +401,28 @@ mod tests {
     }
 
     #[test]
+    fn opening_an_existing_project_only_adds_missing_instructions() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = Project::create(temp.path(), "Orbit", true, false).unwrap();
+        let guide = project.root.join("AGENTS.md");
+        fs::remove_file(&guide).unwrap();
+        assert!(Project::available(&project.root));
+        assert!(!guide.exists());
+        Project::open(&project.manifest_path).unwrap();
+        assert_eq!(fs::read(&guide).unwrap(), PROJECT_GUIDE);
+
+        let custom = "Инструкции команды\r\n";
+        fs::write(&guide, custom).unwrap();
+        Project::open(&project.root).unwrap();
+        assert_eq!(fs::read_to_string(&guide).unwrap(), custom);
+
+        fs::remove_file(&guide).unwrap();
+        fs::create_dir(&guide).unwrap();
+        Project::open(&project.root).unwrap();
+        assert!(guide.is_dir());
+    }
+
+    #[test]
     fn legacy_project_gets_a_manifest_and_opens_the_first_registered_scene() {
         let temp = tempfile::tempdir().unwrap();
         let assets = temp.path().join("assets");
@@ -378,6 +433,10 @@ mod tests {
         }
         let project = Project::open(temp.path()).unwrap();
         assert!(project.manifest_path.is_file());
+        assert_eq!(
+            fs::read(temp.path().join("AGENTS.md")).unwrap(),
+            PROJECT_GUIDE
+        );
         assert_eq!(
             project.manifest.startup_scene(&project.asset_root),
             Some("main.scene".into())
@@ -490,11 +549,51 @@ mod tests {
         for text in [
             r#"{"version":2,"title":"New version","asset_root":"assets"}"#,
             r#"{"version":1,"title":"Invalid path","asset_root":"../assets"}"#,
+            r#"{"version":1,"title":"No assets","asset_root":"missing"}"#,
             r#"{"version":1,"title":"Invalid scene","asset_root":"assets","scenes":[{"file":"../escape.scene"}]}"#,
         ] {
             fs::write(&path, text).unwrap();
             assert!(Project::open(temp.path()).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            assert!(!temp.path().join("AGENTS.md").exists());
+        }
+    }
+
+    #[test]
+    fn renaming_a_project_preserves_recent_order_and_favourites() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = Project::create(tmp.path(), "Mercury", true, false).unwrap();
+        let second = Project::create(tmp.path(), "Terra", true, false).unwrap();
+        let store = Store(tmp.path().join("settings/recent.json"));
+        store.remember(&first).unwrap();
+        store.remember(&second).unwrap();
+        let before = store
+            .update(|list| {
+                list.entries
+                    .iter_mut()
+                    .find(|e| e.path == first.root)
+                    .unwrap()
+                    .favorite = true;
+            })
+            .unwrap();
+        store.rename_recent(&first.root, "Меркурий").unwrap();
+        store
+            .rename_recent(&tmp.path().join("unknown"), "Unknown")
+            .unwrap();
+        let after = store.read().unwrap();
+        assert_eq!(after.entries.len(), 2);
+        for (old, new) in before.entries.iter().zip(&after.entries) {
+            assert_eq!(old.path, new.path);
+            assert_eq!(old.favorite, new.favorite);
+            assert_eq!(old.opened, new.opened);
+            assert_eq!(
+                new.name,
+                if new.path == first.root {
+                    "Меркурий"
+                } else {
+                    "Terra"
+                }
+            );
         }
     }
 

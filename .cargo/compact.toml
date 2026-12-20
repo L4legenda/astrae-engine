@@ -1,4 +1,4 @@
-# Opt in with cargo --config .cargo/compact.toml build --workspace.
+# Included by .cargo/config.toml. Use .cargo/local.toml for local overrides.
 # Keep line numbers for local backtraces. The test profile inherits dev.
 [profile.dev]
 debug = "line-tables-only"

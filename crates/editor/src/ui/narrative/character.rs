@@ -132,7 +132,7 @@ fn image(ui: &Ui, r: Rect, assets: &mut Assets, path: &str) {
     ui.painter().rect_filled(r, 12., WELL);
     if let Some(texture) = assets
         .images
-        .image(ui.ctx(), assets.root, Path::new(path), Kind::Image)
+        .image(ui.ctx(), assets.root, Path::new(path), Kind::Image, None)
     {
         let size = texture.size_vec2();
         let rect = Rect::from_center_size(r.center(), size * (r.size() / size).min_elem());
@@ -660,7 +660,7 @@ fn layout_character(
                 // Decode dropped images during the eclipse.
                 assets
                     .images
-                    .image(ui.ctx(), assets.root, Path::new(&p.path), Kind::Image);
+                    .image(ui.ctx(), assets.root, Path::new(&p.path), Kind::Image, None);
             }
             transition_tile(
                 ui,

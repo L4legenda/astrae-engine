@@ -331,15 +331,8 @@ fn test_values(
                             Value::Number(n) => {
                                 let input = inputs.entry(id).or_insert_with(|| n.to_string());
                                 let rect = ui.allocate_space(vec2(116., 36.)).1;
-                                let field = widgets::field(
-                                    ui,
-                                    ui.id().with("number"),
-                                    rect,
-                                    input,
-                                    "0",
-                                    1.,
-                                    false,
-                                );
+                                let field =
+                                    widgets::integer(ui, ui.id().with("number"), rect, input);
                                 if let Ok(number) = input.trim().parse() {
                                     value = Value::Number(number);
                                     changed = field.changed();

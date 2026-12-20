@@ -10,6 +10,7 @@ mod placement;
 use crate::{
     editor::{Editor, Tab},
     navigation::{CameraView, FocusFlight, Navigation, Navigator},
+    project_manifest::settings::{SnapSteps, Viewport},
     selection::Target,
     transform::TransformDrag,
     transform_panel::TransformPanel,
@@ -39,6 +40,7 @@ pub struct View {
     pub shading: EditorShading,
     pub local_space: bool,
     pub snap: bool,
+    pub steps: SnapSteps,
     free: CameraView,
     viewed_tab: Option<u64>,
     pub(crate) placement_preview: Option<placement::PlacementPreview>,
@@ -57,13 +59,20 @@ pub struct View {
 
 impl Default for View {
     fn default() -> Self {
+        Self::for_project(Viewport::default())
+    }
+}
+
+impl View {
+    pub(crate) fn for_project(settings: Viewport) -> Self {
         Self {
             rect: Rect::NOTHING,
             tool: Tool::Select,
-            grid: true,
-            shading: EditorShading::Solid,
-            local_space: false,
-            snap: false,
+            grid: settings.grid,
+            shading: settings.shading.into(),
+            local_space: settings.local_space,
+            snap: settings.snap,
+            steps: settings.steps,
             free: CameraView::default(),
             viewed_tab: None,
             placement_preview: None,
@@ -80,9 +89,23 @@ impl Default for View {
             camera_card_visible: false,
         }
     }
-}
+    /// An unrelated preference must not reset temporary toolbar choices.
+    pub(crate) fn update_defaults(&mut self, old: Viewport, new: Viewport) {
+        if old.grid != new.grid {
+            self.grid = new.grid;
+        }
+        if old.shading != new.shading {
+            self.shading = new.shading.into();
+        }
+        if old.local_space != new.local_space {
+            self.local_space = new.local_space;
+        }
+        if old.snap != new.snap {
+            self.snap = new.snap;
+        }
+        self.steps = new.steps;
+    }
 
-impl View {
     pub(crate) fn gesture_active(&self) -> bool {
         self.drag.is_some()
             || self.marquee.is_some()
@@ -104,6 +127,11 @@ impl View {
         view.free.pivot = Vec3::ZERO;
         view.free.distance = 3.;
         view
+    }
+
+    pub(crate) fn reset_model_camera(&mut self) {
+        self.navigation = None;
+        self.set_free_camera(Self::model_view().free);
     }
 
     pub fn bind_tab(&mut self, editor: &mut Editor) {

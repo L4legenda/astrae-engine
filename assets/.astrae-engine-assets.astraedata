@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "assets": {
+    "828a7124-3368-4437-ba9c-3dd3dd3a1ff4": {
+      "path": "orb.glb",
+      "size": 12020,
+      "hash": "f9c3421ed3accef7c77012c3408b46fbb707b39eacd764460cf7db38869f372b"
+    },
+    "a30ce9cc-502e-4c11-a956-aee0e5d13876": {
+      "path": "crate.glb",
+      "size": 1660,
+      "hash": "488e31d204062e2eb942134e004c8117555c9fec252a7c8f0614a5d3b7281b84"
+    },
+    "dad808d2-0404-4ab1-b7d9-840db2b621c4": {
+      "path": "spire.glb",
+      "size": 1548,
+      "hash": "81d46a5ebe98b974a472c9aed3a76b684b1f8220a55550bfbf892293c1cf756b"
+    },
+    "fd19a784-5997-408d-83c1-b5bb9ab3e958": {
+      "path": "scene.json",
+      "size": 14732,
+      "hash": "f80682ffad0bc791dd76c2504c8de9c8b1dde043e9a757cc0058033f7daee850"
+    }
+  }
+}

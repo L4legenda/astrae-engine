@@ -26,7 +26,7 @@ pub fn target(t: Target) -> Value {
     }
 }
 fn scene(t: &Tab) -> Value {
-    json!({"tab_id":t.id,"kind":if t.is_model{"model"}else{"scene"},"name":t.document.name,
+    json!({"tab_id":t.id,"kind":if t.is_model{"model"}else if t.is_image(){"image"}else{"scene"},"name":t.document.name,
         "path":t.source_path().map(rel),"dirty":t.dirty_for_display(),"revision":t.draft_revision(),
         "requires_save_as":t.projected()||t.path.is_none(),"undo":t.has_history(false),"redo":t.has_history(true),
         "selection":t.selection.targets().map(target).collect::<Vec<_>>()})
@@ -148,7 +148,7 @@ pub(super) fn save(
     let old = before["path"].as_str().map(PathBuf::from);
     let result = if let Some(i) = ed.tab_index(id) {
         let tab = &ed.tabs[i];
-        ensure!(!tab.is_model, "Модель доступна только для просмотра");
+        ensure!(!tab.is_preview(), "Ресурс доступен только для просмотра");
         let path = match &a.path {
             Some(path) => assets::checked(&ed.root, path)?,
             None if tab.projected() || tab.path.is_none() => {

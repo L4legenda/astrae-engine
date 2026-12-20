@@ -11,10 +11,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::files::{self, Entry};
 
+pub mod settings;
+use settings::Settings;
+
 pub use astrae_assets::project::MANIFEST as FILE_NAME;
 const VERSION: u32 = 1;
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     version: u32,
@@ -25,6 +28,8 @@ pub struct Manifest {
     /// launch that game instead of the generic static scene viewer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game: Option<String>,
+    #[serde(default, skip_serializing_if = "Settings::is_default")]
+    pub settings: Settings,
     #[serde(default)]
     scenes: Vec<Scene>,
     #[serde(default)]
@@ -57,6 +62,7 @@ impl Manifest {
             title,
             asset_root: "assets".into(),
             game: None,
+            settings: Settings::default(),
             scenes: Vec::new(),
             catalog: Vec::new(),
         }
@@ -66,7 +72,7 @@ impl Manifest {
         Self::read_current(path).map(|(manifest, _)| manifest)
     }
 
-    fn read_current(path: &Path) -> Result<(Self, Revision)> {
+    pub(crate) fn read_current(path: &Path) -> Result<(Self, Revision)> {
         let bytes = fs::read(path).with_context(|| format!("Чтение {}", path.display()))?;
         let manifest: Self =
             serde_json::from_slice(&bytes).with_context(|| format!("Разбор {}", path.display()))?;
@@ -83,6 +89,7 @@ impl Manifest {
             self.version
         );
         ensure!(!self.title.trim().is_empty(), "Название проекта пустое");
+        self.settings.validate()?;
         ensure!(
             portable_path(&self.asset_root),
             "Папка ресурсов должна задаваться путём внутри проекта"
@@ -128,6 +135,21 @@ impl Manifest {
         if !self.scenes.iter().any(|scene| scene.file == file) {
             self.scenes.push(Scene { file, uid: None });
         }
+    }
+
+    pub fn scene_paths(&self) -> impl Iterator<Item = &Path> {
+        self.scenes.iter().map(|scene| scene.file.as_path())
+    }
+
+    /// Keep the existing UUID and the relative order of all other scenes.
+    pub fn set_startup_scene(&mut self, file: &Path) -> Result<()> {
+        let index = self
+            .scenes
+            .iter()
+            .position(|s| s.file == file)
+            .context("Выберите сцену из списка проекта")?;
+        self.scenes[..=index].rotate_right(1);
+        Ok(())
     }
 
     pub fn startup_scene(&self, asset_root: &Path) -> Option<PathBuf> {

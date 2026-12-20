@@ -8,6 +8,7 @@ use egui::{
     text::{CCursor, CCursorRange},
     vec2,
 };
+use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq)]
 enum ResultAction {
@@ -17,11 +18,32 @@ enum ResultAction {
     Close,
 }
 
-pub(super) fn show(ctx: &Context, tab: &mut StoryTab, mut session: Session) -> bool {
+pub(super) fn show(
+    ctx: &Context,
+    tab: &mut StoryTab,
+    mut session: Session,
+    assets: &mut Assets,
+) -> bool {
+    let Content::Dialogue(doc) = &tab.content else {
+        return false;
+    };
+    let Some(node) = doc.node(session.node) else {
+        return false;
+    };
+    let speaker = node
+        .speaker
+        .as_deref()
+        .and_then(|path| assets.character(path))
+        .map(|c| c.name.as_str())
+        .unwrap_or_default();
     let screen = ctx.content_rect().size();
     let tight = screen.y < 480. || screen.x < 660.;
-    let margin = if tight { 10 } else { 20 };
-    let outer = (screen - Vec2::splat(if tight { 16. } else { 44. })).min(vec2(1100., 850.));
+    let margin = if tight { 10 } else { 18 };
+    let outer = if session.expanded || tight {
+        screen - Vec2::splat(16.)
+    } else {
+        (screen - Vec2::splat(48.)).min(vec2(952., (screen.y * 0.58).clamp(420., 560.)))
+    };
     let inner = (outer - Vec2::splat(2. + 2. * f32::from(margin))).max(vec2(180., 100.));
     let id = Id::new(("dialogue-text", tab.id, session.node));
     let picking = session.color.is_some();
@@ -32,10 +54,10 @@ pub(super) fn show(ctx: &Context, tab: &mut StoryTab, mut session: Session) -> b
                 .default_size(outer)
                 .fade_in(false),
         )
-        .backdrop_color(Color32::from_rgba_unmultiplied(2, 3, 6, 227))
+        .backdrop_color(Color32::from_rgba_unmultiplied(2, 3, 6, 199))
         .frame(
             Frame::new()
-                .stroke(Stroke::new(1.0_f32, widgets::accent(FOCUS, 0.65)))
+                .stroke(Stroke::new(1.0_f32, widgets::accent(FOCUS, 0.23)))
                 .corner_radius(16.)
                 .inner_margin(margin),
         )
@@ -48,7 +70,7 @@ pub(super) fn show(ctx: &Context, tab: &mut StoryTab, mut session: Session) -> b
                 ui.disable();
                 ui.set_opacity(1.);
             }
-            editor(ui, &mut session, card)
+            editor(ui, &mut session, card, node.kind, speaker)
         });
     let mut action = modal.inner;
     if picking {
@@ -167,10 +189,10 @@ fn confirmation(ctx: &Context, id: Id, s: &mut Session) -> ResultAction {
     result
 }
 
-fn editor(ui: &mut Ui, s: &mut Session, card: Rect) -> ResultAction {
+fn editor(ui: &mut Ui, s: &mut Session, card: Rect, kind: NodeKind, speaker: &str) -> ResultAction {
     let now = ui.input(|i| i.time);
     let tight = card.height() < 420.;
-    let gap = if tight { 5. } else { 10. };
+    let gap = if tight { 5. } else { 14. };
     ui.spacing_mut().item_spacing = vec2(6., gap);
     let mut action = ResultAction::Keep;
     if key(ui, Modifiers::NONE, Key::Escape) {
@@ -191,38 +213,68 @@ fn editor(ui: &mut Ui, s: &mut Session, card: Rect) -> ResultAction {
     }
     let text_id = ui.id().with("rich-text");
     let shortcuts = !ui.ctx().text_edit_focused() || ui.memory(|m| m.has_focus(text_id));
-    if tools::header(ui, s, now, &mut find, shortcuts) {
+    if tools::header(ui, s, now, &mut find, shortcuts, kind, speaker) {
         action = ResultAction::Close;
     }
-    let valid_size =
-        s.preview || (tight && s.find_open) || tools::formatting(ui, s, now, shortcuts);
+    let foot = card.with_min_y(card.bottom() - 30.);
+    let page = card
+        .with_min_y(ui.next_widget_position().y)
+        .with_max_y(foot.top() - gap);
+    let focused = ui.memory(|m| m.has_focus(text_id));
+    ui.painter().rect_filled(page, 10., WELL);
+    let tools_visible = !s.preview && !(tight && s.find_open);
+    let mut top = page.top();
+    let valid_size = if tools_visible {
+        let bar = page.with_max_y(top + if tight { 36. } else { 48. });
+        let radius = egui::CornerRadius {
+            nw: 10,
+            ne: 10,
+            ..Default::default()
+        };
+        ui.painter()
+            .rect_filled(bar, radius, Color32::from_rgb(26, 26, 32));
+        ui.painter()
+            .hline(bar.x_range(), bar.bottom(), Stroke::new(1.0_f32, EDGE));
+        let mut tools = ui.new_child(UiBuilder::new().id_salt("format").max_rect(bar.shrink2(
+            vec2(if tight { 5. } else { 10. }, (bar.height() - 30.) * 0.5),
+        )));
+        top = bar.bottom();
+        tools::formatting(&mut tools, s, now, shortcuts)
+    } else {
+        true
+    };
     if valid_size && key(ui, Modifiers::CTRL, Key::Enter) {
         action = ResultAction::Apply;
     }
+    let mut hits = Vec::new();
     if s.find_open {
-        search(ui, s, now, find);
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .id_salt("search")
+                .max_rect(page.shrink2(vec2(8., 0.)).with_min_y(top + 6.)),
+        );
+        row.spacing_mut().item_spacing.y = 4.;
+        hits = search(&mut row, s, now, find);
+        top = row.min_rect().bottom() + 6.;
+        ui.painter()
+            .hline(page.x_range(), top, Stroke::new(1.0_f32, EDGE));
     }
-    let foot = card.with_min_y(card.bottom() - 30.);
-    let area = card
-        .with_min_y(ui.next_widget_position().y)
-        .with_max_y(foot.top() - gap);
-    let pad = if tight { 8. } else { 18. };
-    let inside = area.shrink(pad);
-    let focused = ui.memory(|m| m.has_focus(text_id));
-    ui.painter().rect(
-        area,
+    ui.painter().rect_stroke(
+        page,
         10.,
-        WELL,
         Stroke::new(
             1.0_f32,
             if focused {
-                widgets::accent(FOCUS, 0.48)
+                widgets::accent(FOCUS, 0.36)
             } else {
                 EDGE
             },
         ),
         StrokeKind::Inside,
     );
+    let area = page.with_min_y(top);
+    let pad: f32 = if tight { 9. } else { 24. };
+    let inside = area.shrink2(vec2(pad.max((area.width() - 800.) * 0.5), pad));
     if inside.is_positive() {
         let background = ui.interact(area, text_id.with("background"), Sense::CLICK);
         let mut field = ui.new_child(UiBuilder::new().id_salt("body").max_rect(inside));
@@ -247,7 +299,7 @@ fn editor(ui: &mut Ui, s: &mut Session, card: Rect) -> ResultAction {
                     if background.on_hover_cursor(egui::CursorIcon::Text).clicked() {
                         ui.memory_mut(|m| m.request_focus(text_id));
                     }
-                    body(ui, s, now, text_id);
+                    body(ui, s, now, text_id, &hits);
                 }
             });
     }
@@ -280,21 +332,20 @@ fn editor(ui: &mut Ui, s: &mut Session, card: Rect) -> ResultAction {
             "Выделено {}",
             s.draft.text[s.draft.selection.clone()].chars().count()
         )
-    } else if notice.width() < 300. {
-        format!("Символов {}", s.draft.text.chars().count())
+    } else if notice.width() < 260. {
+        format!("Символов  {}", s.draft.text.chars().count())
     } else {
         format!(
-            "Символов {}    ·    Слов {}    ·    Строк {}",
-            s.draft.text.chars().count(),
+            "Слов  {}     ·     Символов  {}",
             s.draft.text.split_whitespace().count(),
-            s.draft.text.split('\n').count()
+            s.draft.text.chars().count()
         )
     };
     widgets::clipped(ui, notice, &summary, 12., color);
     action
 }
 
-fn search(ui: &mut Ui, s: &mut Session, now: f64, focus: bool) {
+fn search(ui: &mut Ui, s: &mut Session, now: f64, focus: bool) -> Vec<Range<usize>> {
     let narrow = ui.available_width() < 800.;
     let input_width = if narrow {
         (ui.available_width() - 237.).max(100.)
@@ -305,106 +356,138 @@ fn search(ui: &mut Ui, s: &mut Session, now: f64, focus: bool) {
     let replace = ui.id().with("replacement");
     let enter_find = ui.memory(|m| m.has_focus(query)) && key(ui, Modifiers::NONE, Key::Enter);
     let enter_replace = ui.memory(|m| m.has_focus(replace)) && key(ui, Modifiers::NONE, Key::Enter);
-    let mut count = 0;
-    let replacement = |ui: &mut Ui, s: &mut Session, count: usize| {
+    let replacement = |ui: &mut Ui, s: &mut Session, hits: &mut Vec<Range<usize>>| {
+        let count = hits.len();
         let w = if narrow {
             ui.available_width() - 212.
         } else {
             input_width
         };
         input(ui, replace, &mut s.replacement, "Заменить на", w, true);
-        if tool(ui, "Заменить", false, count > 0).clicked() || enter_replace && count > 0 {
-            s.replace_matches(false, now);
-        }
-        if tool(ui, "Заменить все", false, count > 0).clicked() {
-            s.replace_matches(true, now);
+        let one = tool(ui, "Заменить", false, count > 0).clicked() || enter_replace && count > 0;
+        let all = tool(ui, "Заменить все", false, count > 0).clicked();
+        if one || all {
+            s.replace_matches(all, now);
+            *hits = matches(&s.draft.text, &s.search, s.match_case);
         }
     };
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.;
-        let rect = ui.allocate_space(vec2(input_width, 30.)).1;
-        let find = widgets::search(ui, query, rect, &mut s.search, "Найти в тексте");
-        if focus {
-            find.request_focus();
-        }
-        let hits = matches(&s.draft.text, &s.search, s.match_case);
-        count = hits.len();
-        let current = hits.iter().position(|range| range == &s.draft.selection);
-        let label = current.map_or_else(
-            || format!("Всего {count}"),
-            |i| format!("{} / {count}", i + 1),
-        );
-        let (r, _) = ui.allocate_exact_size(vec2(68., 30.), Sense::hover());
-        widgets::clipped(
-            ui,
-            r,
-            &label,
-            12.,
-            if count == 0 && !s.search.is_empty() {
-                AMBER
-            } else {
-                MUTED
-            },
-        );
-        if tool(ui, "↑", false, count > 0)
-            .on_hover_text("Предыдущее совпадение · Shift+F3")
-            .clicked()
-            || key(ui, Modifiers::SHIFT, Key::F3)
-        {
-            s.find(true);
-        }
-        if tool(ui, "↓", false, count > 0)
-            .on_hover_text("Следующее совпадение · F3")
-            .clicked()
-            || key(ui, Modifiers::NONE, Key::F3)
-            || enter_find
-        {
-            s.find(false);
-        }
-        if tool(ui, "Aa", s.match_case, true)
-            .on_hover_text("Учитывать регистр")
-            .clicked()
-        {
-            s.match_case = !s.match_case;
-        }
-        if !narrow {
-            replacement(ui, s, count);
-        }
-        if widgets::icon_button(ui, Icon::Close, "Закрыть поиск · Esc").clicked() {
-            s.find_open = false;
-            s.rewrite_fields = true;
-        }
-    });
+    let mut hits = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.;
+            let rect = ui.allocate_space(vec2(input_width, 30.)).1;
+            let find = widgets::search(ui, query, rect, &mut s.search, "Найти в тексте");
+            if focus {
+                find.request_focus();
+            }
+            let mut hits = matches(&s.draft.text, &s.search, s.match_case);
+            let count = hits.len();
+            let current = hits.iter().position(|range| range == &s.draft.selection);
+            let label = current.map_or_else(
+                || format!("Всего {count}"),
+                |i| format!("{} / {count}", i + 1),
+            );
+            let (r, _) = ui.allocate_exact_size(vec2(68., 30.), Sense::hover());
+            widgets::clipped(
+                ui,
+                r,
+                &label,
+                12.,
+                if count == 0 && !s.search.is_empty() {
+                    AMBER
+                } else {
+                    MUTED
+                },
+            );
+            if tool(ui, "↑", false, count > 0)
+                .on_hover_text("Предыдущее совпадение · Shift+F3")
+                .clicked()
+                || key(ui, Modifiers::SHIFT, Key::F3)
+            {
+                s.find(true);
+            }
+            if tool(ui, "↓", false, count > 0)
+                .on_hover_text("Следующее совпадение · F3")
+                .clicked()
+                || key(ui, Modifiers::NONE, Key::F3)
+                || enter_find
+            {
+                s.find(false);
+            }
+            if tool(ui, "Aa", s.match_case, true)
+                .on_hover_text("Учитывать регистр")
+                .clicked()
+            {
+                s.match_case = !s.match_case;
+                hits = matches(&s.draft.text, &s.search, s.match_case);
+            }
+            if !narrow {
+                replacement(ui, s, &mut hits);
+            }
+            if widgets::icon_button(ui, Icon::Close, "Закрыть поиск · Esc").clicked() {
+                s.find_open = false;
+                s.rewrite_fields = true;
+                hits.clear();
+            }
+            hits
+        })
+        .inner;
     if narrow && s.find_open {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.;
-            replacement(ui, s, count);
+            replacement(ui, s, &mut hits);
         });
+    }
+    hits
+}
+
+// Paint hits on the temporary layout only. A match may cross several styles.
+fn highlight_hits(
+    job: &mut egui::text::LayoutJob,
+    hits: &[Range<usize>],
+    selection: &Range<usize>,
+) {
+    let mut hits = hits
+        .iter()
+        .filter(|r| selection.is_empty() || r.end <= selection.start || r.start >= selection.end)
+        .peekable();
+    for mut section in std::mem::take(&mut job.sections) {
+        while !section.byte_range.is_empty()
+            && let Some(hit) = hits.peek()
+        {
+            if hit.end <= section.byte_range.start {
+                hits.next();
+                continue;
+            }
+            if hit.start >= section.byte_range.end {
+                break;
+            }
+            if section.byte_range.start < hit.start {
+                let mut before = section.clone();
+                before.byte_range.end = hit.start;
+                job.sections.push(before);
+                section.byte_range.start = hit.start;
+            }
+            let mut marked = section.clone();
+            marked.byte_range.end = hit.end.min(section.byte_range.end);
+            marked.format.background = Color32::from_rgb(79, 58, 34);
+            section.byte_range.start = marked.byte_range.end;
+            job.sections.push(marked);
+        }
+        if !section.byte_range.is_empty() {
+            job.sections.push(section);
+        }
     }
 }
 
-fn body(ui: &mut Ui, s: &mut Session, now: f64, id: Id) {
+fn body(ui: &mut Ui, s: &mut Session, now: f64, id: Id, hits: &[Range<usize>]) {
     let mut next = s.draft.clone();
-    let align = match next.format.alignment {
-        TextAlign::Right => Align::RIGHT,
-        TextAlign::Center => Align::Center,
-        _ => Align::LEFT,
-    };
+    let align = text_align(&next.format);
     let background = ui.painter().add(egui::Shape::Noop);
     let mut unselected = None;
-    // Keep markup visible while editing, so egui cursor indices stay aligned.
     let mut layout = |ui: &Ui, buffer: &dyn egui::TextBuffer, width: f32| {
-        let mut job = egui::text::LayoutJob::default();
-        job.wrap.max_width = width;
-        job.halign = align;
-        job.justify = s.draft.format.alignment == TextAlign::Justified;
-        let value = buffer.as_str();
-        for span in text::runs(value, &s.draft.format, &s.draft.spans) {
-            job.append(
-                &value[span.start..span.end],
-                0.,
-                run_format(&span.format, &s.draft.format, 1.),
-            );
+        let mut job = edit_layout(buffer.as_str(), &s.draft.format, &s.draft.spans, 1., width);
+        if !hits.is_empty() && buffer.as_str() == s.draft.text {
+            highlight_hits(&mut job, hits, &s.draft.selection);
         }
         let galley = ui.painter().layout_job(job);
         unselected = Some(galley.clone());
@@ -412,6 +495,11 @@ fn body(ui: &mut Ui, s: &mut Session, now: f64, id: Id) {
     };
     let mut field = TextEdit::multiline(&mut next.text)
         .layouter(&mut layout)
+        .hint_text(
+            RichText::new("Введите текст…")
+                .size(next.format.font_size)
+                .color(MUTED),
+        )
         .id(id)
         .frame(Frame::NONE)
         .horizontal_align(align)
@@ -423,7 +511,7 @@ fn body(ui: &mut Ui, s: &mut Session, now: f64, id: Id) {
         next.spans = text::remap(&s.draft.text, &next.text, &next.format, &next.spans);
         s.rewrite_fields = false;
     }
-    if s.rewrite_fields {
+    if s.rewrite_fields && ui.is_enabled() {
         let cursor = |byte| CCursor::new(next.text[..byte].chars().count());
         let start = cursor(next.selection.start);
         let end = cursor(next.selection.end);
@@ -432,7 +520,7 @@ fn body(ui: &mut Ui, s: &mut Session, now: f64, id: Id) {
             .cursor
             .set_char_range(Some(CCursorRange::two(start, end)));
         field.state.store(ui.ctx(), field.response.id);
-        if ui.is_enabled() && !s.find_open && !ui.ctx().text_edit_focused() {
+        if !s.find_open && !ui.ctx().text_edit_focused() {
             field.response.request_focus();
         }
         let rect = field

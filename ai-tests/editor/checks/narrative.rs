@@ -982,6 +982,7 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
         .unwrap();
     let mut next = session.draft.clone();
     next.text = "Привет, капитан!\nСигнал из туманности.\nПривет, команда!".into();
+    next.spans.clear();
     next.selection = "Привет, ".len().."Привет, капитан".len();
     next.paint(|f| {
         f.bold = true;
@@ -1215,6 +1216,9 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     };
     let line = d.node_mut(1).unwrap();
     line.speaker = Some(person);
+    line.text =
+        "Это наш собственный позывной. Но сообщение отправлено [color=#efbe7d]завтра[/color]."
+            .into();
     line.condition = Default::default();
     line.choices[0].condition.rules.push(Rule {
         variable: 1,
@@ -1224,6 +1228,17 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     d.node_mut(0).unwrap().condition = Default::default();
     tab.selected = 1;
     run(&mut editor, &mut renderer, "authoring", [1280, 814]);
+    let tab = editor.stories.current_mut().unwrap();
+    let Content::Dialogue(doc) = &tab.content else {
+        unreachable!()
+    };
+    tab.text_edit = Some(Session::new(doc.node(1).unwrap()));
+    run(&mut editor, &mut renderer, "composer", [1280, 814]);
+    run(&mut editor, &mut renderer, "composer-150", [1470, 924]);
+    let tab = editor.stories.current_mut().unwrap();
+    tab.text_edit.as_mut().unwrap().expanded = true;
+    run(&mut editor, &mut renderer, "composer-wide", [1280, 814]);
+    editor.stories.current_mut().unwrap().text_edit = None;
     editor.preview_story().unwrap();
     let preview = editor
         .stories

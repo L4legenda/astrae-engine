@@ -12,6 +12,7 @@ use crate::{
     editor::Tab,
     effects::paint_handles,
     navigation::{AXES, CameraView, aspect},
+    project_manifest::settings::SnapSteps,
     selection::Target,
     theme,
     view::{Tool, project},
@@ -484,16 +485,18 @@ impl TransformDrag {
         })
     }
 
-    fn change(&self, cursor: Pos2, snap: bool) -> Change {
+    fn change(&self, cursor: Pos2, snap: Option<SnapSteps>) -> Change {
         let gizmo = &self.gizmo;
         let difference = cursor - self.start;
-        let step = |value: f32, size: f32| {
-            if snap {
+        let step = |value: f32, size: fn(SnapSteps) -> f32| {
+            if let Some(steps) = snap {
+                let size = size(steps);
                 (value / size).round() * size
             } else {
                 value
             }
         };
+        let movement = |value| step(value, |s| s.movement);
         let plane_delta = |normal| -> Option<Vec3> {
             Some(self.intersection(cursor, normal)? - self.intersection(self.start, normal)?)
         };
@@ -506,24 +509,24 @@ impl TransformDrag {
                     || difference.dot(projected) / projected.length_sq().max(1.) * gizmo.size,
                     |delta| delta.dot(axis),
                 );
-                Change::Move(axis * step(amount, 0.25))
+                Change::Move(axis * movement(amount))
             }
             Handle::MovePlane(a, b) => {
                 let [x, y] = [gizmo.axes[a], gizmo.axes[b]];
                 let delta = plane_delta(x.cross(y)).unwrap_or(Vec3::ZERO);
-                Change::Move(x * step(delta.dot(x), 0.25) + y * step(delta.dot(y), 0.25))
+                Change::Move(x * movement(delta.dot(x)) + y * movement(delta.dot(y)))
             }
             Handle::MoveScreen => {
                 let (x, y) = gizmo.camera.basis();
                 let delta = plane_delta(gizmo.normal).unwrap_or(Vec3::ZERO);
-                Change::Move(x * step(delta.dot(x), 0.25) + y * step(delta.dot(y), 0.25))
+                Change::Move(x * movement(delta.dot(x)) + y * movement(delta.dot(y)))
             }
             Handle::Rotate(index) => {
                 let axis = gizmo.axes.get(index).copied().unwrap_or(gizmo.normal);
                 let angle = gizmo.rotation_delta(index, self.start, cursor);
                 Change::Rotate(Quat::from_axis_angle(
                     axis,
-                    step(angle, 15_f32.to_radians()),
+                    step(angle, |s| s.rotation.to_radians()),
                 ))
             }
             Handle::Scale(index) => {
@@ -531,7 +534,7 @@ impl TransformDrag {
                 let factor = 1. + difference.dot(projected) / projected.length_sq().max(1.);
                 Change::Scale(
                     gizmo.axes[index],
-                    (1. + step(factor - 1., 0.1)).clamp(0.01, 100.),
+                    (1. + step(factor - 1., |s| s.scale)).clamp(0.01, 100.),
                 )
             }
         }
@@ -547,7 +550,7 @@ impl TransformDrag {
         (distance > 0.).then(|| start + ray * distance)
     }
 
-    pub fn apply(&self, doc: &mut Document, cursor: Pos2, snap: bool) -> (bool, bool) {
+    pub fn apply(&self, doc: &mut Document, cursor: Pos2, snap: Option<SnapSteps>) -> (bool, bool) {
         let pivot = self.gizmo.pivot;
         let change = self.change(cursor, snap);
         let mut nodes_changed = false;
@@ -664,9 +667,16 @@ mod tests {
         assert!(gizmo.hit(from) == Some(Handle::Rotate(0)));
         let drag = TransformDrag::new(tab, gizmo, Handle::Rotate(0), from).unwrap();
         let mut document = tab.document.clone();
-        drag.apply(&mut document, to, true);
+        drag.apply(&mut document, to, Some(SnapSteps::default()));
         let transform = document.nodes[0].transform;
         assert!((transform.rotation_degrees[0] - 15.).abs() < 0.001);
         assert_eq!(transform.translation, pivot.to_array());
+        let custom = SnapSteps {
+            rotation: 10.,
+            ..Default::default()
+        };
+        drag.apply(&mut document, to, Some(custom));
+        let rotation = document.nodes[0].transform.rotation_degrees[0];
+        assert!(rotation.abs() > 0.01 && (rotation - (rotation / 10.).round() * 10.).abs() < 0.001);
     }
 }

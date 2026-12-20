@@ -1,5 +1,6 @@
 use egui::{Response, RichText, Ui};
 
+use super::number;
 use crate::theme::{MUTED, VIEW_AXES};
 
 #[derive(Clone, Copy)]
@@ -74,10 +75,12 @@ impl<'a> Vector3Field<'a> {
                             .add_enabled_ui(self.enabled[axis], |ui| {
                                 ui.add_sized(
                                     [width, 25.],
-                                    egui::DragValue::new(&mut value)
-                                        .speed(self.speed)
-                                        .max_decimals(3)
-                                        .prefix(["X ", "Y ", "Z "][axis]),
+                                    number::value(
+                                        &mut value,
+                                        f32::MIN..=f32::MAX,
+                                        self.speed.into(),
+                                        |v| v.max_decimals(3).prefix(["X ", "Y ", "Z "][axis]),
+                                    ),
                                 )
                             })
                             .inner;
@@ -99,24 +102,31 @@ impl<'a> Vector3Field<'a> {
                             .any(|other| (other[axis] - original).abs() > 1e-5);
                         let mut value = original;
                         ui.label(RichText::new(["X", "Y", "Z"][axis]).color(VIEW_AXES[axis]));
-                        let widget = egui::DragValue::new(&mut value)
-                            .speed(self.speed)
-                            .fixed_decimals(2)
-                            .update_while_editing(false)
-                            .custom_formatter(move |value, _| {
-                                if mixed && (value - f64::from(original)).abs() < 1e-5 {
-                                    "—".to_owned()
-                                } else {
-                                    format!("{value:.2}")
-                                }
-                            });
+                        let widget = number::value(
+                            &mut value,
+                            f32::MIN..=f32::MAX,
+                            self.speed.into(),
+                            |v| {
+                                v.fixed_decimals(2)
+                                    .update_while_editing(false)
+                                    .custom_formatter(move |value, _| {
+                                        if mixed && (value - f64::from(original)).abs() < 1e-5 {
+                                            "—".to_owned()
+                                        } else {
+                                            format!("{value:.2}")
+                                        }
+                                    })
+                            },
+                        );
                         let edit = ui
                             .add_enabled_ui(self.enabled[axis], |ui| {
                                 ui.add_sized([60., 22.], widget)
                             })
                             .inner;
                         dragging |= edit.dragged();
-                        if edit.changed() {
+                        // A keystroke may change only the draft. Don't collapse
+                        // mixed values to the first object's axis before Enter.
+                        if edit.changed() && (value != original || !edit.has_focus()) {
                             values[axis] = Some(value);
                         }
                     }
@@ -172,15 +182,10 @@ impl<'a> NumberField<'a> {
                     ui.label(self.label);
                 }
             }
-            let mut drag = egui::DragValue::new(self.value).speed(self.speed);
-            if let Some(range) = self.range {
-                drag = drag.range(range);
-            }
-            drag = match self.style {
-                NumberStyle::Inspector => drag.clamp_existing_to_range(false),
-                NumberStyle::Transform => drag.update_while_editing(false),
-            };
-            ui.add(drag)
+            let range = self.range.unwrap_or(f32::MIN..=f32::MAX);
+            ui.add(number::value(self.value, range, self.speed.into(), |v| {
+                v.update_while_editing(matches!(self.style, NumberStyle::Inspector))
+            }))
         })
         .inner
     }

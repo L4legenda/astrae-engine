@@ -154,6 +154,98 @@ fn analysis_rechecks_drafts_files_and_cancellation_before_any_move() {
 }
 
 #[test]
+fn browser_mcp_pairs_are_one_asset_with_one_revision_and_two_file_effects() {
+    use crate::files::pair;
+    use astrae_assets::registry;
+    let (_temp, mut work) = context();
+    let ed = &mut work.editor;
+    let root = ed.root.clone();
+    let source = "models/crate.glb";
+    let target = "Box.glb";
+    let game = fs::read(root.join(source)).unwrap();
+    let n = u32::from_le_bytes(game[12..16].try_into().unwrap()) as usize;
+    let doc = serde_json::from_slice(&game[20..20 + n]).unwrap();
+    let mut edit = pair::encode(&game, doc, game.len() - 28 - n, &[]).unwrap();
+    let side = root.join("models/crate.editdata");
+    fs::write(&side, &edit).unwrap();
+    ed.refresh().unwrap();
+    let mut queue = jobs();
+    let list = parse("asset_list", json!({"folder":"models"}));
+    queue.begin("list", &list).unwrap();
+    let task = queue.task("list");
+    let Command::AssetList(args) = &list else {
+        unreachable!()
+    };
+    let all = assets::list(&root, args, &task).unwrap();
+    let entries = all.data["assets"].as_array().unwrap();
+    assert!(
+        !entries
+            .iter()
+            .any(|row| row["path"] == "models/crate.editdata")
+    );
+    let rev = entries.iter().find(|row| row["path"] == source).unwrap()["revision"].clone();
+    let run = |ed: &mut Editor, cmd: Command| -> Result<_> {
+        assets::Scan::from_editor(ed, &cmd)?
+            .unwrap()
+            .analyze(&task)?
+            .publish(ed, &cmd)
+    };
+    let move_cmd = |rev: Value| {
+        parse(
+            "asset_move",
+            json!({"from":source,"to":target,"expected_asset_revision":rev}),
+        )
+    };
+    edit.push(b' ');
+    fs::write(&side, &edit).unwrap();
+    assert_eq!(problem(run(ed, move_cmd(rev.clone()))), "conflict");
+    assert!(!root.join(target).exists());
+    let refs = |path: &str| parse("asset_refs", json!({"path":path}));
+    let new_rev = run(ed, refs(source)).unwrap().data["revision"].clone();
+    assert_ne!(rev, new_rev);
+    let reply = run(ed, move_cmd(new_rev)).unwrap();
+    assert_eq!(
+        reply.effects["moved"],
+        json!([
+            {"from":source,"to":target},{"from":"models/crate.editdata","to":"Box.editdata"}
+        ])
+    );
+    let uid = registry::index(&root)
+        .unwrap()
+        .uid(target)
+        .unwrap()
+        .to_owned();
+    ed.duplicate_file(std::path::Path::new(target)).unwrap();
+    let rev = run(ed, refs(target)).unwrap().data["revision"].clone();
+    let trash = || {
+        parse(
+            "asset_trash",
+            json!({"path":target,"expected_asset_revision":rev}),
+        )
+    };
+    ed.add_model(target.into(), glam::Vec3::ZERO).unwrap();
+    assert_eq!(problem(run(ed, trash())), "in_use");
+    ed.tab().undo();
+    let reply = run(ed, trash()).unwrap();
+    assert_eq!(reply.effects["trashed"], json!([target, "Box.editdata"]));
+    assert!(!root.join("Box.editdata").exists());
+    let restore = parse(
+        "asset_restore",
+        json!({"deletion_id":reply.data["deletion_id"]}),
+    );
+    let reply = assets::run(ed, &restore).unwrap();
+    assert_eq!(
+        reply.effects["written_files"],
+        json!([target, "Box.editdata"])
+    );
+    assert_eq!(fs::read(root.join("Box.editdata")).unwrap(), edit);
+    assert_eq!(
+        registry::index(&root).unwrap().uid(target),
+        Some(uid.as_str())
+    );
+}
+
+#[test]
 fn external_save_conflict_and_empty_edit_preserve_history_and_bytes() {
     let (_temp, mut work) = context();
     let ed = &mut work.editor;

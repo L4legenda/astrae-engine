@@ -42,7 +42,7 @@ pub(super) fn paint(button: &Button<'_>, ui: &Ui, response: &Response) {
                     egui::Align2::CENTER_CENTER,
                     button.label,
                     FontId::proportional(13.),
-                    TEXT,
+                    button.tint.unwrap_or(TEXT),
                 );
             }
         }

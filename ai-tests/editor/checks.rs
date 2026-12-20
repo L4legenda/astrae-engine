@@ -1,5 +1,7 @@
 use std::{fs, path::PathBuf};
 
+#[path = "checks/browser.rs"]
+mod browser;
 #[path = "checks/deletion.rs"]
 mod deletion;
 #[path = "checks/import.rs"]
@@ -10,6 +12,8 @@ mod narrative;
 mod persistence;
 #[path = "checks/preview.rs"]
 mod preview;
+#[path = "checks/project_settings.rs"]
+mod project_settings;
 #[path = "checks/scenes.rs"]
 mod scenes;
 #[path = "checks/viewport.rs"]

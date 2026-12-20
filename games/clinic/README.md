@@ -4,13 +4,13 @@
 
 ## Запуск
 
-Команды выполняются из корня репозитория Astrae. Подставьте свой путь к ресурсам в `CLINIC_ASSETS`.
+Команды выполняются из корня репозитория Astrae. [Инструкция для ИИ](AGENTS.md) описывает сборку и проверку игры отдельно от движка. Подставьте свой путь к ресурсам в `CLINIC_ASSETS`.
 
 ```powershell
-$env:CARGO_TARGET_DIR = 'G:\Astrae-Editor-Checks\standalone\target'
+$env:CARGO_TARGET_DIR = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
 $env:CLINIC_ASSETS = 'G:\Clinic-of-desires-bevy\assets'
-cargo build --locked --release -p astrae -p astrae-editor
-cargo build --locked --release --manifest-path games/clinic/Cargo.toml --bins
+cargo astrae
+cargo astrae build --release --locked --manifest-path games/clinic/Cargo.toml --bins
 & "$env:CARGO_TARGET_DIR\release\clinic-of-desires.exe" --assets $env:CLINIC_ASSETS --start-game
 ```
 
@@ -22,8 +22,11 @@ cargo build --locked --release --manifest-path games/clinic/Cargo.toml --bins
 
 ## Проверки
 
+В той же сессии с настроенными `CARGO_TARGET_DIR` и `CLINIC_ASSETS` выполните проверки кода и тесты. Для снимка дополнительно нужна собранная игра.
+
 ```powershell
-cargo test --locked --manifest-path games/clinic/Cargo.toml -- --test-threads=2
+cargo astrae check --locked --manifest-path games/clinic/Cargo.toml --all-targets
+cargo astrae test --locked --manifest-path games/clinic/Cargo.toml -- --test-threads=2
 & "$env:CARGO_TARGET_DIR\release\clinic-of-desires.exe" --assets $env:CLINIC_ASSETS --game-shot G:\Astrae-Editor-Checks\clinic.png --start-game --run-seconds 2 --width 960 --height 540
 ```
 

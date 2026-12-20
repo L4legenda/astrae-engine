@@ -1,10 +1,10 @@
 use super::{Music, Progress, art, instrument, timeline::Timeline, widgets::*};
 use crate::{
     components::{icon, region},
-    theme::{self, CHROME, EDGE, ERROR, FOCUS, Icon, MUTED, PANEL, TEXT, WELL},
+    theme::{self, CHROME, EDGE, ERROR, FOCUS, Icon, MUTED, PANEL, TEXT},
 };
 use astrae_music::Score;
-use egui::{Align2, Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
 use std::sync::atomic::Ordering;
 
 struct Build {
@@ -100,7 +100,7 @@ impl Music {
             self.show_list = false;
         }
         let edit = self.form.is_some() && !self.busy();
-        let list = narrow && self.show_list;
+        let list = narrow && (self.show_list || (!self.busy() && self.song().is_none()));
         if !narrow || list || edit {
             let width = if narrow {
                 r.width()
@@ -205,7 +205,7 @@ impl Music {
             art_height = if self.compact_parts { 0. } else { available };
         }
         let head = r.with_max_y(r.top() + header);
-        let field = area(r, 0., header, r.width(), art_height);
+        let field = r.with_max_y(head.bottom() + art_height);
         let arrangement = area(
             r,
             0.,
@@ -215,79 +215,43 @@ impl Music {
         );
         let foot = r.with_min_y(r.bottom() - player);
         let p = ui.painter_at(r);
-        theme::gradient(
-            &p,
-            r.with_max_y(field.bottom()),
-            [
-                Color32::from_rgb(16, 17, 23),
-                Color32::from_rgb(14, 15, 27),
-                Color32::from_rgb(12, 13, 20),
-            ],
-        );
-        let time = if let Some(b) = &build {
+        let (time, energy) = if let Some(b) = &build {
             // Arrive at the paused frame without snapping the waves back to zero.
-            (b.fraction - 1.) * 6.
+            ((b.fraction - 1.) * 6., [0.; 3])
+        } else if edit || empty {
+            (0., [0.; 3])
         } else {
-            seconds as f32 * (self.player.loops as f32 + self.player.position)
+            let playing = self.playing();
+            let energy = self.energy();
+            self.player
+                .motion
+                .sample(now, playing, seconds * self.player.position as f64, energy)
         };
-        let seed = art::seed(&title) ^ score.as_ref().map_or(0, |s| s.seed);
-        let energy = if self.busy() || edit || empty {
-            [0.; 3]
-        } else {
-            self.energy()
-        };
-        let backdrop = art::Field {
-            seed,
-            time,
-            energy,
-            reveal: build.as_ref().map(|b| b.fraction),
-        };
-        let art = if empty {
-            field.with_min_y(field.top() + field.height() * 0.25)
-        } else {
-            field
-        };
-        backdrop.paint(&p, art);
+        if art_height > 0. {
+            crate::effects::MusicWaves {
+                rect: field,
+                header,
+                seed: art::seed(&title) ^ score.as_ref().map_or(0, |s| s.seed),
+                time,
+                energy,
+                reveal: build.as_ref().map(|b| b.fraction),
+            }
+            .paint(&p);
+        }
 
-        let center = head.center().y;
-        let mut right = head.right() - 10.;
-        let mut take = |width: f32, h: f32| {
-            let area = Rect::from_center_size(pos2(right - width * 0.5, center), vec2(width, h));
-            right -= width + 7.;
-            area
+        if !empty {
+            p.rect_filled(foot, 0., CHROME);
+            p.hline(foot.x_range(), foot.top(), Stroke::new(1.0_f32, EDGE));
+        }
+        let foot = if switch {
+            foot.with_max_x(foot.right() - 46.)
+        } else {
+            foot
         };
-        if icon_button(
-            ui,
-            take(30., 30.),
-            "music.close",
-            Icon::Close,
-            "Свернуть музыку · Ctrl+M",
-        ) {
-            self.set_open(false);
-        }
-        if r.width() > 389.
-            && icon_button(
-                ui,
-                take(30., 30.),
-                "music.expand",
-                if self.expanded {
-                    Icon::Down
-                } else {
-                    Icon::ChevronUp
-                },
-                if self.expanded {
-                    "Вернуть высоту"
-                } else {
-                    "Развернуть панель"
-                },
-            )
-        {
-            self.expanded = !self.expanded;
-        }
         if switch
             && icon_button(
                 ui,
-                take(30., 30.),
+                Rect::from_center_size(r.right_bottom() - vec2(23., player * 0.5), vec2(30., 30.)),
                 "music.detail",
                 if self.compact_parts {
                     Icon::Visible
@@ -303,44 +267,7 @@ impl Music {
         {
             self.compact_parts = !self.compact_parts;
         }
-        if !edit && !self.busy() && !empty {
-            let wide = r.width() >= 590.;
-            if action(
-                ui,
-                take(if wide { 129. } else { 34. }, 34.),
-                "music.create",
-                Some(Icon::Plus),
-                "Новый трек",
-                true,
-                true,
-            ) {
-                self.new_track();
-                return;
-            }
-            if score.is_some() {
-                let running = self.replay.is_some();
-                let w = if r.width() >= 730. {
-                    if running { 123. } else { 114. }
-                } else {
-                    34.
-                };
-                let button = take(w, 34.);
-                let (icon, text, hint) = if running {
-                    (Icon::Stop, "Завершить", "Завершить показ сборки")
-                } else {
-                    (Icon::Layer, "Сборка", "Показать сборку по партиям")
-                };
-                if action(ui, button, "music.replay", Some(icon), text, false, true) {
-                    self.player.stop();
-                    self.replay = if running { None } else { Some(now) };
-                    ui.ctx().request_repaint();
-                }
-                if w > 56. {
-                    ui.interact(button, ui.id().with("music.replay.hint"), Sense::hover())
-                        .on_hover_text(hint);
-                }
-            }
-        }
+        let center = head.center().y;
         let mut left = r.left() + if compact { 14. } else { 22. };
         if narrow && !self.busy() {
             let list = Rect::from_center_size(pos2(left + 15., center), vec2(32., 32.));
@@ -349,7 +276,7 @@ impl Music {
             }
             left += 41.;
         }
-        let width = (right - left - 5.).max(0.);
+        let width = (head.right() - left - 14.).max(0.);
         let head_text = if empty {
             "Музыка"
         } else if title.is_empty() {
@@ -371,7 +298,6 @@ impl Music {
         ui.interact(name, ui.id().with("music.track_title"), Sense::hover())
             .on_hover_text(head_text);
         if empty {
-            self.empty(ui, field);
             return;
         }
         let sub = Rect::from_min_size(pos2(left, center + 5.), vec2(width, 21.));
@@ -418,9 +344,6 @@ impl Music {
     }
 
     fn status(&self, ui: &mut Ui, r: Rect) {
-        let p = ui.painter_at(r);
-        p.rect_filled(r, 0., CHROME);
-        p.hline(r.x_range(), r.top(), Stroke::new(1.0_f32, EDGE));
         let worker = self.job.as_ref().and_then(|j| j.local.as_ref());
         let message = match &self.job {
             Some(j) if j.local.is_none() => "ИИ создаёт трек через MCP",
@@ -457,51 +380,23 @@ impl Music {
         }
     }
 
-    fn empty(&mut self, ui: &mut Ui, r: Rect) {
-        let p = ui.painter_at(r);
-        let title = if self.loading {
-            "Поиск треков…"
-        } else {
-            "Создайте первый трек"
-        };
-        let center = r.center() - vec2(0., (r.height() * 0.15).min(62.));
-        let card = Rect::from_center_size(center, vec2(300., 110.));
-        p.rect_filled(card, 12., WELL.gamma_multiply(0.89));
-        p.text(
-            center - vec2(0., 24.),
-            Align2::CENTER_CENTER,
-            title,
-            bold(18.),
-            TEXT,
-        );
-        let create = Rect::from_center_size(center + vec2(0., 17.), vec2(144., 36.));
-        if action(
-            ui,
-            create,
-            "music.create",
-            Some(Icon::Plus),
-            "Новый трек",
-            true,
-            true,
-        ) {
-            self.new_track();
-        }
-    }
-
     fn energy(&self) -> [f32; 3] {
         let Some(data) = &self.player.decoded else {
             return [0.; 3];
         };
         let i = (self.player.position * data.energy.len() as f32) as usize;
-        let slice = &data.energy[i.saturating_sub(4)..(i + 3).min(data.energy.len())];
+        // Average adjacent 20 ms slices. A wider window smears short attacks.
+        let slice = &data.energy[i.saturating_sub(1)..(i + 2).min(data.energy.len())];
         let mut bands = [0.; 3];
         for block in slice {
             for j in 0..3 {
                 bands[j] += block[j];
             }
         }
-        for (band, scale) in bands.iter_mut().zip([4., 6., 16.]) {
-            *band = (*band * scale / slice.len().max(1) as f32).min(1.);
+        for (band, scale) in bands.iter_mut().zip([5., 8., 24.]) {
+            // A soft knee keeps dynamics on loud masters.
+            let level = *band * scale / slice.len().max(1) as f32;
+            *band = level / (1. + level * level).sqrt();
         }
         bands
     }

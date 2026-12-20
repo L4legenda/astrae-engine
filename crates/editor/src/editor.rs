@@ -1,9 +1,13 @@
 mod browser;
+pub(crate) mod creation;
 pub(crate) mod deletion;
+mod imports;
 mod lifecycle;
+mod monitor;
 pub mod narrative;
 mod player;
 mod session;
+pub(crate) mod settings;
 mod tab;
 
 use std::{
@@ -48,6 +52,8 @@ impl CloseRequest {
 }
 
 pub enum Dialog {
+    Project(Box<settings::ProjectDialog>),
+    ProjectError(String),
     Save {
         tab: u64,
         path: String,
@@ -66,7 +72,9 @@ pub enum Dialog {
         name: String,
         focus: bool,
     },
+    Create(Box<creation::Form>),
     Folder {
+        folder: PathBuf,
         name: String,
         focus: bool,
         error: Option<String>,
@@ -74,8 +82,16 @@ pub enum Dialog {
     Move {
         old: PathBuf,
         path: String,
+        focus: bool,
+        error: Option<String>,
     },
-    DeleteFile(PathBuf),
+    DeleteFile(Box<deletion::DeleteCheck>, bool),
+    Relink {
+        uid: String,
+        old: PathBuf,
+        query: String,
+        error: Option<String>,
+    },
     Import(String),
     Report(Vec<String>),
 }
@@ -93,6 +109,8 @@ pub struct Editor {
     exit_active: Option<u64>,
     saved_tabs: Option<session::Tabs>,
     pub browser: Browser,
+    monitor: monitor::Monitor,
+    pub(crate) imports: imports::Queue,
     pub dialog: Option<Dialog>,
     pub status: String,
     pub exit: bool,
@@ -168,6 +186,8 @@ impl Editor {
             exit_active: None,
             saved_tabs: None,
             browser,
+            monitor: Default::default(),
+            imports: Default::default(),
             dialog: None,
             status,
             exit: false,
@@ -194,11 +214,11 @@ impl Editor {
     }
 
     pub fn active_scene(&self) -> Option<&Tab> {
-        self.active_tab().filter(|tab| !tab.is_model)
+        self.active_tab().filter(|tab| !tab.is_preview())
     }
 
     pub fn activate(&mut self, index: usize) {
-        if self.tabs[index].is_model && self.active_scene().is_some() {
+        if self.tabs[index].is_preview() && self.active_scene().is_some() {
             self.model_return = Some(self.active);
         }
         self.stories.active = None;
@@ -218,7 +238,11 @@ impl Editor {
     }
 
     pub fn request_new_folder(&mut self) {
-        let parent = self.root.join(&self.browser.folder);
+        self.request_new_folder_in(self.browser.folder.clone());
+    }
+
+    pub(crate) fn request_new_folder_in(&mut self, folder: PathBuf) {
+        let parent = self.root.join(&folder);
         let name = (1..)
             .map(|index| match index {
                 1 => "Новая папка".to_owned(),
@@ -227,21 +251,13 @@ impl Editor {
             .find(|name| !parent.join(name).exists())
             .expect("one of the suggested folder names must be available");
         self.dialog = Some(Dialog::Folder {
+            folder,
             name,
             focus: true,
             error: None,
         });
     }
 
-    pub fn request_new_scene_in_folder(&mut self) {
-        if !crate::mcp::inspect::allow_tab_change() {
-            return;
-        }
-        self.create();
-        let name = &self.tabs[self.active].document.name;
-        let path = self.browser.folder.join(format!("{name}{SUFFIX}"));
-        self.prompt_save(self.tabs[self.active].id, path, None);
-    }
     fn push(&mut self, document: Document, path: Option<PathBuf>, revision: Option<Revision>) {
         self.stories.active = None;
         self.active = self.tabs.len();
@@ -269,6 +285,23 @@ impl Editor {
             self.activate(index);
         } else {
             let absolute = resolve_asset(&self.root, &path)?;
+            if project_files::is_image(&path) {
+                ensure!(absolute.is_file(), "Ожидалось изображение");
+                if self.active_scene().is_some() {
+                    self.model_return = Some(self.active);
+                }
+                self.push(
+                    Document::new(
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    Some(path),
+                    None,
+                );
+                return Ok(());
+            }
             let native_path = native::is_source(&path) || native::is_packed(&path);
             let mut document = Document::open(&absolute, &self.root)?;
             document.bind_assets(&self.root)?;
@@ -288,6 +321,38 @@ impl Editor {
                 self.tab().imported_from = Some(path);
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn browse_image(&mut self, path: PathBuf) -> Result<()> {
+        ensure!(
+            crate::mcp::inspect::allow_tab_change(),
+            "Смена вкладок недоступна"
+        );
+        ensure!(
+            self.active_tab().is_some_and(Tab::is_image) && project_files::is_image(&path),
+            "Откройте изображение"
+        );
+        ensure!(
+            resolve_asset(&self.root, &path)?.is_file(),
+            "Файл изображения не найден"
+        );
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.path.as_ref() == Some(&path))
+        {
+            self.activate(i);
+        } else {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let id = self.tabs[self.active].id;
+            self.tabs[self.active] = Tab::new(id, Document::new(name), Some(path.clone()), None);
+        }
+        self.browser.selected = Some(path);
         Ok(())
     }
 
@@ -337,7 +402,52 @@ impl Editor {
         }
         self.push(doc, Some(path), None);
         self.tab().is_model = true;
+        if let Err(error) = files::pair::read(&absolute) {
+            self.status =
+                format!("Модель открыта для просмотра. Файл правок не подходит · {error:#}");
+        }
         Ok(())
+    }
+
+    pub(crate) fn placement_scene(&self) -> Option<usize> {
+        let tab = self.active_tab()?;
+        if !tab.is_preview() {
+            return Some(self.active);
+        }
+        self.model_return
+            .filter(|&i| self.tabs.get(i).is_some_and(|t| !t.is_preview()))
+    }
+
+    /// Only an explicit placement action can leave a read-only preview and edit
+    /// its originating scene. Keep the preview active if loading fails.
+    pub(crate) fn place_asset(&mut self, path: PathBuf, point: Vec3) -> Result<()> {
+        let target = self
+            .placement_scene()
+            .context("Откройте сцену для размещения")?;
+        let previous = self.active;
+        let mut point = point;
+        if target != previous {
+            ensure!(
+                crate::mcp::inspect::allow_tab_change(),
+                "Смена вкладок недоступна"
+            );
+            if let Some(camera) = self.tabs[target].free_view {
+                point = camera.pivot;
+            }
+            self.activate(target);
+        }
+        let result = if project_files::is_image(&path) {
+            files::model::reference::Reference::prepare(&self.root, &path)
+                .and_then(|reference| self.add_reference(reference, point))
+        } else if project_files::is_model(&path) {
+            self.add_model(path, point)
+        } else {
+            self.add_scene_instance(&path, point)
+        };
+        if result.is_err() && previous != target {
+            self.activate(previous);
+        }
+        result
     }
 
     pub fn add_model(&mut self, path: PathBuf, point: Vec3) -> Result<()> {
@@ -350,16 +460,30 @@ impl Editor {
         self.add_loaded_model(path, point)
     }
 
-    pub(crate) fn add_loaded_model(&mut self, path: PathBuf, point: Vec3) -> Result<()> {
-        resolve_asset(&self.root, &path)?;
-        let name = path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        self.tab().insert(name, Some(path), point);
-        self.tabs[self.active].document.bind_assets(&self.root)?;
+    pub(crate) fn add_reference(
+        &mut self,
+        reference: files::model::reference::Reference,
+        point: Vec3,
+    ) -> Result<()> {
+        crate::mcp::inspect::allow_write()?;
+        ensure!(
+            self.active_scene().is_some(),
+            "Откройте сцену для размещения референса"
+        );
+        let _lock = transfer::Lock::idle(&self.root)?;
+        let path = reference.publish(&self.root)?;
+        self.tab().insert(reference.name, Some(path), point);
+        self.status = "Добавлен референс изображения".into();
         Ok(())
+    }
+
+    pub(crate) fn add_loaded_model(&mut self, path: PathBuf, point: Vec3) -> Result<()> {
+        ensure!(
+            self.active_scene().is_some(),
+            "Откройте сцену для размещения"
+        );
+        resolve_asset(&self.root, &path)?;
+        self.tabs[self.active].insert_model(&self.root, path, point)
     }
 
     pub fn add_scene_instance(&mut self, path: &Path, point: Vec3) -> Result<()> {
@@ -428,7 +552,7 @@ impl Editor {
         after: Option<CloseRequest>,
     ) -> Result<()> {
         let tab = &self.tabs[index];
-        ensure!(!tab.is_model, "Откройте сцену для сохранения");
+        ensure!(!tab.is_preview(), "Откройте сцену для сохранения");
         if let Some(path) = tab.path.clone().filter(|_| !as_new && !tab.projected()) {
             self.complete_save(tab.id, path, after)?;
         } else {
@@ -469,7 +593,10 @@ impl Editor {
     pub fn save(&mut self, index: usize, mut path: PathBuf) -> Result<()> {
         crate::mcp::inspect::allow_write()?;
         let _lock = transfer::Lock::idle(&self.root)?;
-        ensure!(!self.tabs[index].is_model, "Откройте сцену для сохранения");
+        ensure!(
+            !self.tabs[index].is_preview(),
+            "Откройте сцену для сохранения"
+        );
         ensure!(
             !native::is_packed(&path),
             "бинарная сцена предназначена для чтения"
@@ -536,7 +663,8 @@ impl Editor {
             self.refresh_browser(Some((&paths.old, &paths.new)), true)?;
             lock.finish()?;
         } else {
-            self.scanner.lock().unwrap().run(None)?;
+            let changes = self.scanner.lock().unwrap().run(None)?;
+            self.apply_external_moves(&changes);
             self.refresh_browser(None, true)?;
         }
         self.refresh_scene_instances(None);
@@ -544,8 +672,8 @@ impl Editor {
     }
 
     fn refresh_browser(&mut self, moved: Option<(&Path, &Path)>, indexed: bool) -> Result<()> {
-        self.browser.entries = files::scan(&self.root)?;
-        self.browser.revision = self.browser.revision.wrapping_add(1);
+        self.browser.replace_entries(files::scan(&self.root)?);
+        self.browser.update_missing(&self.root);
         self.assets_changed = true;
         self.sync_manifest(moved, indexed)
     }
@@ -565,6 +693,15 @@ impl Editor {
         Ok(())
     }
 
+    pub fn request_move(&mut self, old: PathBuf) {
+        self.dialog = Some(Dialog::Move {
+            path: old.to_string_lossy().replace('\\', "/"),
+            old,
+            focus: true,
+            error: None,
+        });
+    }
+
     pub fn move_file(&mut self, old: &Path, new: &Path) -> Result<()> {
         crate::mcp::inspect::allow_write()?;
         self.move_file_checked(old, new, || Ok(None))
@@ -576,6 +713,8 @@ impl Editor {
         validate: impl FnOnce() -> Result<Option<transfer::PreparedMove>>,
     ) -> Result<()> {
         let lock = transfer::Lock::acquire(&self.root)?;
+        files::paths::checked(&self.root, &old.to_string_lossy())?;
+        files::paths::checked(&self.root, &new.to_string_lossy())?;
         for tab in &self.tabs {
             tab.check_disk(&self.root)?;
         }
@@ -595,6 +734,9 @@ impl Editor {
         let scan = scan_transfer(&mut self.scanner.lock().unwrap(), old, new);
         for tab in &mut self.tabs {
             tab.remap_assets(old, new);
+            if tab.is_preview() {
+                continue;
+            }
             tab.revision = tab
                 .path
                 .as_ref()
@@ -619,82 +761,19 @@ impl Editor {
         Ok(())
     }
 
-    pub(crate) fn import_files(&mut self, folder: PathBuf, sources: Vec<PathBuf>) -> Result<()> {
-        crate::mcp::inspect::allow_write()?;
-        let _lock = transfer::Lock::idle(&self.root)?;
-        let mut errors = Vec::new();
-        let mut selected = None;
-        let mut count = 0;
-        for source in sources {
-            match operations::import_file(&self.root, &folder, &source) {
-                Ok(path) => {
-                    selected = Some(path);
-                    count += 1;
-                }
-                Err(error) => errors.push(format!("{} — {error:#}", source.display())),
-            }
-        }
-        if let Some(path) = selected {
-            self.browser.enter(folder);
-            self.browser.query.clear();
-            self.browser.selected = Some(path);
-            self.refresh_after_change(&format!("Добавлено файлов: {count}"));
-        }
-        if !errors.is_empty() {
-            self.dialog = Some(Dialog::Report(errors));
-        }
-        Ok(())
-    }
-
     pub fn duplicate_file(&mut self, path: &Path) -> Result<()> {
         crate::mcp::inspect::allow_write()?;
         let _lock = transfer::Lock::idle(&self.root)?;
         let copy = operations::duplicate(&self.root, path)?;
         self.refresh_after_change("Копия файла создана");
-        self.browser.selected = Some(copy);
-        Ok(())
-    }
-
-    pub fn delete_file(&mut self, path: &Path) -> Result<()> {
-        crate::mcp::inspect::allow_write()?;
-        let _lock = transfer::Lock::idle(&self.root)?;
-        let absolute = resolve_asset(&self.root, path)?;
-        ensure!(absolute.is_file(), "Выберите файл для удаления");
-        let index = registry::index(&self.root)?;
-        let mut references = Vec::new();
-        for tab in &self.stories.tabs {
-            if tab.path == path || tab.content.clone().remap(path, path) {
-                references.push(format!("открытая вкладка «{}»", tab.content.title()));
-            }
-        }
-        for tab in &self.tabs {
-            if tab.path.as_deref() == Some(path) {
-                references.push(format!("открытая вкладка «{}»", tab.document.name));
-            } else if operations::document_references(&tab.document, &index, &self.root, path) {
-                references.push(format!("открытая сцена «{}»", tab.document.name));
-            }
-        }
-        references.extend(
-            operations::references(&self.root, path)?
-                .into_iter()
-                .map(|reference| reference.display().to_string()),
-        );
-        ensure!(
-            references.is_empty(),
-            "Файл используется: {}",
-            references.join(", ")
-        );
-        std::fs::remove_file(&absolute)?;
-        if self.browser.selected.as_deref() == Some(path) {
-            self.browser.selected = None;
-        }
-        self.refresh_after_change("Файл удалён");
+        self.browser.focus_file(copy);
         Ok(())
     }
 
     pub(crate) fn refresh_after_change(&mut self, message: &str) {
         let scan = self.scanner.lock().unwrap().run(None);
-        self.refresh_status(message, scan.map(drop), None);
+        let scan = scan.map(|changes| self.apply_external_moves(&changes));
+        self.refresh_status(message, scan, None);
     }
 
     fn refresh_status(&mut self, message: &str, scan: Result<()>, moved: Option<(&Path, &Path)>) {
@@ -716,7 +795,12 @@ impl Editor {
         self.status = status;
     }
 
+    #[cfg(test)]
     pub fn create_folder(&mut self, name: &Path) -> Result<()> {
+        self.create_folder_in(&self.browser.folder.clone(), name)
+    }
+
+    pub(crate) fn create_folder_in(&mut self, folder: &Path, name: &Path) -> Result<()> {
         crate::mcp::inspect::allow_write()?;
         let _lock = transfer::Lock::idle(&self.root)?;
         ensure!(
@@ -726,7 +810,8 @@ impl Editor {
             ) && name.file_name() == Some(name.as_os_str()),
             "Укажите название одной папки"
         );
-        let path = self.browser.folder.join(name);
+        let path = folder.join(name);
+        files::paths::checked(&self.root, &path.to_string_lossy())?;
         let destination = project_files::destination(&self.root, &path)?;
         std::fs::create_dir(destination).map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -736,6 +821,8 @@ impl Editor {
             }
         })?;
         self.refresh_status("Папка создана", Ok(()), None);
+        self.browser.enter(folder.to_owned());
+        self.browser.focus_file(path);
         Ok(())
     }
 
@@ -827,6 +914,30 @@ fn scan_transfer(scanner: &mut Scanner, old: &Path, new: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_failed_model_binding_keeps_the_scene_and_undo_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tab = Tab::new(1, Document::new("Room".into()), None, None);
+        tab.insert("Box".into(), None, Vec3::X);
+        let before = tab.document.clone();
+        let selected = tab.selection.active();
+        let revision = tab.draft_revision();
+        let history = tab.undo_len();
+        std::fs::write(
+            dir.path().join(astrae_assets::registry::FILE),
+            b"broken registry",
+        )
+        .unwrap();
+        assert!(
+            tab.insert_model(dir.path(), "crate.glb".into(), Vec3::Y)
+                .is_err()
+        );
+        assert!(tab.document == before);
+        assert_eq!(tab.selection.active(), selected);
+        assert_eq!(tab.draft_revision(), revision);
+        assert_eq!(tab.undo_len(), history);
+    }
 
     #[test]
     fn editor_manifest_tracks_assets_and_scene_saves_bind_uids() {
