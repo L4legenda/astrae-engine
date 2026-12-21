@@ -245,7 +245,7 @@ pub struct Workspace {
     pub wake: Option<egui::Context>,
     previous_story: Option<u64>,
     gallery: Option<(u64, Task<(Decoded, u64)>)>,
-    pub(super) importing: Option<Task<(Vec<PathBuf>, bool)>>,
+    pub(super) importing: Option<Task<Vec<PathBuf>>>,
 }
 impl Workspace {
     /// A fast run through a folder never queues all intermediate pictures.
@@ -522,13 +522,9 @@ impl Editor {
         if let Some(result) = self.images.importing.as_ref().and_then(Task::poll) {
             self.images.importing = None;
             match result {
-                Ok((paths, open)) => {
+                Ok(paths) => {
                     self.refresh_after_change(&format!("Добавлено изображений · {}", paths.len()));
                     self.browser.selected = paths.last().cloned();
-                    if open && let Some(path) = paths.into_iter().next() {
-                        let result = self.open_image(path, true);
-                        self.report(result);
-                    }
                 }
                 Err(e) => {
                     self.refresh_after_change(&format!("Ошибка импорта · {e:#}"));
@@ -644,15 +640,6 @@ impl Editor {
     }
 }
 
-pub struct NewImage {
-    pub folder: PathBuf,
-    pub name: String,
-    pub width: u32,
-    pub height: u32,
-    pub focus: bool,
-    pub error: Option<String>,
-}
-
 impl Editor {
     pub fn step_image(&mut self, next: bool) {
         let Some(tab) = self.images.current() else {
@@ -683,62 +670,6 @@ impl Editor {
             let result = self.open_image(path.clone(), false);
             self.report(result);
         }
-    }
-
-    pub fn new_picture(&mut self, folder: PathBuf) {
-        let name = (1..)
-            .map(|n| {
-                if n == 1 {
-                    "Новое изображение".to_string()
-                } else {
-                    format!("Новое изображение ({n})")
-                }
-            })
-            .find(|name| {
-                !crate::files::images::occupied(
-                    &self.root.join(&folder).join(format!("{name}.png")),
-                )
-            })
-            .unwrap();
-        self.dialog = Some(Dialog::Image(NewImage {
-            folder,
-            name,
-            width: 1024,
-            height: 1024,
-            focus: true,
-            error: None,
-        }));
-    }
-
-    pub fn create_picture(&mut self, spec: &NewImage) -> Result<()> {
-        ensure!(
-            self.images.importing.is_none(),
-            "Дождитесь окончания импорта"
-        );
-        let (w, h) = (spec.width, spec.height);
-        ensure!(
-            (1..=astrae_paint::MAX_SIDE).contains(&w)
-                && (1..=astrae_paint::MAX_SIDE).contains(&h)
-                && u64::from(w) * u64::from(h) <= astrae_paint::MAX_PIXELS,
-            "Укажите стороны от 1 до 8192 пикселей, общая площадь до 16 Мп"
-        );
-        let path = self.new_png_path(&spec.folder, &spec.name)?;
-        let root = self.root.clone();
-        self.images.importing = Some(Task::spawn(self.images.wake.as_ref(), move || {
-            let mut data = std::io::Cursor::new(Vec::new());
-            image::RgbaImage::from_pixel(w, h, image::Rgba([255; 4]))
-                .write_to(&mut data, image::ImageFormat::Png)?;
-            let _lock = transfer::Lock::idle(&root)?;
-            let destination = project_files::destination(&root, &path)?;
-            ensure!(
-                !crate::files::images::occupied(&destination),
-                "Имя изображения уже занято"
-            );
-            crate::files::atomic_create(&destination, data.get_ref())?;
-            Ok((vec![path], true))
-        }));
-        self.status = "Создание изображения…".into();
-        Ok(())
     }
 
     fn new_png_path(&self, folder: &Path, name: &str) -> Result<PathBuf> {
@@ -805,7 +736,7 @@ impl Editor {
                 added.push(target);
             }
             ensure!(!added.is_empty(), "Выберите изображения для импорта");
-            Ok((added, false))
+            Ok(added)
         }));
     }
 }

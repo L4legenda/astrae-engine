@@ -282,11 +282,21 @@ fn keyboard_and_pointer_operate_the_real_drawer() {
     shell.music.player.decoded = Some(Decoded::read(&shell.music.song().unwrap().file).unwrap());
     shell.music.height = Some(600.);
     let mut time = 0.;
+    let confirm = std::cell::Cell::new(None);
     let mut step = |shell: &mut Shell, editor: &mut Editor, events: Vec<Event>| {
         time += 1. / 30.;
         let mut input = raw([1140, 600], 1., time);
         input.events = events;
-        frame(&ctx, shell, editor, input).drop_without_applying_deltas()
+        let output = frame(&ctx, shell, editor, input);
+        confirm.set(output.shapes.iter().find_map(|shape| {
+            if let egui::Shape::Text(text) = &shape.shape
+                && text.galley.text() == "Удалить"
+            {
+                return Some(text.pos + text.galley.size() * 0.5);
+            }
+            None
+        }));
+        output.drop_without_applying_deltas()
     };
     let mut click = |shell: &mut Shell, editor: &mut Editor, at: Pos2| {
         step(shell, editor, vec![Event::PointerMoved(at)]);
@@ -321,7 +331,11 @@ fn keyboard_and_pointer_operate_the_real_drawer() {
     assert!(shell.music.deletion.pending.is_none());
     assert_eq!(library::scan(&paths, &[]).len(), shell.music.songs.len());
     click(&mut shell, &mut editor, pos2(240., 130.));
-    click(&mut shell, &mut editor, pos2(512., 373.));
+    click(
+        &mut shell,
+        &mut editor,
+        confirm.get().expect("delete confirmation"),
+    );
     assert!(shell.music.deletion.can_undo());
     assert!(shell.music.deletion.effect.is_some());
     assert_eq!(

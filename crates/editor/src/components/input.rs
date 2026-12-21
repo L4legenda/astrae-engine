@@ -154,9 +154,12 @@ fn search_compact(ui: &mut Ui, rect: Rect, query: &mut String, hint: &str, id: I
         MUTED,
         Rect::from_center_size(pos2(rect.left() + 17., rect.center().y), Vec2::splat(16.)),
     );
+    let font = egui::FontId::proportional(12.);
+    let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+    let inset = ((rect.height() - row_height) * 0.5).max(0.).round() as i8;
     let text = Rect::from_min_max(
-        rect.min + vec2(31., 2.),
-        rect.max - vec2(if query.is_empty() { 6. } else { 28. }, 2.),
+        rect.min + vec2(31., 0.),
+        rect.max - vec2(if query.is_empty() { 6. } else { 28. }, 0.),
     );
     let mut input = region_ui::region(
         ui,
@@ -169,10 +172,10 @@ fn search_compact(ui: &mut Ui, rect: Rect, query: &mut String, hint: &str, id: I
         TextEdit::singleline(query)
             .id(id)
             .desired_width(text.width())
-            .margin(egui::Margin::ZERO)
-            .frame(Frame::NONE)
-            .font(egui::FontId::proportional(12.))
-            .hint_text(hint),
+            .frame(Frame::NONE.inner_margin(egui::Margin::symmetric(0, inset)))
+            .align(egui::Align2::LEFT_CENTER)
+            .font(font.clone())
+            .hint_text(RichText::new(hint).font(font)),
     );
     let mut cleared = false;
     if !query.is_empty() {

@@ -2,9 +2,12 @@ struct TemporalUniform {
     inverse_current_view_projection: mat4x4<f32>,
     previous_view_projection: mat4x4<f32>,
     current_eye: vec4<f32>,
+    // w: camera unchanged (excluding raster jitter).
     previous_eye: vec4<f32>,
     // xy: viewport pixels, z: history available, w: accumulated frames.
     viewport: vec4<f32>,
+    // xy: output texel, zw: jitter in input pixels (y down).
+    reconstruction: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> temporal: TemporalUniform;
@@ -90,7 +93,7 @@ fn resolve(@builtin(position) position: vec4<f32>) -> TemporalOutput {
     if (object.w < 0.0) {
         return out;
     }
-    let previous_world = select(world, object.xyz, object.w > 0.5);
+    let previous_world = select(world, world + object.xyz, object.w > 0.5);
     let previous = temporal.previous_view_projection * vec4<f32>(previous_world, 1.0);
     if (previous.w <= 0.0) {
         return out;

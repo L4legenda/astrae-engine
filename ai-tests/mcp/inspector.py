@@ -113,6 +113,10 @@ def exercise(client, folder, width, height, scale):
 
     try:
         tree = frame("scene")
+        build = tree["scene.build"]["rect"]
+        play = tree["scene.play"]["rect"]
+        assert 0 <= build[0] < build[2] <= play[0] < play[2] <= width / scale
+        assert abs(build[1] + build[3] - play[1] - play[3]) < 2
         node = next(key for key in tree if key.startswith("tree.") and key[5:].isdigit())
         obj = frame("object", click(node))
         mat = frame("material", click("inspector.material"))

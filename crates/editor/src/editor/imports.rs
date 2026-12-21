@@ -186,7 +186,6 @@ impl Editor {
                             Ok((changes, entries)) => {
                                 self.apply_external_moves(&changes);
                                 self.browser.replace_entries(entries);
-                                self.browser.update_missing(&self.root);
                                 self.assets_changed = true;
                                 let sync = self.sync_manifest(None, true);
                                 self.report_asset_update(&message, Ok(()), sync);

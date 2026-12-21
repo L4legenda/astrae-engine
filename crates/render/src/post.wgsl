@@ -10,7 +10,7 @@ struct PostUniform {
     tint: vec4<f32>,
     // ao_strength, ao_radius, ao_bias, time
     effects: vec4<f32>,
-    // camera position xyz, FXAA enabled
+    // camera position xyz, w: 1 FXAA, -1 temporal upscaling, 0 otherwise
     camera: vec4<f32>,
     // width, height, 1/width, 1/height
     size: vec4<f32>,
@@ -120,11 +120,9 @@ fn hash12(p: vec2<f32>) -> f32 {
 fn fs_extract(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let half_size = max(post.size.xy * 0.5, vec2<f32>(1.0));
     let uv = position.xy / half_size;
-    let texel = post.size.zw;
-    var color = textureSample(scene_tex, linear_sampler, uv + vec2<f32>(-0.5, -0.5) * texel).rgb * 0.25;
-    color += textureSample(scene_tex, linear_sampler, uv + vec2<f32>(0.5, -0.5) * texel).rgb * 0.25;
-    color += textureSample(scene_tex, linear_sampler, uv + vec2<f32>(-0.5, 0.5) * texel).rgb * 0.25;
-    color += textureSample(scene_tex, linear_sampler, uv + vec2<f32>(0.5, 0.5) * texel).rgb * 0.25;
+    // The half-resolution pixel centre is exactly between the four input
+    // texels. The linear sampler performs their box average in one tap.
+    let color = textureSample(scene_tex, linear_sampler, uv).rgb;
     let brightness = max(color.r, max(color.g, color.b));
     let threshold = post.grading.z;
     let softness = max(post.grading.w, 1e-4);
@@ -183,9 +181,11 @@ fn fs_ssao(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     tangent = normalize(tangent);
     let bitangent = cross(normal, tangent);
     var occlusion = 0.0;
-    for (var i = 0; i < 16; i = i + 1) {
+    // Temporal upscaling accumulates the rotating kernel across frames.
+    let count = select(16, 8, post.camera.w < 0.0);
+    for (var i = 0; i < count; i = i + 1) {
         let index = f32(i);
-        let fraction = (index + 0.5) / 16.0;
+        let fraction = (index + 0.5) / f32(count);
         let theta = index * 2.3999632;
         let z = sqrt(max(1.0 - fraction * fraction, 0.0));
         let direction = tangent * (cos(theta) * fraction)
@@ -211,7 +211,7 @@ fn fs_ssao(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         let occluded = select(0.0, 1.0, occluder_distance < sample_distance - bias);
         occlusion += occluded * range;
     }
-    let ao = clamp(1.0 - occlusion / 16.0, 0.0, 1.0);
+    let ao = clamp(1.0 - occlusion / f32(count), 0.0, 1.0);
     return vec4<f32>(ao, ao, ao, 1.0);
 }
 
@@ -329,6 +329,16 @@ fn deband(color: vec3<f32>, pixel: vec2<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_composite(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return composite(position);
+}
+
+// Compress once per shaded texel rather than four times per display pixel.
+@fragment
+fn fs_upscale_input(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(sqrt(composite(position).rgb), 1.0);
+}
+
+fn composite(position: vec4<f32>) -> vec4<f32> {
     let uv = position.xy * post.size.zw;
     let texel = post.size.zw;
     let scene = textureSample(scene_tex, linear_sampler, uv);
@@ -417,22 +427,33 @@ fn fs_detail(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return graded * (weight * coverage);
 }
 
+// Pack the 1:2:1 blur at a 1.5-pixel stride into two bilinear samples
+// per axis. The first pair covers texels -1, 0 and the second +1, +2.
+// Derive the fractional stride from the actual half-size AO texture.
+fn sample_ao(uv: vec2<f32>, texel: vec2<f32>) -> f32 {
+    let size = vec2<f32>(textureDimensions(ao_tex));
+    let stride = min(texel * size * 1.5, vec2<f32>(1.0));
+    let origin = floor(uv * size - 0.5) + 0.5;
+    let f = uv * size - origin;
+    let left = max(stride - f, vec2<f32>(0.0));
+    let right = max(f + stride - 1.0, vec2<f32>(0.0));
+    let a = 3.0 - 2.0 * f - max(f - stride, vec2<f32>(0.0))
+        + max(1.0 - f - stride, vec2<f32>(0.0));
+    let lo = (origin - left / a) / size;
+    let hi = (origin + 1.0 + right / (4.0 - a)) / size;
+    let tl = textureSampleLevel(ao_tex, linear_sampler, lo, 0.0).r;
+    let tr = textureSampleLevel(ao_tex, linear_sampler, vec2<f32>(hi.x, lo.y), 0.0).r;
+    let bl = textureSampleLevel(ao_tex, linear_sampler, vec2<f32>(lo.x, hi.y), 0.0).r;
+    let br = textureSampleLevel(ao_tex, linear_sampler, hi, 0.0).r;
+    return mix(mix(br, bl, a.x * 0.25), mix(tr, tl, a.x * 0.25), a.y * 0.25);
+}
+
 fn grade(hdr: vec3<f32>, alpha: f32, uv: vec2<f32>, pixel: vec2<f32>) -> vec4<f32> {
     var color = hdr;
     let texel = post.size.zw;
     let ao_strength = post.effects.x;
     if (ao_strength > 0.001) {
-        var ao = 0.0;
-        var total = 0.0;
-        for (var y = -1; y <= 1; y = y + 1) {
-            for (var x = -1; x <= 1; x = x + 1) {
-                let weight = f32(2 - abs(x)) * f32(2 - abs(y));
-                let offset = vec2<f32>(f32(x), f32(y)) * texel * 1.5;
-                ao += textureSampleLevel(ao_tex, linear_sampler, uv + offset, 0.0).r * weight;
-                total += weight;
-            }
-        }
-        color *= mix(1.0, ao / total, ao_strength);
+        color *= mix(1.0, sample_ao(uv, texel), ao_strength);
     }
 
     let bloom_intensity = post.grading.y;

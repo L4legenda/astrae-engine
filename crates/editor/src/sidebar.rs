@@ -36,6 +36,7 @@ enum AddChoice {
     Camera,
 }
 
+pub(crate) mod environment;
 mod inspector;
 mod outliner;
 mod splitter;
@@ -630,6 +631,11 @@ impl Sidebar {
                             tab.document.play_camera = id;
                             tab.checkpoint(before);
                         }
+                    }
+                    if editor.tab().selection.active() == Some(Target::Environment)
+                        && self.query.trim().is_empty()
+                    {
+                        environment::scene_picker(ui, editor);
                     }
                     self.textures
                         .focus(ui.ctx(), editor.browser.revision, &editor.root, "", 0..0);

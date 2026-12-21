@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use super::gpu::Gpu;
 use super::pbr::{AntiAliasing, Tonemap};
 use super::smaa::{self, Smaa};
-use super::taa::TemporalAa;
+use super::taa::{TemporalAa, UPSCALE_FORMAT};
 use glam::Mat4;
 
 pub(crate) const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -52,6 +52,7 @@ pub(crate) struct PostProcessor {
     composite_over_pipeline: wgpu::RenderPipeline,
     composite_detail_pipeline: wgpu::RenderPipeline,
     composite_smaa_pipeline: wgpu::RenderPipeline,
+    upscale_input_pipeline: wgpu::RenderPipeline,
     smaa: Option<Smaa>,
     taa: Option<TemporalAa>,
     fallback_ao: wgpu::TextureView,
@@ -167,6 +168,12 @@ impl PostProcessor {
             smaa::COLOR_FORMAT,
             None,
         );
+        let upscale_input_pipeline = pipeline(
+            "PBR perceptual input for temporal upscaling",
+            "fs_upscale_input",
+            UPSCALE_FORMAT,
+            None,
+        );
         let composite_detail_pipeline = pipeline(
             "PBR native detail",
             "fs_detail",
@@ -258,6 +265,7 @@ impl PostProcessor {
             composite_pipeline,
             composite_over_pipeline,
             composite_smaa_pipeline,
+            upscale_input_pipeline,
             smaa: None,
             taa: None,
             fallback_ao,
@@ -344,16 +352,24 @@ impl PostProcessor {
         &mut self,
         gpu: &Gpu,
         size: [u32; 2],
+        output: [u32; 2],
         frame: &super::pbr::PbrFrame<'_>,
     ) -> Mat4 {
         self.stable_projection = frame.view_projection;
-        if frame.post.anti_aliasing != AntiAliasing::Taa || frame.post.transparent_background {
+        if !frame.uses_temporal_aa() {
             self.reset_temporal_history();
             return frame.view_projection;
         }
+        if self
+            .taa
+            .as_ref()
+            .is_some_and(|aa| aa.upscaling() != (size != output))
+        {
+            self.taa = None;
+        }
         self.taa
-            .get_or_insert_with(|| TemporalAa::new(gpu, size))
-            .jitter(gpu, size, frame)
+            .get_or_insert_with(|| TemporalAa::new(gpu, size, output, self.format))
+            .jitter(gpu, size, output, frame)
     }
 
     pub(crate) fn scene_view(&self) -> &wgpu::TextureView {
@@ -422,6 +438,19 @@ impl PostProcessor {
             .expect("post targets must be ensured before compositing");
         let size = targets.size;
         let post = frame.post;
+        // Grade once per shaded pixel. With a larger output, reconstruct
+        // after grading so bloom, AO and tone mapping stay at scene resolution.
+        let mut upscale = None;
+        let mut source = targets.scene_view.clone();
+        if let (Some(taa), Some(motion)) = (&mut self.taa, motion) {
+            let intermediate = taa.intermediate();
+            if taa.upscaling() {
+                upscale = Some(intermediate);
+            } else {
+                taa.resolve(gpu, encoder, &source, depth, frame, motion, &intermediate);
+                source = intermediate;
+            }
+        }
         let exposure_tonemap = [
             post.exposure.max(0.0),
             match post.tonemap {
@@ -459,7 +488,11 @@ impl PostProcessor {
                 frame.camera_position.x,
                 frame.camera_position.y,
                 frame.camera_position.z,
-                f32::from(post.anti_aliasing == AntiAliasing::Fxaa),
+                if upscale.is_some() {
+                    -1.0
+                } else {
+                    f32::from(post.anti_aliasing == AntiAliasing::Fxaa)
+                },
             ],
             size: [
                 size[0] as f32,
@@ -491,15 +524,6 @@ impl PostProcessor {
         gpu.queue
             .write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniform));
 
-        let source = if post.anti_aliasing == AntiAliasing::Taa
-            && !post.transparent_background
-            && let (Some(taa), Some(motion)) = (&mut self.taa, motion)
-        {
-            taa.resolve(gpu, encoder, &targets.scene_view, depth, frame, motion)
-                .clone()
-        } else {
-            targets.scene_view.clone()
-        };
         let source_group = self.bind_group(
             &gpu.device,
             &self.uniform_buffer,
@@ -574,7 +598,9 @@ impl PostProcessor {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("PBR composite pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: smaa.as_ref().map_or(target, |aa| aa.input()),
+                view: smaa
+                    .as_ref()
+                    .map_or(upscale.as_ref().unwrap_or(target), |aa| aa.input()),
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
@@ -590,7 +616,9 @@ impl PostProcessor {
             timestamp_writes: None,
             ..Default::default()
         });
-        pass.set_pipeline(if smaa.is_some() {
+        pass.set_pipeline(if upscale.is_some() {
+            &self.upscale_input_pipeline
+        } else if smaa.is_some() {
             &self.composite_smaa_pipeline
         } else if transparent {
             &self.composite_over_pipeline
@@ -602,6 +630,8 @@ impl PostProcessor {
         drop(pass);
         if let Some(smaa) = smaa {
             smaa.resolve(encoder, target, transparent);
+        } else if let (Some(input), Some(taa), Some(motion)) = (upscale, &mut self.taa, motion) {
+            taa.resolve(gpu, encoder, &input, depth, frame, motion, target);
         }
     }
 

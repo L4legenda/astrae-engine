@@ -343,7 +343,7 @@ impl Drawer {
                 grid.scope_id().with("empty_area"),
                 Sense::click(),
             );
-            menu(&background, &path, None, &browser.missing, &mut action);
+            menu(&background, &path, None, &mut action);
             let columns = ((grid_rect.width() + GAP) / (CARD + GAP)).floor().max(1.) as usize;
             // A short drawer should still show one complete row and its labels.
             let card_height = (grid_rect.height() - 6.).clamp(90., CARD_HEIGHT);

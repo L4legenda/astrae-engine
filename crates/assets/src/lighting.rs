@@ -157,7 +157,7 @@ impl Default for Environment {
 }
 
 impl Environment {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             self.map.as_deref().is_none_or(relative_asset)
                 && (0. ..=8.).contains(&self.ambient)

@@ -5,6 +5,10 @@ use glam::{Mat4, Vec3};
 
 use super::{Gpu, pbr::PbrFrame, post::HDR_FORMAT};
 
+// Both the graded scene and the full-size colour/depth histories use four
+// bytes per texel. The shader converts to linear light for the final output.
+pub(crate) const UPSCALE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
 const HALTON: [[f32; 2]; 8] = [
     [0.0, 0.0],
     [0.0, -1.0 / 6.0],
@@ -16,6 +20,19 @@ const HALTON: [[f32; 2]; 8] = [
     [0.375, 1.0 / 18.0],
 ];
 
+// Touch each quadrant of a 2x display pixel grid every four frames. The
+// second cycle offsets the same locations slightly to smooth subpixel edges.
+const SUBPIXELS: [[f32; 2]; 8] = [
+    [-0.3125, 0.21875],
+    [0.21875, -0.1875],
+    [0.3125, 0.28125],
+    [-0.21875, -0.3125],
+    [-0.1875, 0.28125],
+    [0.28125, -0.3125],
+    [0.1875, 0.21875],
+    [-0.28125, -0.1875],
+];
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniform {
@@ -24,6 +41,7 @@ struct Uniform {
     current_eye: [f32; 4],
     previous_eye: [f32; 4],
     viewport: [f32; 4],
+    reconstruction: [f32; 4],
 }
 
 struct History {
@@ -45,8 +63,11 @@ impl History {
 
 struct Targets {
     size: [u32; 2],
+    output: [u32; 2],
     history: [wgpu::TextureView; 2],
-    resolved: wgpu::TextureView,
+    // Native AA resolves to HDR before grading. Upscaling reads the graded
+    // low-resolution image here and resolves straight to the display.
+    intermediate: wgpu::TextureView,
 }
 
 pub(crate) struct TemporalAa {
@@ -56,20 +77,30 @@ pub(crate) struct TemporalAa {
     targets: Targets,
     last: Option<History>,
     next: usize,
+    jitter: [f32; 2],
+    history_projection: Mat4,
 }
 
 impl TemporalAa {
-    pub(crate) fn new(gpu: &Gpu, size: [u32; 2]) -> Self {
+    pub(crate) fn new(
+        gpu: &Gpu,
+        size: [u32; 2],
+        output: [u32; 2],
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let upscale = size != output;
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Temporal AA shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("taa.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(include_str!("taa.wgsl"), "\n", include_str!("upscale.wgsl")).into(),
+            ),
         });
-        let target = Some(wgpu::ColorTargetState {
-            format: HDR_FORMAT,
-            blend: None,
-            write_mask: wgpu::ColorWrites::ALL,
-        });
+        let destinations = if upscale {
+            [format, UPSCALE_FORMAT]
+        } else {
+            [HDR_FORMAT; 2]
+        };
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Temporal AA resolve"),
             layout: None,
@@ -81,9 +112,9 @@ impl TemporalAa {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("resolve"),
+                entry_point: Some(if upscale { "upscale" } else { "resolve" }),
                 compilation_options: Default::default(),
-                targets: &[target.clone(), target],
+                targets: &destinations.map(|format| Some(format.into())),
             }),
             primitive: Default::default(),
             depth_stencil: None,
@@ -105,14 +136,16 @@ impl TemporalAa {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            targets: Self::targets(device, size),
+            targets: Self::targets(device, size, output),
+            jitter: [0.0; 2],
+            history_projection: Mat4::IDENTITY,
             last: None,
             next: 0,
         }
     }
 
-    fn targets(device: &wgpu::Device, size: [u32; 2]) -> Targets {
-        let view = |label| {
+    fn targets(device: &wgpu::Device, size: [u32; 2], output: [u32; 2]) -> Targets {
+        let view = |label, size: [u32; 2], format| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -124,27 +157,48 @@ impl TemporalAa {
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
-                    format: HDR_FORMAT,
+                    format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                         | wgpu::TextureUsages::TEXTURE_BINDING,
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
         };
+        let format = if size == output {
+            HDR_FORMAT
+        } else {
+            UPSCALE_FORMAT
+        };
         Targets {
             size,
-            history: [view("Temporal AA history A"), view("Temporal AA history B")],
-            resolved: view("Temporal AA resolved HDR"),
+            output,
+            history: ["Temporal AA history A", "Temporal AA history B"]
+                .map(|label| view(label, output, format)),
+            intermediate: view("Temporal AA intermediate", size, format),
         }
+    }
+
+    pub(crate) fn upscaling(&self) -> bool {
+        self.targets.size != self.targets.output
+    }
+
+    pub(crate) fn intermediate(&self) -> wgpu::TextureView {
+        self.targets.intermediate.clone()
     }
 
     pub(crate) fn reset(&mut self) {
         self.last = None;
     }
 
-    pub(crate) fn jitter(&mut self, gpu: &Gpu, size: [u32; 2], frame: &PbrFrame<'_>) -> Mat4 {
-        if self.targets.size != size {
-            self.targets = Self::targets(&gpu.device, size);
+    pub(crate) fn jitter(
+        &mut self,
+        gpu: &Gpu,
+        size: [u32; 2],
+        output: [u32; 2],
+        frame: &PbrFrame<'_>,
+    ) -> Mat4 {
+        if self.targets.size != size || self.targets.output != output {
+            self.targets = Self::targets(&gpu.device, size, output);
             self.reset();
         }
         if self
@@ -155,12 +209,25 @@ impl TemporalAa {
             self.reset();
         }
         let index = self.last.as_ref().map_or(0, |last| last.frames);
-        let [x, y] = HALTON[index as usize % HALTON.len()];
+        let pattern = if self.upscaling() {
+            &SUBPIXELS
+        } else {
+            &HALTON
+        };
+        let [x, y] = pattern[index as usize % pattern.len()];
+        self.jitter = [x, -y];
         let [width, height] = size.map(|n| n as f32);
-        Mat4::from_translation(Vec3::new(2.0 * x / width, 2.0 * y / height, 0.0))
-            * frame.view_projection
+        let projection = Mat4::from_translation(Vec3::new(2.0 * x / width, 2.0 * y / height, 0.0))
+            * frame.view_projection;
+        self.history_projection = if self.upscaling() {
+            frame.view_projection
+        } else {
+            projection
+        };
+        projection
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn resolve(
         &mut self,
         gpu: &Gpu,
@@ -169,7 +236,8 @@ impl TemporalAa {
         depth: &wgpu::TextureView,
         frame: &PbrFrame<'_>,
         motion: &wgpu::TextureView,
-    ) -> &wgpu::TextureView {
+        target: &wgpu::TextureView,
+    ) {
         let previous = self.last.as_ref();
         let frames = previous.map_or(0, |last| last.frames);
         let viewport = self.targets.size.map(|n| n as f32);
@@ -184,8 +252,16 @@ impl TemporalAa {
                 .to_array(),
             previous_eye: previous
                 .map_or(Vec3::ZERO, |last| last.eye)
-                .extend(0.0)
+                .extend(f32::from(previous.is_some_and(|last| {
+                    last.camera == self.history_projection && last.eye == frame.camera_position
+                })))
                 .to_array(),
+            reconstruction: [
+                1.0 / self.targets.output[0] as f32,
+                1.0 / self.targets.output[1] as f32,
+                self.jitter[0],
+                self.jitter[1],
+            ],
             viewport: [
                 viewport[0],
                 viewport[1],
@@ -241,7 +317,7 @@ impl TemporalAa {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Temporal AA resolve"),
             color_attachments: &[
-                attachment(&self.targets.resolved),
+                attachment(target),
                 attachment(&self.targets.history[self.next]),
             ],
             ..Default::default()
@@ -251,14 +327,13 @@ impl TemporalAa {
         pass.draw(0..3, 0..1);
         drop(pass);
         self.last = Some(History {
-            camera: frame.view_projection,
+            camera: self.history_projection,
             eye: frame.camera_position,
             view: frame.post.temporal_view,
             time: frame.time,
             frames: frames.wrapping_add(1),
         });
         self.next = 1 - self.next;
-        &self.targets.resolved
     }
 }
 
@@ -266,6 +341,22 @@ impl TemporalAa {
 mod tests {
     use super::*;
     use crate::PostProcess;
+
+    #[test]
+    fn upscale_jitter_visits_all_quadrants_without_camera_drift() {
+        for cycle in SUBPIXELS.chunks_exact(4) {
+            let mut visited = [false; 4];
+            let mut sum = [0.0; 2];
+            for &[x, y] in cycle {
+                assert!(x.abs() < 0.5 && y.abs() < 0.5);
+                visited[usize::from(x > 0.0) + 2 * usize::from(y > 0.0)] = true;
+                sum[0] += x;
+                sum[1] += y;
+            }
+            assert_eq!(visited, [true; 4]);
+            assert_eq!(sum, [0.0; 2]);
+        }
+    }
 
     #[test]
     fn history_survives_camera_motion_and_rejects_view_cuts() {

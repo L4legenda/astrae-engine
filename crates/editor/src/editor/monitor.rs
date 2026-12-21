@@ -2,7 +2,7 @@
 //! incremental indexing stay off the UI thread, with one outstanding job.
 use super::{Editor, browser::Description};
 use crate::files::{self, Entry, transfer};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use astrae_assets::{files as kinds, registry::Changes};
 use std::{
     collections::HashMap,
@@ -32,13 +32,16 @@ struct Scan {
 fn description(root: &Path, path: &Path) -> Option<Description> {
     if !kinds::is_scene_path(path)
         && !kinds::is_narrative(path)
-        && !path.to_string_lossy().ends_with(".env.json")
+        && !super::environment::is_preset(path)
     {
         return None;
     }
-    let bytes =
-        bevy_scene_format::read_limited(&root.join(path), bevy_scene_format::MAX_SOURCE_BYTES)
-            .ok()?;
+    let limit = if super::environment::is_preset(path) {
+        super::environment::MAX_BYTES
+    } else {
+        bevy_scene_format::MAX_SOURCE_BYTES
+    };
+    let bytes = bevy_scene_format::read_limited(&root.join(path), limit).ok()?;
     let mut meta: Description = serde_json::from_slice(&bytes).ok()?;
     meta.portraits.truncate(1);
     Some(meta)
@@ -85,7 +88,6 @@ impl Editor {
                             || scan.modified)
                     {
                         self.browser.replace_entries(scan.files);
-                        self.browser.update_missing(&self.root);
                         self.assets_changed = true;
                         if let Err(e) = self.sync_manifest(None, true) {
                             self.status = format!("Не удалось обновить каталог · {e:#}");
@@ -181,29 +183,5 @@ impl Editor {
             self.stories.remap_paths(from, to);
             self.browser.remap(from, to);
         }
-    }
-
-    pub(crate) fn relink(&mut self, uid: &str, relative: &Path) -> Result<()> {
-        crate::mcp::inspect::allow_write()?;
-        let _lock = transfer::Lock::idle(&self.root)?;
-        let path = kinds::portable_asset_path(relative)
-            .ok_or_else(|| anyhow::anyhow!("Выберите файл внутри проекта"))?;
-        ensure!(
-            self.root.join(relative).symlink_metadata()?.is_file(),
-            "Выберите файл в проекте"
-        );
-        let mut scanner = self.scanner.lock().unwrap();
-        let scan = scanner.run(None)?;
-        let result = scanner.relink(uid, &path);
-        drop(scanner);
-        self.apply_external_moves(&scan);
-        if let Ok(changes) = &result {
-            self.apply_external_moves(changes);
-        }
-        self.refresh_browser(None, true)?;
-        result?;
-        self.browser.selected = Some(relative.to_owned());
-        self.status = format!("Ссылка восстановлена · {}", relative.display());
-        Ok(())
     }
 }

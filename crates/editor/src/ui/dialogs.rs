@@ -18,15 +18,8 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, view: &mut crate::v
         return;
     };
     let keep = match &mut dialog {
-        Dialog::Image(spec) => Some(image_dialog(ctx, editor, spec)),
         Dialog::ImageCopy(spec) => Some(image_copy_dialog(ctx, editor, spec)),
         Dialog::DeleteFile(check, focus) => Some(delete_dialog(ctx, editor, check, focus)),
-        Dialog::Relink {
-            uid,
-            old,
-            query,
-            error,
-        } => Some(relink_dialog(ctx, editor, uid, old, query, error)),
         Dialog::Move {
             old,
             path,
@@ -65,13 +58,13 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, view: &mut crate::v
         Dialog::Save { .. }
         | Dialog::ConfirmClose { .. }
         | Dialog::Folder { .. }
-        | Dialog::Image(_)
         | Dialog::ImageCopy(_)
         | Dialog::Create(_)
         | Dialog::Project(_) => unreachable!(),
-        Dialog::Move { .. } | Dialog::DeleteFile(..) | Dialog::Relink { .. } => unreachable!(),
+        Dialog::Move { .. } | Dialog::DeleteFile(..) => unreachable!(),
         Dialog::Import(_) => "Импорт из Bevy",
         Dialog::Report(_) => "Результат импорта",
+        Dialog::BuildError(_) => "Ошибка сборки игры",
         Dialog::ProjectError(_) => "Настройки проекта",
         Dialog::Rename { .. } => "Переименовать объект",
     };
@@ -86,13 +79,12 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, view: &mut crate::v
                 Dialog::Save { .. }
                 | Dialog::ConfirmClose { .. }
                 | Dialog::Folder { .. }
-                | Dialog::Image(_)
                 | Dialog::ImageCopy(_)
                 | Dialog::Create(_)
                 | Dialog::Project(_) => {
                     unreachable!()
                 }
-                Dialog::Move { .. } | Dialog::DeleteFile(..) | Dialog::Relink { .. } => {
+                Dialog::Move { .. } | Dialog::DeleteFile(..) => {
                     unreachable!()
                 }
                 Dialog::Import(path) => {
@@ -132,15 +124,8 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, view: &mut crate::v
                 Dialog::ProjectError(error) => {
                     ui.label(RichText::new(error.as_str()).color(ERROR));
                 }
-                Dialog::Report(warnings) => {
-                    egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 170.).clamp(60., 380.))
-                        .show(ui, |ui| {
-                            for warning in warnings {
-                                ui.label(warning.as_str());
-                            }
-                        });
-                }
+                Dialog::Report(warnings) => report_text(ui, &warnings.join("\n")),
+                Dialog::BuildError(message) => report_text(ui, message),
             }
             if let Err(error) = result {
                 ui.label(RichText::new(format!("{error:#}")).color(ERROR));
@@ -155,6 +140,19 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, view: &mut crate::v
     }
 }
 
+fn report_text(ui: &mut Ui, message: &str) {
+    egui::ScrollArea::vertical()
+        .max_height((ui.ctx().content_rect().height() - 215.).clamp(60., 380.))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(message).wrap().selectable(true));
+        });
+    let copy = ui.add(Button::action("Копировать всё"));
+    if copy.clicked() {
+        ui.ctx().copy_text(message.to_owned());
+        copy.show_tooltip_text("Скопировано");
+    }
+}
+
 fn scene_modal<R>(
     ctx: &egui::Context,
     key: &str,
@@ -164,71 +162,6 @@ fn scene_modal<R>(
     Modal::new(egui::Id::unique(key), content_width)
         .spacing(16.)
         .show(ctx, contents)
-}
-
-fn relink_dialog(
-    ctx: &egui::Context,
-    editor: &mut Editor,
-    uid: &str,
-    old: &Path,
-    query: &mut String,
-    error: &mut Option<String>,
-) -> bool {
-    let mut choice = None;
-    let modal = scene_modal(ctx, "relink", |ui| {
-        ui.label(RichText::new("Указать файл").size(21.));
-        ui.label(RichText::new(format!("Не найден · {}", old.display())).color(AMBER));
-        ui.add(TextInput::new(query, "Найти замену в проекте…"));
-        let filter = query.trim().to_lowercase();
-        let mut count = 0;
-        egui::ScrollArea::vertical()
-            .max_height((ctx.content_rect().height() * 0.36).min(280.))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                for entry in &editor.browser.entries {
-                    if entry.directory || !crate::files::same_extension(&entry.path, old) {
-                        continue;
-                    }
-                    if astrae_assets::authoring::SceneFormat::of_path(&entry.path)
-                        != astrae_assets::authoring::SceneFormat::of_path(old)
-                    {
-                        continue;
-                    }
-                    let name = entry.path.to_string_lossy().replace('\\', "/");
-                    if !name.to_lowercase().contains(&filter) {
-                        continue;
-                    }
-                    count += 1;
-                    if ui
-                        .add(egui::Button::new(&name).truncate().frame(false))
-                        .on_hover_text(name)
-                        .clicked()
-                    {
-                        choice = Some(entry.path.clone());
-                    }
-                }
-                if count == 0 {
-                    ui.label(
-                        RichText::new("Нет файлов этого формата. Добавьте файл в проект.")
-                            .color(MUTED),
-                    );
-                }
-            });
-        if let Some(msg) = error.as_deref() {
-            ui.label(RichText::new(msg).color(ERROR));
-        }
-        ui.add(Button::dialog("Отмена", false)).clicked()
-    });
-    if modal.inner || modal.should_close() {
-        return false;
-    }
-    if let Some(path) = choice {
-        match editor.relink(uid, &path) {
-            Ok(()) => return false,
-            Err(e) => *error = Some(format!("{e:#}")),
-        }
-    }
-    true
 }
 
 fn delete_dialog(
@@ -670,52 +603,41 @@ fn image_copy_dialog(
     true
 }
 
-fn image_dialog(
-    ctx: &egui::Context,
-    editor: &mut Editor,
-    spec: &mut crate::editor::images::NewImage,
-) -> bool {
-    let modal = scene_modal(ctx, "new_image", |ui| {
-        ui.label(RichText::new("Новое изображение").size(21.));
-        ui.label(RichText::new(crate::browser_ui::asset_location(&spec.folder)).color(MUTED));
-        let mut name = TextInput::new(&mut spec.name, "Название").show(ui);
-        if spec.focus && !ui.is_sizing_pass() {
-            focus::select_all(ctx, &mut name, spec.name.chars().count());
-            spec.focus = false;
-            ctx.request_repaint();
-        }
-        ui.horizontal(|ui| {
-            ui.label("Ширина");
-            ui.add(
-                egui::DragValue::new(&mut spec.width)
-                    .range(1..=8192)
-                    .suffix(" px"),
-            );
-            ui.label("Высота");
-            ui.add(
-                egui::DragValue::new(&mut spec.height)
-                    .range(1..=8192)
-                    .suffix(" px"),
-            );
-        });
-        if let Some(error) = &spec.error {
-            ui.colored_label(ERROR, error);
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let create = ui.add(Button::dialog("Создать", true)).clicked();
-            let cancel = ui.add(Button::dialog("Отмена", false)).clicked();
-            (create, cancel)
-        })
-        .inner
-    });
-    if modal.inner.1 || modal.should_close() {
-        return false;
-    }
-    if modal.inner.0 || ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-        match editor.create_picture(spec) {
-            Ok(()) => return false,
-            Err(e) => spec.error = Some(format!("{e:#}")),
-        }
-    }
-    true
+#[test]
+fn report_copy_includes_lines_outside_the_scroll_area() {
+    use egui::{Event, OutputCommand, RawInput};
+    let ctx = egui::Context::default();
+    let message = format!(
+        "Ошибка сборки игры\n{}конец",
+        "    src/game.rs:12:3\n".repeat(50)
+    );
+    let frame = |events| {
+        let mut pos = egui::Pos2::ZERO;
+        let output = crate::checks::ui_frame(
+            &ctx,
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                report_text(ui, &message);
+                pos = ui.min_rect().left_bottom() + egui::vec2(30., -14.);
+            },
+        );
+        (pos, output.platform_output.commands)
+    };
+    let (pos, _) = frame(vec![]);
+    let click = |pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(vec![Event::PointerMoved(pos), click(true)]);
+    let (_, commands) = frame(vec![click(false)]);
+    assert!(
+        commands
+            .iter()
+            .any(|cmd| matches!(cmd, OutputCommand::CopyText(text) if text == &message))
+    );
 }

@@ -93,32 +93,17 @@ impl PbrRenderer {
                 !object.mirror && bounds.is_none_or(|b| frustum.intersects_bounds(b.min, b.max))
             })
             .collect();
-        let camera = CameraUniform {
-            view_projection: frame.view_projection.to_cols_array_2d(),
-            camera_position: frame.camera_position.extend(1.0).to_array(),
-            ambient: [frame.ambient[0], frame.ambient[1], frame.ambient[2], 0.0],
-            // viewport.z = 1 marks the reflection pass (do not flip normals for
-            // the inverted winding; these surfaces are virtual front faces).
-            viewport: [size[0] as f32, size[1] as f32, 1.0, frame.time],
-            clip_plane: frame.clip_plane,
-            environment: [
-                frame.environment[0],
-                frame.environment[1],
-                f32::from(self.authored_environment.is_some()),
-                0.0,
-            ],
-            inverse_view_projection: if frame.post.skybox {
-                frame.view_projection.inverse()
-            } else {
-                Mat4::IDENTITY
-            }
-            .to_cols_array_2d(),
-            contact_shadows: [0.0; 4],
-            screen_uv: [1.0, 1.0, 0.0, 0.0],
-            focus: [0; 4],
-            fog: frame.post.fog.uniform(),
-            fog_start: [frame.post.fog.start, 0., 0., 0.],
+        let reflected = PbrFrame {
+            viewport: size.map(|n| n as f32),
+            ..*frame
         };
+        let mut camera =
+            CameraUniform::forward(&reflected, true, self.authored_environment.is_some(), None);
+        // Do not flip normals for reflected winding. Match the shadow
+        // filter to the reflection texture's own pixel footprint.
+        camera.viewport[2] = 1.0;
+        camera.clip_plane = frame.clip_plane;
+        camera.focus = [0; 4];
         gpu.queue.write_buffer(
             &self.reflection_camera_buffer,
             0,

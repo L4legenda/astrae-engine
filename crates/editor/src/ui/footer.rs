@@ -164,14 +164,20 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
         pos2(sound.right() + 8., rect.top()),
         pos2(notice_right, rect.bottom()),
     );
-    if !editor.status.is_empty() && notice.is_positive() {
+    let progress = editor.game_progress();
+    let message = progress.as_deref().unwrap_or(&editor.status);
+    if progress.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(250));
+    }
+    if !message.is_empty() && notice.is_positive() {
         use crate::components::text::{self, TextWrap};
-        let width = text::size(ui, &editor.status, 11.).x;
+        let width = text::size(ui, message, 11.).x;
         let line = notice.with_min_x((notice.right() - width - 1.).max(notice.left()));
-        text::paint(ui, line, &editor.status, 11., MUTED, TextWrap::SingleLine);
+        text::paint(ui, line, message, 11., MUTED, TextWrap::SingleLine);
         if width > notice.width() {
             ui.interact(notice, ui.scope_id().with("editor-status"), Sense::hover())
-                .on_hover_text(&editor.status);
+                .on_hover_text(message);
         }
     }
 }

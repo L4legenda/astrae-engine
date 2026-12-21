@@ -13,11 +13,8 @@ pub(super) enum Action {
     ClearSelection,
     Place(PathBuf),
     Reveal(PathBuf),
-    Relink(String, PathBuf),
     Open(PathBuf),
     EditPicture(PathBuf),
-    NewPicture(PathBuf),
-    Build,
     Drag(PathBuf),
     Move(PathBuf),
     DropIn(PathBuf, PathBuf),
@@ -53,14 +50,6 @@ impl Action {
                 let result = editor.place_asset(path, view.placement());
                 editor.report(result);
             }
-            Self::Relink(uid, old) => {
-                editor.dialog = Some(crate::editor::Dialog::Relink {
-                    uid,
-                    old,
-                    query: String::new(),
-                    error: None,
-                });
-            }
             Self::Reveal(_) if crate::mcp::inspect::synthetic() => {
                 crate::mcp::inspect::block("Проводник можно открыть вручную в редакторе");
             }
@@ -68,13 +57,13 @@ impl Action {
                 let result = crate::project_manager::reveal_asset(&editor.root, &path);
                 editor.report(result);
             }
-            Self::NewPicture(folder) => editor.new_picture(folder),
-            Self::Build => {
-                let result = editor.build_images();
-                editor.report(result);
-            }
             Self::EditPicture(path) => {
                 let result = editor.open_image(path, true);
+                editor.report(result);
+            }
+            Self::Open(path) if crate::editor::environment::is_preset(&path) => {
+                let result =
+                    editor.choose_environment(crate::editor::environment::Source::Preset(path));
                 editor.report(result);
             }
             Self::Open(path) => {

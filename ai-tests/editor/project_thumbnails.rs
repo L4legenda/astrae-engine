@@ -48,11 +48,16 @@ fn external_project_thumbnail_worker_delivers_textured_scenes() {
         let start = std::time::Instant::now();
         let deadline = start + std::time::Duration::from_secs(15);
         loop {
-            thumbnails.update(&ctx, 0);
-            if thumbnails
-                .image(&ctx, &root, Path::new(name), Kind::Scene, None)
-                .is_some()
-            {
+            // The editor limits texture uploads per frame. Advance egui's
+            // frame counter while polling, including projects with many scenes.
+            let mut ready = false;
+            crate::checks::ui_frame(&ctx, Default::default(), |_| {
+                thumbnails.update(&ctx, 0);
+                ready = thumbnails
+                    .image(&ctx, &root, Path::new(name), Kind::Scene, None)
+                    .is_some();
+            });
+            if ready {
                 break;
             }
             assert!(

@@ -494,7 +494,7 @@ fn surface_lighting(p: SurfaceVertex, d: Paint, v: vec3<f32>) -> vec4<f32> {
                     if (kind < 0.5) {
                         visibility = directional_shadow_visibility(p.world,light.shadow.x);
                     } else if (kind < 2.5 && light.shadow.x >= 0.) {
-                        visibility = point_shadow(light.position_range.xyz,light.shadow.x,light.position_range.w,p.world);
+                        visibility = point_shadow(light.position_range.xyz,light.shadow.x,light.position_range.w,p.world,camera.camera_position.w * p.clip.w);
                     }
                     if (camera.contact_shadows.z > 0. && light.shadow.w > 0.5 && visibility > 0.) {
                         visibility *= contact_shadow(p.world,p.clip.xy,n,ray.direction,min(camera.contact_shadows.x,ray.distance));

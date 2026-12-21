@@ -103,3 +103,61 @@ fn to_texture_count(
     .flatten()
     .count()
 }
+
+#[test]
+#[ignore = "requires a graphics device"]
+fn environment_model_render_tracks_source_and_preserves_material_preview() {
+    use crate::editor::{Editor, environment::Source};
+    let (dir, root) = crate::checks::project();
+    let mut editor = Editor::new(dir.path(), "astrae".into()).unwrap();
+    editor.tab().document.environment.exposure = -5.;
+    editor.save(0, "night.scene".into()).unwrap();
+    let preset = crate::editor::environment::choices(&root)
+        .unwrap()
+        .remove(0)
+        .0;
+    editor.tab().document.environment.exposure = 2.;
+    editor.open_model("models/crate.glb".into()).unwrap();
+
+    let mut scene = PreviewScene::default();
+    let gpu = gpu();
+    let mut ui = egui_wgpu::Renderer::new(&gpu.device, FORMAT, Default::default());
+    let mut target = PreviewTarget::new(&gpu, &mut ui, [160, 160]);
+    let capture = Capture::new(&gpu, 160, 160);
+    let mut render = |source, shading| {
+        editor.choose_environment(source).unwrap();
+        scene.sync_tab(editor.tab(), &root, false).unwrap();
+        let mut encoder = gpu.encoder();
+        target
+            .encode(
+                &gpu,
+                &mut encoder,
+                &scene.assets,
+                &scene.frame,
+                &scene.lighting,
+                scene.revision,
+                &mut scene.materials_main,
+                None,
+                &capture.view,
+                ViewSettings {
+                    camera: crate::view::View::model_view().camera(),
+                    aspect: 1.,
+                    shading,
+                    grid: false,
+                },
+            )
+            .unwrap();
+        capture.copy(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        capture.rgba(&gpu).unwrap()
+    };
+    let night = Source::Preset(preset);
+    let dark = render(night.clone(), EditorShading::Lit);
+    let bright = render(Source::Scene, EditorShading::Lit);
+    let luma = |pixels: &[u8]| pixels.chunks_exact(4).map(|p| u64::from(p[1])).sum::<u64>();
+    assert!(luma(&bright) > luma(&dark) + 10000);
+    assert!(render(night.clone(), EditorShading::Lit) == dark);
+    assert!(
+        render(night, EditorShading::Material) == render(Source::Scene, EditorShading::Material)
+    );
+}

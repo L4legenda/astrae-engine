@@ -1,15 +1,19 @@
 //! F5 orchestration: cook modified assets, choose the player and track the preview.
 use super::*;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 struct PlayRequest {
     tab: u64,
     revision: u64,
     saved: Option<PathBuf>,
+    menu: bool,
+    game: Option<String>,
 }
 
 pub(super) struct AssetBuild {
     task: images::Task<astrae_assets::images::CookReport>,
     launch: Option<PlayRequest>,
+    progress: Option<Arc<AtomicU8>>,
 }
 
 impl Editor {
@@ -26,11 +30,34 @@ impl Editor {
     pub(crate) fn playing_scene(&self) -> Option<(u64, u64, bool)> {
         self.play.as_ref().map(PreviewProcess::source).or_else(|| {
             let request = self.build.as_ref()?.launch.as_ref()?;
-            Some((request.tab, request.revision, request.saved.is_none()))
+            Some((
+                request.tab,
+                request.revision,
+                !request.menu && request.saved.is_none(),
+            ))
         })
     }
 
     pub fn toggle_play(&mut self) -> Result<()> {
+        self.toggle_preview(true)
+    }
+
+    // Remote scene inspection must not compile arbitrary project code.
+    pub(crate) fn toggle_scene_preview(&mut self) -> Result<()> {
+        self.toggle_preview(false)
+    }
+
+    pub(super) fn preview_progress(&self) -> Option<String> {
+        let n = self
+            .build
+            .as_ref()?
+            .progress
+            .as_ref()?
+            .load(Ordering::Relaxed);
+        Some(format!("Подготовка игры… {n}%"))
+    }
+
+    fn toggle_preview(&mut self, interactive: bool) -> Result<()> {
         if crate::mcp::inspect::synthetic() {
             crate::mcp::inspect::block("Для запуска игры используйте scene_play");
             anyhow::bail!("Для запуска игры используйте scene_play")
@@ -55,19 +82,35 @@ impl Editor {
                     .or_else(|| self.tabs.get(self.model_return?).filter(|t| !t.is_model))
             })
             .context("Сцена не открыта")?;
-        self.prepare_build(Some(PlayRequest {
-            tab: tab.id,
-            revision: tab.draft_revision(),
-            saved: self.play_scene_path(tab),
-        }))
+        let (game, menu) = if self.player.is_none() {
+            let project = Manifest::read(&self.manifest_path)?;
+            let menu = interactive && project.game.is_some() && project.settings.play_from_menu;
+            (project.game, menu)
+        } else {
+            (None, false)
+        };
+        self.prepare_build(
+            Some(PlayRequest {
+                menu,
+                game,
+                tab: tab.id,
+                revision: tab.draft_revision(),
+                saved: self.play_scene_path(tab),
+            }),
+            interactive,
+        )
     }
 
-    pub fn build_images(&mut self) -> Result<()> {
-        self.prepare_build(None)
+    #[cfg(test)]
+    pub(super) fn build_images(&mut self) -> Result<()> {
+        self.prepare_build(None, false)
     }
 
-    fn prepare_build(&mut self, launch: Option<PlayRequest>) -> Result<()> {
-        ensure!(self.build.is_none(), "Сборка уже выполняется");
+    fn prepare_build(&mut self, launch: Option<PlayRequest>, interactive: bool) -> Result<()> {
+        ensure!(
+            self.build.is_none() && !self.building_game(),
+            "Сборка уже выполняется"
+        );
         ensure!(
             !self
                 .images
@@ -77,14 +120,32 @@ impl Editor {
             "Сохраните изменённые изображения перед сборкой"
         );
         let root = self.root.clone();
+        let dir = self
+            .manifest_path
+            .parent()
+            .context("Нет папки проекта")?
+            .to_owned();
+        let game = launch
+            .as_ref()
+            .and_then(|r| r.game.clone())
+            .filter(|_| interactive && dir.join("Cargo.toml").is_file());
+        let progress = game.as_ref().map(|_| Arc::new(AtomicU8::new(0)));
+        let counter = progress.clone();
         let cook = move || {
-            let _lock = transfer::Lock::idle(&root)?;
-            astrae_assets::images::cook_assets(&root)
+            let report = {
+                let _lock = transfer::Lock::idle(&root)?;
+                astrae_assets::images::cook_assets(&root)?
+            };
+            if let (Some(id), Some(counter)) = (game, counter) {
+                game_build::preview(&dir, &crate::launch::default_player()?, &id, &counter)?;
+            }
+            Ok(report)
         };
         if let Some(ctx) = &self.images.wake {
             self.build = Some(AssetBuild {
                 task: images::Task::spawn(Some(ctx), cook),
                 launch,
+                progress,
             });
             self.status = "Сборка ресурсов…".into();
         } else {
@@ -97,6 +158,7 @@ impl Editor {
     }
 
     pub(super) fn poll_build(&mut self) {
+        self.poll_game_build();
         let Some(result) = self.build.as_ref().and_then(|build| build.task.poll()) else {
             return;
         };
@@ -133,13 +195,19 @@ impl Editor {
                 Some(player) => player.clone(),
                 None => {
                     let player = crate::launch::default_player()?;
-                    match Manifest::read(&self.manifest_path)?.game {
+                    match request.game {
                         Some(id) => astrae_assets::project::game_player(&player, &id)?,
                         None => player,
                     }
                 }
             };
-            PreviewProcess::start(&player, &self.root, tab, request.saved.as_deref())?
+            PreviewProcess::start(
+                &player,
+                &self.root,
+                tab,
+                request.saved.as_deref(),
+                request.menu,
+            )?
         };
         self.play = Some(process);
         Ok(())

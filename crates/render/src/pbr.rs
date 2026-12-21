@@ -66,7 +66,9 @@ struct CameraUniform {
     screen_uv: [f32; 4],
     focus: [u32; 4],
     fog: [f32; 4],
-    fog_start: [f32; 4],
+    fog_start: f32,
+    mip_bias: f32,
+    padding: [f32; 2],
 }
 
 impl CameraUniform {
@@ -78,7 +80,15 @@ impl CameraUniform {
     ) -> Self {
         Self {
             view_projection: frame.view_projection.to_cols_array_2d(),
-            camera_position: frame.camera_position.extend(1.0).to_array(),
+            // Point-light texel width in pixels is this focal scale times
+            // light-space depth divided by camera clip w.
+            camera_position: frame
+                .camera_position
+                .extend(
+                    frame.view_projection.row(1).truncate().length() * frame.viewport[1]
+                        / SHADOW_MAP_SIZE as f32,
+                )
+                .to_array(),
             ambient: [
                 frame.ambient[0],
                 frame.ambient[1],
@@ -102,7 +112,9 @@ impl CameraUniform {
             contact_shadows: contact_shadows.map_or([0.0; 4], ContactShadows::uniform),
             screen_uv: [1.0, 1.0, 0.0, 0.0],
             fog: frame.post.fog.uniform(),
-            fog_start: [frame.post.fog.start, 0., 0., 0.],
+            fog_start: frame.post.fog.start,
+            mip_bias: 0.0,
+            padding: [0.0; 2],
             focus: frame
                 .reveal()
                 .map_or([0; 4], |wave| [wave.subject[0], wave.subject[1], 0, 0]),
@@ -752,7 +764,10 @@ impl PbrRenderer {
         // Use the same integral viewport as the attachments. The reusable
         // detail targets below can be larger than their active viewport.
         camera_frame.viewport = render_size.map(|n| n as f32);
-        camera_frame.view_projection = self.post.view_projection(gpu, render_size, frame);
+        let output_size = [target.texture().width(), target.texture().height()];
+        camera_frame.view_projection =
+            self.post
+                .view_projection(gpu, render_size, output_size, frame);
         let frame = &camera_frame;
         let instance_key = geometry
             .as_ref()
@@ -815,6 +830,14 @@ impl PbrRenderer {
             self.authored_environment.is_some(),
             contact_shadows,
         );
+        // Restore a portion of texture bandwidth lost to mip selection at
+        // the coarse raster size. Retain filtering on grazing surfaces.
+        if frame.uses_temporal_aa() {
+            camera.mip_bias = 0.75
+                * (render_size[1] as f32 / output_size[1] as f32)
+                    .log2()
+                    .clamp(-1.0, 0.0);
+        }
         camera.environment[3] = f32::from(refract);
         if proximity {
             camera.inverse_view_projection = frame.view_projection.inverse().to_cols_array_2d();
@@ -1002,9 +1025,7 @@ impl PbrRenderer {
             render_size,
             render_size[1],
         );
-        let motion = if frame.post.anti_aliasing == AntiAliasing::Taa
-            && !frame.post.transparent_background
-        {
+        let motion = if frame.uses_temporal_aa() {
             let motion = self.motion.get_or_insert_with(|| {
                 motion::MotionPass::new(
                     &gpu.device,

@@ -4,8 +4,8 @@ use crate::components::menu;
 
 fn menu_row(ui: &mut Ui) -> Rect {
     // The longest menu is for an FBX. Leave room for its header, margins
-    // and all fifteen actions at the editor's minimum window height.
-    let row_height = ((ui.ctx().content_rect().height() - 60.) / 15. - 2.).clamp(28., 34.);
+    // and all thirteen actions at the editor's minimum window height.
+    let row_height = ((ui.ctx().content_rect().height() - 60.) / 13. - 2.).clamp(28., 34.);
     ui.allocate_space(vec2(242., row_height)).1
 }
 
@@ -39,7 +39,6 @@ pub(super) fn menu(
     response: &egui::Response,
     folder: &Path,
     entry: Option<(&Path, bool)>,
-    missing: &[(String, PathBuf)],
     action: &mut Option<Action>,
 ) {
     use crate::editor::creation::Kind;
@@ -62,12 +61,16 @@ pub(super) fn menu(
                 ui.set_width(242.);
                 ui.spacing_mut().item_spacing.y = 2.;
                 if let Some((path, directory)) = entry {
-                    let open_label = if !directory && astrae_assets::files::is_scene_json(path) {
+                    let preset = !directory && crate::editor::environment::is_preset(path);
+                    let open_label = if preset {
+                        "Применить окружение"
+                    } else if !directory && astrae_assets::files::is_scene_json(path) {
                         "Импортировать сцену"
                     } else {
                         "Открыть"
                     };
                     if (directory
+                        || preset
                         || astrae_assets::files::is_narrative(path)
                         || astrae_assets::files::is_scene_path(path)
                         || astrae_assets::files::is_image(path)
@@ -164,47 +167,6 @@ pub(super) fn menu(
                         *action = Some(Action::Create(folder.to_owned(), kind));
                     }
                 }
-                if asset_menu_item(
-                    ui,
-                    "picture",
-                    Icon::Picture,
-                    "Создать документ Pastrae…",
-                    "",
-                ) {
-                    *action = Some(Action::NewPicture(folder.to_owned()));
-                }
-                if asset_menu_item(ui, "build", Icon::Box, "Собрать ресурсы", "") {
-                    *action = Some(Action::Build);
-                }
-                if !missing.is_empty() {
-                    submenu(
-                        ui,
-                        "relink",
-                        Icon::Refresh,
-                        "Восстановить связь",
-                        |ui| {
-                            relink_files(ui, missing, action);
-                        },
-                    );
-                }
             });
     });
-}
-
-fn relink_files(ui: &mut Ui, missing: &[(String, PathBuf)], action: &mut Option<Action>) {
-    egui::ScrollArea::vertical()
-        .max_height(240.)
-        .show(ui, |ui| {
-            for (uid, path) in missing {
-                let name = path.display().to_string();
-                if ui
-                    .add(egui::Button::new(&name).truncate().frame(false))
-                    .on_hover_text(&name)
-                    .clicked()
-                {
-                    *action = Some(Action::Relink(uid.clone(), path.clone()));
-                    ui.close();
-                }
-            }
-        });
 }

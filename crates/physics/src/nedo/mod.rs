@@ -18,6 +18,18 @@ pub struct Capsule {
     pub radius: f32,
 }
 
+/// A moving rest pose for a free particle, e.g. a sample on a curved lock of hair.
+/// The spring damps velocity relative to the animation, not relative to the room.
+#[derive(Clone, Copy, Debug)]
+pub struct Guide {
+    pub position: Vec3,
+    /// Velocity of the animated sample in m/s.
+    pub velocity: Vec3,
+    pub frequency_hz: f32,
+    /// Maximum distance from the sample in metres, before collision projection.
+    pub max_distance: f32,
+}
+
 pub struct Frame<'a> {
     /// Combined gravity and external acceleration, m/s².
     pub acceleration: Vec3,
@@ -44,7 +56,10 @@ impl Default for Frame<'_> {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     acceleration_dt: [f32; 4],
-    counts: [u32; 4],
+    count: u32,
+    free: u32,
+    capsule_count: u32,
+    guide_damping: f32,
     contact: [f32; 4],
     capsules: [[[f32; 4]; 2]; 16],
 }
@@ -106,8 +121,8 @@ impl Nedo {
             limits.max_storage_buffers_per_shader_stage >= 8
                 && limits.max_compute_invocations_per_workgroup >= 96
                 && limits.max_compute_workgroup_size_x >= 96
-                && limits.max_compute_workgroup_storage_size >= 1792,
-            "NeDO requires 8 storage buffers, 96 threads and 1792 bytes of workgroup memory"
+                && limits.max_compute_workgroup_storage_size >= 6400,
+            "NeDO requires 8 storage buffers, 96 threads and 6400 bytes of workgroup memory"
         );
         let weights = upload(
             device,
@@ -257,10 +272,12 @@ impl Nedo {
             bytemuck::cast_slice(&links),
             Uses::STORAGE,
         );
+        // Keep soft guides and hard pins in one binding so this also works
+        // on devices limited to eight storage buffers per stage.
         let anchors = buffer(
             device,
-            "pins",
-            16 * pins.len().max(1) as u64,
+            "pins and optional pose guides",
+            16 * (pins.len() + 2 * count) as u64,
             Uses::STORAGE | Uses::COPY_DST,
         );
         let nodes = buffer(
@@ -298,7 +315,8 @@ impl Nedo {
             entries: &entries,
         });
         let mut frame = Uniforms::zeroed();
-        frame.counts = [count as u32, (count - pins.len()) as u32, 0, 0];
+        frame.count = count as u32;
+        frame.free = (count - pins.len()) as u32;
         frame.contact = [0.0, fabric.radius, fabric.friction, shortest * 0.25];
         Ok(GpuCloth {
             program: self.clone(),
@@ -308,7 +326,7 @@ impl Nedo {
             upload_points: initial,
             uniforms,
             anchors,
-            targets: vec![[0.0; 4]; pins.len()],
+            targets: Vec::with_capacity(pins.len()),
             frame,
         })
     }
@@ -337,6 +355,29 @@ impl GpuCloth {
 
     /// Submit one 60 Hz tick. No CPU readback or wait is performed.
     pub fn step(&mut self, params: &Frame<'_>) -> Result<()> {
+        self.advance(params, None)
+    }
+
+    /// As [Self::step], with a soft animated target for every vertex in surface
+    /// order. Pins still use `params.targets`. A damping ratio of 1 is critical.
+    pub fn step_guided(
+        &mut self,
+        params: &Frame<'_>,
+        guides: &[Guide],
+        damping_ratio: f32,
+    ) -> Result<()> {
+        ensure!(
+            guides.len() == self.frame.count as usize,
+            "guide count mismatch"
+        );
+        ensure!(
+            damping_ratio.is_finite() && damping_ratio >= 0.0,
+            "invalid guide damping"
+        );
+        self.advance(params, Some((guides, damping_ratio)))
+    }
+
+    fn advance(&mut self, params: &Frame<'_>, guides: Option<(&[Guide], f32)>) -> Result<()> {
         ensure!(
             params.acceleration.is_finite() && params.floor_y.is_none_or(f32::is_finite),
             "invalid acceleration or floor"
@@ -346,13 +387,33 @@ impl GpuCloth {
             "expected 1..=64 solver iterations"
         );
         ensure!(
-            params.targets.len() == self.targets.len(),
+            params.targets.len() == (self.frame.count - self.frame.free) as usize,
             "pin target count mismatch"
         );
         ensure!(params.capsules.len() <= 16, "at most 16 capsule colliders");
-        for (out, &p) in self.targets.iter_mut().zip(params.targets) {
+        self.targets.clear();
+        for &p in params.targets {
             ensure!(p.is_finite(), "invalid pin target");
-            *out = p.extend(0.0).to_array();
+            self.targets.push(p.extend(0.0).to_array());
+        }
+        self.frame.guide_damping = -1.0;
+        if let Some((guides, ratio)) = guides {
+            self.frame.guide_damping = ratio;
+            for g in guides {
+                let w = std::f32::consts::TAU * STEP * g.frequency_hz;
+                ensure!(
+                    g.position.is_finite()
+                        && g.velocity.is_finite()
+                        && w >= 0.0
+                        && (1.0 + w * (w + 2.0 * ratio)).is_finite()
+                        && g.max_distance >= 0.0
+                        && g.max_distance.is_finite(),
+                    "invalid pose guide"
+                );
+                self.targets
+                    .push(g.position.extend(g.max_distance).to_array());
+                self.targets.push((STEP * g.velocity).extend(w).to_array());
+            }
         }
         for (out, c) in self.frame.capsules.iter_mut().zip(params.capsules) {
             ensure!(
@@ -361,8 +422,7 @@ impl GpuCloth {
             );
             *out = [c.a.extend(c.radius).to_array(), c.b.extend(0.0).to_array()];
         }
-        self.frame.counts[2] = params.capsules.len() as u32;
-        self.frame.counts[3] = params.iterations;
+        self.frame.capsule_count = params.capsules.len() as u32;
         self.frame.acceleration_dt = params.acceleration.extend(STEP).to_array();
         self.frame.contact[0] = params.floor_y.unwrap_or(-1e20);
 
@@ -382,15 +442,19 @@ impl GpuCloth {
                 timestamp_writes: None,
             });
             pass.set_bind_group(0, &self.bindings, &[]);
-            let n = self.frame.counts[0];
+            let n = self.frame.count;
             let blocks = n.div_ceil(64);
+            let batches = n.div_ceil(4);
             let mut run = |pipeline: &wgpu::ComputePipeline, count| {
                 pass.set_pipeline(pipeline);
                 pass.dispatch_workgroups(count, 1, 1);
             };
             run(&program.predict, blocks);
             for _ in 0..params.iterations {
-                for (kernel, groups) in program.iterations.iter().zip([blocks, 1, n, n, 1, blocks])
+                for (kernel, groups) in program
+                    .iterations
+                    .iter()
+                    .zip([blocks, 1, batches, batches, 1, blocks])
                 {
                     run(kernel, groups);
                 }

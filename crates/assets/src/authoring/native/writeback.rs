@@ -23,7 +23,11 @@ fn sync_settings(document: &Document, scene: &mut Scene) -> Result<()> {
             .settings
             .insert(CAMERA.into(), serde_json::to_value(document.camera)?);
     }
-    if scene.settings.contains_key(ENVIRONMENT) || document.environment != Environment::default() {
+    // An explicit reset to defaults must take precedence over an imported environment on reopen.
+    if scene.settings.contains_key(ENVIRONMENT)
+        || scene.settings.contains_key("environment")
+        || document.environment != Environment::default()
+    {
         scene.settings.insert(
             ENVIRONMENT.into(),
             serde_json::to_value(&document.environment)?,

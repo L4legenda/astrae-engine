@@ -20,7 +20,6 @@ pub(crate) struct Description {
 
 pub struct Browser {
     pub visible: bool,
-    pub missing: Vec<(String, PathBuf)>,
     pub folder: PathBuf,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
@@ -37,23 +36,10 @@ pub struct Browser {
     pub catalog_revision: u64,
 }
 
-fn missing(root: &Path) -> Vec<(String, PathBuf)> {
-    let Ok(index) = astrae_assets::registry::index(root) else {
-        return vec![];
-    };
-    let mut result: Vec<_> = index
-        .missing()
-        .map(|(uid, path)| (uid.to_owned(), PathBuf::from(path)))
-        .collect();
-    result.sort_by(|a, b| a.1.cmp(&b.1));
-    result
-}
-
 impl Browser {
     pub fn new(root: &Path) -> Result<Self> {
         Ok(Self {
             visible: false,
-            missing: missing(root),
             folder: PathBuf::new(),
             back: Vec::new(),
             forward: Vec::new(),
@@ -75,10 +61,6 @@ impl Browser {
             && ctx
                 .pointer_hover_pos()
                 .is_some_and(|p| self.bounds.contains(p))
-    }
-
-    pub(crate) fn update_missing(&mut self, root: &Path) {
-        self.missing = missing(root);
     }
 
     pub(crate) fn describe(&self, path: &Path) -> Option<&Description> {

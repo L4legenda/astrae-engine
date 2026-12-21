@@ -81,7 +81,8 @@ pub(in crate::authoring) fn import_light(value: &serde_json::Value) -> Option<Sc
 /// The exposure reference for scenes imported in Astrae's PBR light units.
 pub const BEVY_NEUTRAL_EV100: f32 = crate::lighting::BEVY_NEUTRAL_EV100;
 
-pub(in crate::authoring) fn import_environment(value: &serde_json::Value) -> Option<Environment> {
+/// Translate Bevy scene and environment preset settings into Astrae units.
+pub fn import_environment(value: &serde_json::Value) -> Option<Environment> {
     let settings = value.as_object()?;
     if ![
         "ambient_color",
@@ -132,6 +133,24 @@ pub(in crate::authoring) fn import_environment(value: &serde_json::Value) -> Opt
         .unwrap_or(0.)
         .clamp(-360., 360.) as f32;
     environment.background = value["hdri_background"].as_bool().unwrap_or(true);
+    if let Some(fog) = value["fog"].as_object()
+        && let (Some(start), Some(end), Some(rgb)) = (
+            fog.get("start").and_then(|v| v.as_f64()),
+            fog.get("end").and_then(|v| v.as_f64()),
+            fog.get("color")
+                .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok()),
+        )
+        && (0. ..=100_000.).contains(&start)
+        && end > start
+    {
+        // Match the half-visibility distance of Bevy's linear fog with Astrae's exponential fog.
+        environment.fog = crate::lighting::DistanceFog {
+            enabled: true,
+            start: start as f32,
+            density: (std::f32::consts::LN_2 * 2. / (end - start) as f32).min(100.),
+            color: rgb.map(|c| srgb_to_linear(c.clamp(0., 1.))),
+        };
+    }
     Some(environment)
 }
 

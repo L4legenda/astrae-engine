@@ -8,7 +8,7 @@ use crate::{
         trash::{self, TrashedFile},
     },
     mcp::inspect,
-    theme::{ERROR, Icon, MUTED},
+    theme::{ERROR, Icon},
 };
 use anyhow::{Result, ensure};
 use egui::{Context, Id, RichText};
@@ -32,7 +32,6 @@ impl Roots {
 
 pub(super) struct Pending {
     file: PathBuf,
-    title: String,
     root: PathBuf,
     files: Vec<(PathBuf, SystemTime, u64)>,
     studio_dir: Option<PathBuf>,
@@ -82,7 +81,6 @@ impl Pending {
         .then(|| folder.to_owned());
         Ok(Self {
             file: file.clone(),
-            title: song.title.clone(),
             root: root.to_owned(),
             files,
             studio_dir,
@@ -241,20 +239,13 @@ impl Music {
                 self.deletion.history.pop();
                 "Трек восстановлен"
             })
-        } else if let Some(plan) = &self.deletion.pending {
-            let width = (ctx.content_rect().width() - 60.).clamp(220., 390.);
+        } else if self.deletion.pending.is_some() {
+            let width = (ctx.content_rect().width() - 60.).clamp(200., 220.);
             let modal = Modal::new(Id::unique("music.delete"), width)
                 .margin(18)
                 .spacing(10.)
                 .show(ctx, |ui| {
                     ui.label(RichText::new("Удалить трек?").strong().size(19.));
-                    ui.label(RichText::new(&plan.title).strong());
-                    egui::ScrollArea::vertical().max_height(84.).show(ui, |ui| {
-                        for (file, _, _) in &plan.files {
-                            ui.label(RichText::new(file.display().to_string()).color(MUTED));
-                        }
-                    });
-                    ui.label("Вернуть файлы можно через Ctrl+Z в медиатеке до закрытия проекта.");
                     ui.horizontal(|ui| {
                         let cancel = ui.add(Button::dialog("Отмена", false));
                         let delete = ui.add(

@@ -494,7 +494,12 @@ pub(super) fn color(ui: &mut Ui, name: &str, value: &mut [f32; 3], initial: [f32
     });
 }
 
-pub(super) fn dropdown(ui: &mut Ui, title: &str, label: &str, glyph: Option<Icon>) -> Response {
+pub(in crate::sidebar) fn dropdown(
+    ui: &mut Ui,
+    title: &str,
+    label: &str,
+    glyph: Option<Icon>,
+) -> Response {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click());
     let edge = if response.has_focus() {

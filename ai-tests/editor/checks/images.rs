@@ -1322,17 +1322,21 @@ fn creation_import_and_dirty_close_respect_pairs_and_name_collisions() {
         }
         h.ready();
     };
-    h.editor.new_picture(PathBuf::new());
-    let Some(Dialog::Image(mut spec)) = h.editor.dialog.take() else {
+    h.editor
+        .request_creation(PathBuf::new(), crate::editor::creation::Kind::Image);
+    let Some(Dialog::Create(mut spec)) = h.editor.dialog.take() else {
         panic!("no image dialog")
     };
     assert_eq!((spec.width, spec.height), (1024, 1024));
     spec.name = "../outside".into();
-    assert!(h.editor.create_picture(&spec).is_err());
+    assert!(h.editor.create_resource(&spec).is_err());
     spec.name = "Кадр".into();
     spec.width = 48;
     spec.height = 32;
-    h.editor.create_picture(&spec).unwrap();
+    spec.transparent = false;
+    h.editor.create_resource(&spec).unwrap();
+    assert!(!companion(&h.editor.root.join("Кадр.png")).exists());
+    h.editor.open_image("Кадр.png".into(), true).unwrap();
     wait_for(&mut h, "Кадр.png");
     let original = h.editor.root.join("Кадр.png");
     assert!(companion(&original).is_file());

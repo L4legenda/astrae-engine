@@ -28,8 +28,9 @@ mod writeback;
 
 pub use components::{
     BEVY_NEUTRAL_EV100, NativeEnvironment, NativeLight, entity_light, entity_visible,
+    import_environment,
 };
-pub(super) use components::{import_camera, import_environment, import_light};
+pub(super) use components::{import_camera, import_light};
 pub use editing::{duplicate_branches, unpack_instance};
 pub use instances::{instantiate, refresh_instances, remap_source, reset_override};
 pub use writeback::save;

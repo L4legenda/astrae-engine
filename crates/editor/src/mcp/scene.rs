@@ -170,7 +170,7 @@ pub fn run(work: &mut Workspace, cmd: &Command) -> Result<Reply> {
             if matches!(a.action, api::PlayAction::Start) && !ed.playing()
                 || matches!(a.action, api::PlayAction::Stop) && ed.playing()
             {
-                ed.toggle_play()?;
+                ed.toggle_scene_preview()?;
             }
             let playing = ed.playing_scene();
             let source =

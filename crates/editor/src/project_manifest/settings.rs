@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub restore_tabs: bool,
+    pub play_from_menu: bool,
     pub window: PlayerWindow,
     pub viewport: Viewport,
 }
@@ -16,6 +17,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             restore_tabs: true,
+            play_from_menu: false,
             window: PlayerWindow::default(),
             viewport: Viewport::default(),
         }

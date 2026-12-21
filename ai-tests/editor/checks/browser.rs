@@ -81,7 +81,7 @@ fn background_scan_finds_external_moves_and_environment_titles_without_dirtying_
 }
 
 #[test]
-fn refresh_handles_missing_folders_and_explicit_relink_without_losing_transforms() {
+fn refresh_handles_missing_folders_and_returned_assets_without_losing_transforms() {
     let (_dir, root, mut editor) = with_pair();
     let model = Path::new("models/crate.glb");
     editor.add_model(model.into(), glam::Vec3::X).unwrap();
@@ -94,22 +94,21 @@ fn refresh_handles_missing_folders_and_explicit_relink_without_losing_transforms
     editor.refresh().unwrap();
     assert!(editor.browser.folder.as_os_str().is_empty());
     assert!(editor.browser.query.is_empty());
-    assert!(editor.browser.missing.iter().any(|(id, _)| id == &uid));
-    let new = Path::new("replacement.glb");
-    let mut bytes = fs::read(root.parent().unwrap().join("external/crate.glb")).unwrap();
-    let end = bytes.len() - 1;
-    bytes[end] ^= 1;
-    fs::write(root.join(new), bytes).unwrap();
+    assert!(
+        registry::index(&root)
+            .unwrap()
+            .missing()
+            .any(|(id, _)| id == uid)
+    );
+    fs::rename(root.parent().unwrap().join("external"), root.join("models")).unwrap();
     editor.refresh().unwrap();
-    assert!(editor.relink(&uid, Path::new("original.scene")).is_err());
-    editor.relink(&uid, new).unwrap();
     assert_eq!(
         registry::index(&root)
             .unwrap()
             .resolve("models/crate.glb", Some(&uid)),
-        "replacement.glb"
+        "models/crate.glb"
     );
-    assert_eq!(editor.tab().document.nodes[0].mesh.as_deref(), Some(new));
+    assert_eq!(editor.tab().document.nodes[0].mesh.as_deref(), Some(model));
     assert_eq!(
         editor.tab().document.nodes[0].transform.translation,
         [1., 0., 0.]

@@ -119,9 +119,9 @@ pub(super) fn folder_row(
         *action = Some(Action::Enter(path.to_owned()));
     }
     if !root {
-        menu(&response, path, Some((path, true)), &[], action);
+        menu(&response, path, Some((path, true)), action);
     } else {
-        menu(&response, path, None, &browser.missing, action);
+        menu(&response, path, None, action);
     }
     ui.rect_contains_pointer(row)
 }

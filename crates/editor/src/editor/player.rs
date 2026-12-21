@@ -22,23 +22,25 @@ impl PreviewProcess {
         root: &Path,
         tab: &super::Tab,
         scene: Option<&Path>,
+        menu: bool,
     ) -> Result<Self> {
-        let (directory, path) = match scene {
-            Some(path) => (None, path.to_owned()),
-            None => {
-                let (directory, path) = snapshot(root, &tab.document)?;
-                (Some(directory), path)
-            }
-        };
         let mut player = Command::new(executable);
+        let mut directory = None;
+        if menu {
+            player.arg("--play");
+        } else if let Some(path) = scene {
+            player.arg("--scene").arg(path);
+        } else {
+            let (dir, path) = snapshot(root, &tab.document)?;
+            player.arg("--scene").arg(path);
+            directory = Some(dir);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             player.creation_flags(0x08000000); // CREATE_NO_WINDOW for console-based players.
         }
         let child = player
-            .arg("--scene")
-            .arg(path)
             .arg("--asset-root")
             .arg(root)
             .spawn()

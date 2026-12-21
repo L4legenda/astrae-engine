@@ -683,7 +683,6 @@ impl Editor {
                     .extend([self.root.join(old), self.root.join(new)]);
             }
         });
-        self.browser.update_missing(&self.root);
         let manifest = result.manifest.map(|project| {
             if let Some((title, catalog)) = project
                 && self.browser.revision == update.revision

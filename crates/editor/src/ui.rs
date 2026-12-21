@@ -191,6 +191,7 @@ impl Shell {
         if editor.deletion.needs_frame() {
             ctx.request_repaint();
         }
+        editor.sync_model_environment();
         let showing_image = editor.active_tab().is_some_and(|tab| tab.is_image());
         if editor.images.active.is_none()
             && editor.stories.active.is_none()
@@ -198,6 +199,16 @@ impl Shell {
         {
             self.sidebar.sync_materials(editor, preview.scene);
             self.sidebar.show(ui, editor, view);
+        }
+        if std::mem::take(&mut editor.environments.show_rendered) {
+            use crate::project_manifest::settings::Shading;
+            if editor.active_tab().is_some_and(|tab| tab.is_model) {
+                self.model_view.shading = Shading::Lit.into();
+                editor.shading.model = Some(Shading::Lit);
+            } else if editor.active_scene().is_some() {
+                view.shading = Shading::Lit.into();
+                editor.shading.scene = Some(Shading::Lit);
+            }
         }
         if !showing_image {
             self.viewer.release();

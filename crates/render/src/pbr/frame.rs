@@ -144,6 +144,8 @@ pub enum AntiAliasing {
     Off,
     Fxaa,
     Smaa,
+    /// Temporal AA at native size. For opaque output to a larger texture,
+    /// reconstruct at display resolution from the smaller scene viewport.
     Taa,
 }
 
@@ -339,7 +341,8 @@ pub struct PbrFrame<'a> {
     pub clear: wgpu::Color,
     pub lights: &'a [Light],
     pub objects: &'a [PbrObject<'a>],
-    /// Main target size in pixels; used for screen-space mirror sampling.
+    /// Scene resolution in pixels, including screen-space mirror sampling.
+    /// With temporal upscaling this can be smaller than the output texture.
     pub viewport: [f32; 2],
     /// World-space clip plane (normal xyz, d): fragments with dot(n, p) + d < 0
     /// are discarded. Use [0, 0, 0, 1] to disable clipping.
@@ -355,6 +358,10 @@ pub struct PbrFrame<'a> {
 }
 
 impl PbrFrame<'_> {
+    pub(crate) fn uses_temporal_aa(&self) -> bool {
+        self.post.anti_aliasing == AntiAliasing::Taa && !self.post.transparent_background
+    }
+
     pub(crate) fn reveal(&self) -> Option<RadialReveal> {
         self.post.reveal.filter(|wave| {
             !self.post.transparent_background

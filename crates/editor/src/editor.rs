@@ -1,6 +1,8 @@
 mod browser;
 pub(crate) mod creation;
 pub(crate) mod deletion;
+pub(crate) mod environment;
+mod game_build;
 pub mod images;
 mod imports;
 mod lifecycle;
@@ -90,16 +92,10 @@ pub enum Dialog {
         error: Option<String>,
     },
     DeleteFile(Box<deletion::DeleteCheck>, bool),
-    Relink {
-        uid: String,
-        old: PathBuf,
-        query: String,
-        error: Option<String>,
-    },
-    Image(images::NewImage),
     ImageCopy(images::ImageCopy),
     Import(String),
     Report(Vec<String>),
+    BuildError(String),
 }
 
 pub struct Editor {
@@ -111,6 +107,7 @@ pub struct Editor {
     pub images: images::Workspace,
     pub active: usize,
     model_return: Option<usize>,
+    pub(crate) environments: environment::Library,
     next_tab: u64,
     exit_queue: VecDeque<u64>,
     exit_active: Option<u64>,
@@ -127,6 +124,7 @@ pub struct Editor {
     pub changed_files: BTreeSet<PathBuf>,
     pub dragged_model: Option<PathBuf>,
     play: Option<PreviewProcess>,
+    game_build: Option<game_build::GameBuild>,
     build: Option<playback::AssetBuild>,
     player: Option<PathBuf>,
     scanner: Arc<Mutex<Scanner>>,
@@ -191,6 +189,7 @@ impl Editor {
             images: Default::default(),
             active: 0,
             model_return: None,
+            environments: Default::default(),
             next_tab: 0,
             exit_queue: VecDeque::new(),
             exit_active: None,
@@ -207,6 +206,7 @@ impl Editor {
             changed_files: BTreeSet::new(),
             dragged_model: None,
             play: None,
+            game_build: None,
             build: None,
             player,
             scanner: Arc::new(Mutex::new(scanner)),
@@ -236,6 +236,7 @@ impl Editor {
         self.stories.active = None;
         self.images.active = None;
         self.active = index;
+        self.sync_model_environment();
     }
 
     pub fn create(&mut self) {
@@ -421,6 +422,7 @@ impl Editor {
         }
         self.push(doc, Some(path), None);
         self.tab().is_model = true;
+        self.sync_model_environment();
         if let Err(error) = files::pair::read(&absolute) {
             self.status =
                 format!("Модель открыта для просмотра. Файл правок не подходит · {error:#}");
@@ -469,7 +471,6 @@ impl Editor {
 
     fn refresh_browser(&mut self, moved: Option<(&Path, &Path)>, indexed: bool) -> Result<()> {
         self.browser.replace_entries(files::scan(&self.root)?);
-        self.browser.update_missing(&self.root);
         self.assets_changed = true;
         self.sync_manifest(moved, indexed)
     }

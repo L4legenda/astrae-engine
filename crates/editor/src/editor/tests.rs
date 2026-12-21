@@ -133,3 +133,71 @@ fn building_assets_alone_does_not_claim_a_playing_tab() {
         editor.status
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn game_build_runs_project_script_once_and_reports_failures() {
+    let (project, mut editor) = preview_editor();
+    let script = project.path().join("Build.command");
+    std::fs::write(&script, "printf '    Building [==>   ] 3/8: game\\r' >&2; sleep 0.2; mkdir -p dist && echo ok >> dist/game").unwrap();
+    assert!(editor.build_game().is_err());
+    editor.tabs.clear();
+    let run = |editor: &mut Editor| {
+        editor.build_game().unwrap();
+        assert!(editor.build_game().is_err());
+        assert!(!editor.playing());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut saw_progress = false;
+        while editor.building_game() {
+            assert!(std::time::Instant::now() < deadline);
+            if editor.game_progress().unwrap().contains("37%") {
+                saw_progress = true;
+            }
+            editor.poll_build();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(editor.game_progress().is_none());
+        if editor.dialog.is_none() {
+            assert!(saw_progress);
+            assert!(editor.status.contains("100%"));
+        }
+    };
+    run(&mut editor);
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("dist/game")).unwrap(),
+        "ok\n"
+    );
+    assert!(editor.status.contains("dist"));
+    std::fs::write(script, "echo broken >&2; exit 7").unwrap();
+    run(&mut editor);
+    assert!(
+        matches!(&editor.dialog, Some(Dialog::BuildError(message)) if message.contains("broken"))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn f5_menu_skips_snapshot_and_scene_mode_preserves_unsaved_edits() {
+    use std::os::unix::fs::PermissionsExt;
+    let (project, editor) = preview_editor();
+    let player = project.path().join("player");
+    let args = project.path().join("player.args");
+    std::fs::write(&player, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").unwrap();
+    std::fs::set_permissions(&player, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for menu in [true, false] {
+        let mut process =
+            PreviewProcess::start(&player, &editor.root, &editor.tabs[0], None, menu).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !process.exited() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let arguments = std::fs::read_to_string(&args).unwrap();
+        assert_eq!(process.source().2, !menu);
+        assert_eq!(
+            arguments.lines().next(),
+            Some(if menu { "--play" } else { "--scene" })
+        );
+        assert!(arguments.contains("--asset-root"));
+    }
+}

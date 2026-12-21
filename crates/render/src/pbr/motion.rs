@@ -151,7 +151,7 @@ impl MotionPass {
             .is_none_or(|(previous_size, _)| *previous_size != size)
         {
             let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("TAA previous world positions"),
+                label: Some("TAA world displacements"),
                 size: wgpu::Extent3d {
                     width: size[0],
                     height: size[1],
@@ -309,12 +309,7 @@ mod tests {
     use super::*;
     use astrae_assets::model::{ModelMesh, ModelVertex, PbrMaterial};
 
-    #[test]
-    #[ignore = "requires a headless GPU adapter"]
-    fn motion_pass_records_previous_skin_and_model_transforms() {
-        let instance = crate::platform_instance();
-        let gpu = pollster::block_on(Gpu::new(&instance, None, false)).unwrap();
-        let mut assets = Assets::default();
+    fn test_quad(assets: &mut Assets) -> (ModelMeshId, PbrMaterialId) {
         let mesh = assets.add_model_mesh(ModelMesh {
             vertices: [
                 [-0.4, -0.4, 0.5],
@@ -340,6 +335,16 @@ mod tests {
             double_sided: true,
             ..Default::default()
         });
+        (mesh, material)
+    }
+
+    #[test]
+    #[ignore = "requires a headless GPU adapter"]
+    fn motion_pass_records_previous_skin_and_model_transforms() {
+        let instance = crate::platform_instance();
+        let gpu = pollster::block_on(Gpu::new(&instance, None, false)).unwrap();
+        let mut assets = Assets::default();
+        let (mesh, material) = test_quad(&mut assets);
         let size = wgpu::Extent3d {
             width: 32,
             height: 32,
@@ -440,9 +445,9 @@ mod tests {
             };
             if step == 1 {
                 assert_eq!(pixel(3), 1.0);
-                let previous_x = ((20.5 / 32.0) * 2.0 - 1.0) - 0.3;
+                let displacement_x = -0.3;
                 assert!(
-                    (pixel(0) - previous_x).abs() < 0.003,
+                    (pixel(0) - displacement_x).abs() < 0.003,
                     "motion pixel x={}",
                     pixel(0)
                 );
@@ -450,5 +455,157 @@ mod tests {
                 assert_eq!(pixel(3), -1.0, "a new draw has no previous pose");
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires a headless GPU adapter"]
+    fn temporal_upscale_tracks_cast_shadows_on_a_stationary_receiver() -> Result<()> {
+        use crate::Capture;
+        let gpu = pollster::block_on(Gpu::new(&crate::platform_instance(), None, false))?;
+        let mut assets = Assets::default();
+        let (mesh, white) = test_quad(&mut assets);
+        let matte = assets.add_pbr_material(PbrMaterial {
+            reflectance: 0.0,
+            roughness: 1.0,
+            ..Default::default()
+        });
+        let wall = PbrObject::new(mesh, matte, Mat4::from_scale(Vec3::new(3.0, 3.0, 1.0)));
+        let caster = PbrObject::new(mesh, white, Mat4::IDENTITY).track_motion(MotionId::new());
+        // Oblique light displaces the shadow by 0.55. The centre patch of
+        // wall is always visible and has the same depth and zero velocity.
+        let light = Light::directional(Vec3::new(0.55, 0.0, -0.8), Vec3::ONE, 0.32).with_shadows();
+        let capture = Capture::new(&gpu, 96, 64);
+        let mut renderer = PbrRenderer::new(&gpu, Capture::FORMAT, 48, 32);
+        let mut draw = |step: u32, shadowed: bool, view: u32| -> Result<Vec<u8>> {
+            let mut blocker = caster;
+            let x = if shadowed { -0.55 } else { 0.55 };
+            blocker.transform = Mat4::from_translation(Vec3::new(x, 0.0, 0.8))
+                * Mat4::from_scale(Vec3::new(0.6, 0.6, 1.0));
+            // Exercise both fixed-camera sampling and reprojection during a pan.
+            let target = Vec3::X * (step.saturating_sub(6) as f32 * 0.01);
+            let eye = target + Vec3::Z * 2.0;
+            let frame = PbrFrame {
+                view_projection: Mat4::orthographic_rh(-1.0, 1.0, -1.0, 1.0, 0.1, 4.0)
+                    * Mat4::look_at_rh(eye, target, Vec3::Y),
+                camera_position: eye,
+                ambient: [0.6; 3],
+                clear: wgpu::Color::BLACK,
+                lights: &[light],
+                objects: &[wall, blocker],
+                viewport: [48.0, 32.0],
+                clip_plane: [0.0, 0.0, 0.0, 1.0],
+                time: step as f32 / 60.0,
+                post: PostProcess {
+                    tonemap: Tonemap::Linear,
+                    anti_aliasing: AntiAliasing::Taa,
+                    temporal_view: view,
+                    ..Default::default()
+                },
+                environment: [0.0; 2],
+            };
+            let mut encoder = gpu.encoder();
+            renderer.render_into(&gpu, &assets, &mut encoder, &capture.view, &frame)?;
+            capture.copy(&mut encoder);
+            gpu.queue.submit([encoder.finish()]);
+            capture.rgba(&gpu)
+        };
+        // Switching views provides reference samples without history.
+        let lit = draw(0, false, 0)?;
+        let shade = draw(1, true, 1)?;
+        for step in 2..=10 {
+            let shadowed = step % 2 == 1;
+            let frame = draw(step, shadowed, 1)?;
+            let reference = if shadowed { &shade } else { &lit };
+            for y in 29..35 {
+                for x in 44..52 {
+                    let i = (y * 96 + x) * 4;
+                    assert!(lit[i].saturating_sub(shade[i]) > 8, "missing shadow");
+                    assert!(
+                        frame[i].abs_diff(reference[i]) <= 2,
+                        "shadow lag at step {step}, ({x}, {y}): {} vs {}",
+                        frame[i],
+                        reference[i],
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a headless GPU adapter"]
+    fn temporal_upscale_discards_revealed_pixels_and_survives_resize() -> Result<()> {
+        use crate::Capture;
+        let gpu = pollster::block_on(Gpu::new(&crate::platform_instance(), None, false))?;
+        let mut assets = Assets::default();
+        let (mesh, white) = test_quad(&mut assets);
+        let black = assets.add_pbr_material(PbrMaterial {
+            unlit: true,
+            double_sided: true,
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        let background = PbrObject::new(mesh, black, Mat4::from_scale(Vec3::new(4.0, 4.0, 1.5)));
+        let actor = PbrObject::new(mesh, white, Mat4::IDENTITY).track_motion(MotionId::new());
+        let mut renderer = PbrRenderer::new(&gpu, Capture::FORMAT, 32, 24);
+        let mut draw = |step: u32,
+                        output: [u32; 2],
+                        offset: f32,
+                        view: u32,
+                        tint: [f32; 3]|
+         -> Result<Vec<u8>> {
+            let capture = Capture::new(&gpu, output[0], output[1]);
+            let mut front = actor;
+            front.transform = Mat4::from_translation(Vec3::X * offset);
+            let frame = PbrFrame {
+                view_projection: Mat4::IDENTITY,
+                camera_position: Vec3::NEG_Z,
+                ambient: [1.0; 3],
+                clear: wgpu::Color::BLACK,
+                lights: &[],
+                objects: &[background, front],
+                viewport: [32.0, 24.0],
+                clip_plane: [0.0, 0.0, 0.0, 1.0],
+                time: step as f32 / 60.0,
+                post: PostProcess {
+                    anti_aliasing: AntiAliasing::Taa,
+                    temporal_view: view,
+                    tint,
+                    ..Default::default()
+                },
+                environment: [0.0; 2],
+            };
+            let mut encoder = gpu.encoder();
+            renderer.render_into(&gpu, &assets, &mut encoder, &capture.view, &frame)?;
+            capture.copy(&mut encoder);
+            gpu.queue.submit([encoder.finish()]);
+            capture.rgba(&gpu)
+        };
+        let red = [1.0, 0.0, 0.0];
+        let blue = [0.0, 0.0, 1.0];
+        for step in 0..8 {
+            let pixels = draw(step, [64, 48], -0.5, 0, red)?;
+            assert!(pixels[(24 * 64 + 16) * 4] > 210);
+        }
+        // No temporal trail when a previously covered wall is revealed.
+        let moved = draw(8, [64, 48], 0.5, 0, red)?;
+        assert!(moved[(24 * 64 + 48) * 4] > 210);
+        let trail = moved[(24 * 64 + 16) * 4];
+        assert!(trail < 4, "stale red channel {trail}");
+        // Switching cameras at the same depth, changing only output extent,
+        // then alternating between native AA and non-integral upscaling.
+        for (step, size, tint) in [
+            (9, [64, 48], blue),
+            (10, [49, 37], red),
+            (11, [32, 24], blue),
+            (12, [53, 40], red),
+        ] {
+            let pixels = draw(step, size, 0.0, 1, tint)?;
+            let mid = ((size[1] / 2 * size[0] + size[0] / 2) * 4) as usize;
+            let channel = if tint == red { 0 } else { 2 };
+            assert!(pixels[mid + channel] > 210 && pixels[mid + 2 - channel] < 4);
+            assert!(pixels.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        }
+        Ok(())
     }
 }

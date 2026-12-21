@@ -117,13 +117,15 @@ fn startup(ui: &mut Ui, editor: &Editor, draft: &mut ProjectDialog) {
             "Оставьте поле пустым для встроенного плеера. F5 запускает активную сцену.",
         );
     } else if astrae_assets::project::valid_game_id(draft.game.trim()) {
+        toggle(
+            ui,
+            "play_from_menu",
+            "F5 · Начинать с главного меню",
+            &mut draft.settings.play_from_menu,
+        );
         hint(
             ui,
-            &format!(
-                "F5 запустит astrae-game-{}{} из папки плеера.",
-                draft.game.trim(),
-                std::env::consts::EXE_SUFFIX
-            ),
+            "Перед запуском F5 собирает игру из исходников Cargo. Отключите этот параметр для проверки активной сцены.",
         );
     }
 }

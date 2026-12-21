@@ -81,7 +81,7 @@ fn model_toolbar(ui: &mut Ui, editor: &mut Editor, view: &View, model: &mut View
         return;
     };
     ui.spacing_mut().item_spacing.x = 6.;
-    let compact = ui.available_width() < 455.;
+    let compact = ui.available_width() < 715.;
     let reset = ui.add(if compact {
         Button::icon_only(Icon::Fit, "Сбросить вид · F").size([29., 29.])
     } else {
@@ -111,6 +111,7 @@ fn model_toolbar(ui: &mut Ui, editor: &mut Editor, view: &View, model: &mut View
             editor.report(result);
         }
     }
+    crate::sidebar::environment::model_picker(ui, editor);
     ui.add_space(4.);
     let name = path.to_string_lossy().replace('\\', "/");
     let note = "Вращение ПКМ · Масштаб колесом";
@@ -152,6 +153,7 @@ pub(super) fn toolbar(
                 .stroke(egui::Stroke::new(1.0_f32, EDGE))
                 .corner_radius(7.)
                 .show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 29.;
                     ui.horizontal(|ui| {
                         if !has_scene {
                             ui.disable();
@@ -193,6 +195,7 @@ pub(super) fn toolbar(
                 .corner_radius(9.)
                 .inner_margin(3)
                 .show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = 29.;
                     ui.horizontal(|ui| {
                         if !has_scene {
                             ui.disable();
@@ -228,6 +231,28 @@ pub(super) fn toolbar(
                         .color(MUTED),
                 );
                 return;
+            }
+            let busy = editor.building_game();
+            let (bounds, _) = ui.allocate_exact_size(egui::Vec2::splat(30.), egui::Sense::hover());
+            if busy {
+                egui::Spinner::new()
+                    .size(17.)
+                    .color(theme::GOLD)
+                    .paint_at(ui, bounds);
+            } else {
+                let build = Button::flat_icon(Icon::Hammer, "Собрать игру")
+                    .tooltip("Собрать игру из сохранённых файлов проекта")
+                    .icon_size(18.)
+                    .tint(if playing { MUTED } else { theme::GOLD })
+                    .show_at(ui, bounds, "scene.build");
+                crate::mcp::inspect::response(ui, "scene.build", "button", &build);
+                if build.clicked() {
+                    let result = editor.build_game();
+                    editor.report(result);
+                }
+            }
+            if busy {
+                ui.disable();
             }
             let (glyph, label, tint) = if playing {
                 (Icon::Stop, "Остановить", Color32::from_rgb(255, 112, 94))

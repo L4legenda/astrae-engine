@@ -115,7 +115,17 @@ impl Editor {
         let scope = BTreeSet::from([path.clone()]);
         tab.mark_saved(path, source, revision);
         let scan = self.scanner.lock().unwrap().run(Some(&scope));
+        // The scene is already committed. A preset error must not cause a second save.
+        let preset = if scan.is_ok() {
+            self.publish_environment(index)
+        } else {
+            Ok(())
+        };
         self.refresh_status("Сцена сохранена", scan.map(drop), None);
+        if let Err(error) = preset {
+            self.status
+                .push_str(&format!(" · Окружение не сохранено: {error:#}"));
+        }
         self.refresh_scene_instances(Some(index));
         Ok(())
     }

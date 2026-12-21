@@ -3,6 +3,7 @@ const PI: f32 = 3.141592653589793;
 
 struct Camera {
     view_projection: mat4x4<f32>,
+    // w = vertical focal length in pixels divided by shadow-map width.
     camera_position: vec4<f32>,
     // rgb = ambient light, w = base-color-only preview
     ambient: vec4<f32>,
@@ -17,7 +18,8 @@ struct Camera {
     // Half-open instance range of the detail or reveal subject, empty for normal views.
     focus: vec4<u32>,
     fog: vec4<f32>,
-    fog_start: vec4<f32>,
+    fog_start: f32,
+    mip_bias: f32,
 };
 
 struct Light {
@@ -378,19 +380,25 @@ fn geometry_smith(n_dot_v: f32, n_dot_l: f32, roughness: f32) -> f32 {
 }
 
 
-// Linear comparison samplers filter visibility instead of interpolating the depth.
-// Apple GPUs use a single 2x2 PCF lookup, for the hardware-filtered shadow path.
-// Four bilinear taps give the wider tent filter on the other backends.
-fn shadow_visibility(uv: vec2<f32>, layer: i32, depth: f32) -> f32 {
-    if fast_shadow_filter {
+// A shadow texel subtending multiple camera pixels needs a wider filter.
+// Linear depth comparisons let four taps integrate a translated 3x3 tent.
+fn shadow_visibility(uv: vec2<f32>, layer: i32, depth: f32, magnified: bool) -> f32 {
+    if fast_shadow_filter && !magnified {
         return textureSampleCompareLevel(shadow_maps, shadow_sampler, uv, layer, depth);
     }
-    let offset = vec2<f32>(0.75) / vec2<f32>(textureDimensions(shadow_maps));
-    return 0.25 * (
-        textureSampleCompareLevel(shadow_maps, shadow_sampler, uv - offset, layer, depth) +
-        textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + offset, layer, depth) +
-        textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2<f32>(-offset.x, offset.y), layer, depth) +
-        textureSampleCompareLevel(shadow_maps, shadow_sampler, uv + vec2<f32>(offset.x, -offset.y), layer, depth)
+    let size = vec2<f32>(textureDimensions(shadow_maps));
+    let p = uv * size - 0.5;
+    let f = fract(p);
+    let a = 3.0 - 2.0 * f;
+    let b = 1.0 + 2.0 * f;
+    let origin = floor(p) + 0.5;
+    let lo = (origin - (1.0 - f) / a) / size;
+    let hi = (origin + 1.0 + f / b) / size;
+    return (1.0 / 16.0) * (
+        textureSampleCompareLevel(shadow_maps, shadow_sampler, lo, layer, depth) * a.x * a.y +
+        textureSampleCompareLevel(shadow_maps, shadow_sampler, hi, layer, depth) * b.x * b.y +
+        textureSampleCompareLevel(shadow_maps, shadow_sampler, vec2<f32>(hi.x, lo.y), layer, depth) * b.x * a.y +
+        textureSampleCompareLevel(shadow_maps, shadow_sampler, vec2<f32>(lo.x, hi.y), layer, depth) * a.x * b.y
     );
 }
 
@@ -401,6 +409,7 @@ fn point_shadow(
     base_layer: f32,
     far: f32,
     world_position: vec3<f32>,
+    texel_scale: f32,
 ) -> f32 {
     if (base_layer < 0.0) {
         return 1.0;
@@ -442,7 +451,8 @@ fn point_shadow(
     let near = 0.05;
     let depth = far / (far - near) - (far * near) / ((far - near) * max(w, 1e-4));
     let bias = 0.0025;
-    return shadow_visibility(uv, i32(base_layer) + i32(face), depth - bias);
+    let magnified = w * texel_scale > 2.75;
+    return shadow_visibility(uv, i32(base_layer) + i32(face), depth - bias, magnified);
 }
 
 // Orthographic shadow map for the single shadowed directional light.
@@ -463,7 +473,7 @@ fn directional_shadow_visibility(world_position: vec3<f32>, marker: f32) -> f32 
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
         return 1.0;
     }
-    return shadow_visibility(uv, 24, ndc.z - 0.0025);
+    return shadow_visibility(uv, 24, ndc.z - 0.0025, false);
 }
 
 @fragment
@@ -473,7 +483,7 @@ fn fs_contact_depth(input: VertexOutput) {
     }
     if (material.flags.x > 0.5) {
         let alpha = material.base_color.a * input.color.a
-            * textureSample(base_color_texture, material_sampler, input.uv).a;
+            * textureSampleBias(base_color_texture, material_sampler, input.uv, camera.mip_bias).a;
         if (alpha < material.flags.y) {
             discard;
         }
@@ -527,7 +537,7 @@ fn contact_shadow(
 }
 
 fn sample_base_color(uv: vec2<f32>) -> vec4<f32> {
-    let base = textureSample(base_color_texture, material_sampler, uv);
+    let base = textureSampleBias(base_color_texture, material_sampler, uv, camera.mip_bias);
     if (material.surface_options.x < 0.5) {
         return base;
     }
@@ -571,7 +581,7 @@ fn hover_border(uv: vec2<f32>, height: f32, width: f32, amount: f32) -> vec4<f32
 
 fn distance_fog(color: vec4<f32>,world:vec3<f32>) -> vec4<f32> {
     if (camera.fog.a <= 0. || camera.ambient.w > 0.5) { return color; }
-    let depth = max(0.,distance(world,camera.camera_position.xyz) - camera.fog_start.x);
+    let depth = max(0.,distance(world,camera.camera_position.xyz) - camera.fog_start);
     return vec4<f32>(mix(camera.fog.rgb,color.rgb,exp(-depth * camera.fog.a)),color.a);
 }
 
@@ -682,6 +692,8 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
     let dielectric_f0 = 0.16 * reflectance * reflectance;
     let f0 = mix(vec3<f32>(dielectric_f0), albedo, metallic);
     let diffuse_color = albedo * (1.0 - metallic);
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let texel_scale = camera.camera_position.w * input.clip_position.w;
     var color = albedo * camera.ambient.rgb * (0.5 + 0.5 * n.y);
     for (var i = 0u; i < MAX_LIGHTS; i = i + 1u) {
         let light = lights.lights[i];
@@ -706,16 +718,16 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
                     emitter += u * light.half_width.xyz + v * light.half_height.xyz;
                 }
                 let offset = emitter - input.world_position;
-                let distance = length(offset);
+                let distance2 = dot(offset, offset);
                 let range = light.position_range.w;
-                if (distance >= range) {
+                if (range <= 0.0 || distance2 >= range * range || dot(n, offset) <= 0.0) {
                     continue;
                 }
-                l = offset / max(distance, 1e-5);
-                contact_length = min(contact_length, distance);
-                let ratio = distance / max(range, 1e-4);
-                let falloff = 1.0 - (ratio * ratio) * (ratio * ratio);
-                radiance *= falloff * falloff / (distance * distance + 0.25);
+                l = offset * inverseSqrt(max(distance2, 1e-10));
+                contact_length = min(contact_length, sqrt(distance2));
+                let ratio2 = distance2 / max(range * range, 1e-8);
+                let falloff = 1.0 - ratio2 * ratio2;
+                radiance *= falloff * falloff / (distance2 + 0.25);
                 if (rect) {
                     radiance *= max(dot(-l, light.direction_kind.xyz), 0.0) * 0.25;
                 } else {
@@ -734,14 +746,13 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
             if (kind < 0.5) {
                 radiance *= directional_shadow_visibility(input.world_position, light.shadow.x);
             } else if (!rect && light.shadow.x >= 0.0) {
-                radiance *= point_shadow(light.position_range.xyz, light.shadow.x, light.position_range.w, input.world_position);
+                radiance *= point_shadow(light.position_range.xyz, light.shadow.x, light.position_range.w, input.world_position, texel_scale);
             }
             if (camera.contact_shadows.z > 0.0 && light.shadow.w > 0.5
                 && contact_length > 0.002 && any(radiance > vec3<f32>(0.0))) {
                 radiance *= contact_shadow(input.world_position, input.clip_position.xy, n, l, contact_length);
             }
             let h = normalize(v + l);
-            let n_dot_v = max(dot(n, v), 1e-4);
             let n_dot_h = max(dot(n, h), 0.0);
             let h_dot_v = max(dot(h, v), 0.0);
             let distribution = distribution_ggx(n_dot_h, roughness);
@@ -826,7 +837,7 @@ struct PreviousInstance {
 
 struct MotionVertex {
     @invariant @builtin(position) clip_position: vec4<f32>,
-    @location(0) previous_world: vec3<f32>,
+    @location(0) displacement: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) alpha: f32,
     @interpolate(flat) @location(3) kind: u32,
@@ -849,7 +860,7 @@ fn vs_motion(input: PbrVertex, @builtin(instance_index) index: u32) -> MotionVer
     }
     var out: MotionVertex;
     out.clip_position = current.clip_position;
-    out.previous_world = (previous.transform * pos).xyz;
+    out.displacement = (previous.transform * pos).xyz - current.world_position;
     out.uv = current.uv;
     out.alpha = current.color.a;
     out.kind = previous.kind;
@@ -868,11 +879,13 @@ fn fs_motion(input: MotionVertex) -> @location(0) vec4<f32> {
     }
     if (material.flags.x > 0.5) {
         let alpha = material.base_color.a * input.alpha
-            * textureSample(base_color_texture, material_sampler, input.uv).a;
+            * textureSampleBias(base_color_texture, material_sampler, input.uv, camera.mip_bias).a;
         if (alpha < material.flags.y) {
             discard;
         }
     }
     let valid = select(-1.0, 1.0, input.kind != 0u);
-    return vec4<f32>(input.previous_world, valid);
+    // Store the displacement, not an absolute position in half precision.
+    // At a few metres from the origin the latter jitters by whole display pixels.
+    return vec4<f32>(input.displacement, valid);
 }

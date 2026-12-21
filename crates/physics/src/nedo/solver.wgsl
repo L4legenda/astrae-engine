@@ -1,4 +1,4 @@
-// Astrae FP32 NeDO inference. One workgroup per graph vertex, one lane per
+// Astrae FP32 NeDO inference. Four vertices per workgroup, one lane per
 // hidden channel. Separate dispatches synchronize adjacent vertices.
 struct Row { start: u32, neighbors_end: u32, end: u32, pin: u32 }
 struct Spring { other: u32, rest: f32, stiffness: f32 }
@@ -15,7 +15,7 @@ struct Features { hidden: array<f32,96>, message: array<f32,96> }
 struct Capsule { a: vec4f, b: vec4f }
 struct Frame {
     acceleration_dt: vec4f,
-    count: u32, free: u32, capsule_count: u32, iterations: u32,
+    count: u32, free: u32, capsule_count: u32, guide_damping: f32,
     floor_y: f32, margin: f32, friction: f32, max_scale: f32,
     capsules: array<Capsule, 16>,
 }
@@ -33,8 +33,18 @@ struct Statistics { scale: vec3f, rms: f32 }
 
 const FREE = 0xffffffffu;
 
-fn project(p: vec3f) -> vec3f {
+fn guide_index(i: u32) -> u32 {
+    return frame.count - frame.free + 2u*i;
+}
+
+fn project(i: u32, p: vec3f) -> vec3f {
     var x = p;
+    if (frame.guide_damping >= 0.0) {
+        let guide = anchors[guide_index(i)];
+        let d = p - guide.xyz;
+        let l = length(d);
+        if (l > guide.w) { x = guide.xyz + d * (guide.w/l); }
+    }
     for (var j = 0u; j < frame.capsule_count; j++) {
         let c = frame.capsules[j];
         let axis = c.b.xyz - c.a.xyz;
@@ -65,12 +75,22 @@ fn predict(@builtin(global_invocation_id) gid: vec3u) {
     let x = points[i];
     let dt = frame.acceleration_dt.w;
     var p = x.xyz + dt * (exp(-1.5*dt)*nodes[i].velocity.xyz + dt*frame.acceleration_dt.xyz);
-    if (rows[i].pin != FREE) { p = anchors[rows[i].pin].xyz; }
+    if (rows[i].pin != FREE) {
+        p = anchors[rows[i].pin].xyz;
+    } else if (frame.guide_damping >= 0.0) {
+        // Backward Euler for the spring to the animated shape. Keep the
+        // displacement of the guide out of the relative damping term.
+        let goal = anchors[guide_index(i)].xyz;
+        let motion = anchors[guide_index(i)+1u];
+        let k = motion.w * motion.w;
+        let b = 2.0 * frame.guide_damping * motion.w;
+        p = x.xyz + ((p - x.xyz) + k * (goal - x.xyz) + b * motion.xyz) / (1.0 + k + b);
+    }
     nodes[i].previous = x;
     nodes[i].predicted = vec4f(p,x.w);
     nodes[i].last_gradient = vec4f(0);
     nodes[i].update = vec4f(0);
-    if (rows[i].pin == FREE) { p = project(p); }
+    if (rows[i].pin == FREE) { p = project(i,p); }
     points[i] = vec4f(p,x.w);
 }
 
@@ -102,7 +122,9 @@ fn gradient(@builtin(global_invocation_id) gid: vec3u) {
     nodes[i].gradient = vec4f(g,0);
 }
 
-var<workgroup> scratch: array<f32,384>;
+// Reuse each weight across four independent vertices. The per-channel
+// accumulation order and activations are the same for each vertex.
+var<workgroup> scratch: array<vec4f,384>;
 var<workgroup> sums: array<f32,64>;
 
 @compute @workgroup_size(64)
@@ -121,20 +143,15 @@ fn rms(@builtin(local_invocation_index) lane: u32) {
 }
 
 // Offsets are FP32 indices into the transposed tensors produced by pack.py.
-fn linear(base: u32, inputs: u32, outputs: u32, channel: u32) -> f32 {
-    var value = weights[base + inputs*outputs + channel];
+fn linear(base: u32, inputs: u32, outputs: u32, channel: u32) -> vec4f {
+    var value = vec4f(weights[base + inputs*outputs + channel]);
     for (var j = 0u; j < inputs; j++) {
         value += scratch[j] * weights[base + j*outputs + channel];
     }
     return value;
 }
-// A single writer per vector: component stores can become read-modify-write
-// operations when translated to Metal.
-fn head(base: u32) -> vec3f {
-    return vec3f(linear(base,96u,3u,0u),linear(base,96u,3u,1u),linear(base,96u,3u,2u));
-}
-fn silu(x: f32) -> f32 { return x / (1.0 + exp(-x)); }
-fn gelu(x: f32) -> f32 {
+fn silu(x: vec4f) -> vec4f { return x / (1.0 + exp(-x)); }
+fn gelu(x: vec4f) -> vec4f {
     // erf approximation on |x| / sqrt(2).
     let z = abs(x) * 0.70710678;
     let t = 1.0 / (1.0 + 0.3275911*z);
@@ -142,18 +159,18 @@ fn gelu(x: f32) -> f32 {
     return 0.5*x*(1.0 + sign(x)*(1.0-poly*exp(-z*z)));
 }
 
-fn share(lane: u32, x: f32) {
+fn share(lane: u32, x: vec4f) {
     workgroupBarrier();
     scratch[lane] = x;
     workgroupBarrier();
 }
 
-fn norm(lane: u32, x: f32, base: u32) -> f32 {
+fn norm(lane: u32, x: vec4f, base: u32) -> vec4f {
     share(lane,x);
-    var mean = 0.0;
+    var mean = vec4f(0.0);
     for (var j=0u; j<96u; j++) { mean += scratch[j]; }
     mean /= 96.0;
-    var variance = 0.0;
+    var variance = vec4f(0.0);
     for (var j=0u; j<96u; j++) {
         let d = scratch[j]-mean;
         variance += d*d;
@@ -164,36 +181,51 @@ fn norm(lane: u32, x: f32, base: u32) -> f32 {
 
 @compute @workgroup_size(96)
 fn encode(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let i = group.x;
+    let first = group.x * 4u;
+    let count = min(4u, frame.count - first);
     if (lane < 9u) {
-        var v = 0.0;
+        var v = vec4f(0);
         let c = lane % 3u;
-        if (rows[i].pin == FREE) {
-            if (lane < 3u) { v = nodes[i].gradient[c] / max(stats.rms,1e-20); }
-            else if (lane < 6u) { v = nodes[i].last_gradient[c] / max(stats.rms,1e-20); }
-            else { v = nodes[i].update[c] / stats.scale[c]; }
+        for (var k=0u; k<count; k++) {
+            let i = first+k;
+            if (rows[i].pin == FREE) {
+                if (lane < 3u) { v[k] = nodes[i].gradient[c] / max(stats.rms,1e-20); }
+                else if (lane < 6u) { v[k] = nodes[i].last_gradient[c] / max(stats.rms,1e-20); }
+                else { v[k] = nodes[i].update[c] / stats.scale[c]; }
+            }
         }
         scratch[lane] = 10.0 * tanh(v*0.1);
     }
     workgroupBarrier();
     share(lane, silu(linear(0u,9u,96u,lane)));
     let h = linear(960u,96u,96u,lane);
-    features[i].hidden[lane] = h;
-    features[i].message[lane] = norm(lane,h,10272u);
+    let message = norm(lane,h,10272u);
+    for (var k=0u; k<count; k++) {
+        features[first+k].hidden[lane] = h[k];
+        features[first+k].message[lane] = message[k];
+    }
 }
 
 @compute @workgroup_size(96)
 fn graph(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) lane: u32) {
-    let i = group.x;
-    let row = rows[i];
-    var mean = features[i].message[lane];
-    for (var j=row.start; j<row.neighbors_end; j++) {
-        mean += features[springs[j].other].message[lane];
+    let first = group.x * 4u;
+    let count = min(4u, frame.count - first);
+    var encoded = vec4f(0);
+    var mean = vec4f(0);
+    for (var k=0u; k<count; k++) {
+        let i = first+k;
+        let row = rows[i];
+        var sum = features[i].message[lane];
+        for (var j=row.start; j<row.neighbors_end; j++) {
+            sum += features[springs[j].other].message[lane];
+        }
+        mean[k] = sum / f32(row.neighbors_end-row.start+1u);
+        encoded[k] = features[i].hidden[lane];
     }
-    share(lane,mean / f32(row.neighbors_end-row.start+1u));
-    let h = features[i].hidden[lane] + linear(10464u,96u,96u,lane);
+    share(lane,mean);
+    let h = encoded + linear(10464u,96u,96u,lane);
     share(lane,norm(lane,h,19776u));
-    var hidden: vec4f;
+    var hidden: array<vec4f,4>;
     for (var j=0u; j<4u; j++) {
         hidden[j] = gelu(linear(19968u,96u,384u,lane+j*96u));
     }
@@ -201,20 +233,31 @@ fn graph(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) l
     for (var j=0u; j<4u; j++) { scratch[lane+j*96u] = hidden[j]; }
     workgroupBarrier();
     let result = norm(lane,h + linear(57216u,384u,96u,lane),94176u);
-    features[i].hidden[lane] = result;
+    for (var k=0u; k<count; k++) { features[first+k].hidden[lane] = result[k]; }
     share(lane,result);
     share(lane,silu(linear(94368u,96u,96u,lane)));
-    if (lane == 0u) { nodes[i].direction = vec4f(tanh(head(103680u)),0.0); }
+    // One writer per vector, since component stores can become
+    // read-modify-write operations on Metal.
+    if (lane == 0u) {
+        let x = linear(103680u,96u,3u,0u);
+        let y = linear(103680u,96u,3u,1u);
+        let z = linear(103680u,96u,3u,2u);
+        for (var k=0u; k<count; k++) {
+            nodes[first+k].direction = vec4f(tanh(vec3f(x[k], y[k], z[k])),0.0);
+        }
+    }
 }
 
 @compute @workgroup_size(96)
 fn controller(@builtin(local_invocation_index) lane: u32) {
     var sum = 0.0;
     for (var i=0u; i<frame.count; i++) { sum += features[i].hidden[lane]; }
-    share(lane,sum / f32(frame.count));
+    share(lane,vec4f(sum / f32(frame.count)));
     share(lane,silu(linear(103971u,96u,96u,lane)));
     if (lane == 0u) {
-        let log_delta = 2.0*tanh(0.5*head(113283u))-vec3f(1.0);
+        let delta = vec3f(linear(113283u,96u,3u,0u).x, linear(113283u,96u,3u,1u).x,
+                          linear(113283u,96u,3u,2u).x);
+        let log_delta = 2.0*tanh(0.5*delta)-vec3f(1.0);
         stats.scale = clamp(stats.scale*exp(log_delta),vec3f(exp(-20.0)),vec3f(frame.max_scale));
     }
 }
@@ -224,7 +267,7 @@ fn apply_update(@builtin(global_invocation_id) gid: vec3u) {
     let i = gid.x;
     if (i >= frame.count || rows[i].pin != FREE || stats.rms < 1e-9) { return; }
     let x = points[i];
-    let next = project(x.xyz + stats.scale*nodes[i].direction.xyz);
+    let next = project(i,x.xyz + stats.scale*nodes[i].direction.xyz);
     nodes[i].last_gradient = nodes[i].gradient;
     nodes[i].update = vec4f(next-x.xyz,0);
     points[i] = vec4f(next,x.w);

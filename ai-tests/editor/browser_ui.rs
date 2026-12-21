@@ -84,6 +84,8 @@ impl Rig {
                 self.image.show(ui, editor, None);
             } else if editor.active_tab().is_some_and(|t| t.is_model) {
                 super::toolbar::toolbar(ui, 0., editor, &mut self.view, &mut self.model);
+            } else if editor.active_scene().is_some() {
+                crate::sidebar::Sidebar::default().show(ui, editor, &mut self.view);
             }
             dialogs::show(ui.ctx(), editor, &mut self.view);
         })
@@ -131,9 +133,13 @@ impl Rig {
 }
 
 #[test]
-fn browser_missing_files_only_appear_in_the_relink_submenu() {
+fn browser_menu_omits_missing_files_and_manual_relink() {
     let mut rig = Rig::new();
-    rig.editor.browser.missing = vec![("id".into(), "lost.glb".into())];
+    let lost = rig.editor.root.join("lost.glb");
+    fs::copy(rig.editor.root.join("models/crate.glb"), &lost).unwrap();
+    rig.editor.refresh().unwrap();
+    fs::remove_file(lost).unwrap();
+    rig.editor.refresh().unwrap();
     let drawer = rig.settle();
     assert!(label(&drawer, "Не найдено · 1").is_none());
     assert!(label(&drawer, "lost.glb").is_none());
@@ -142,17 +148,10 @@ fn browser_missing_files_only_appear_in_the_relink_submenu() {
     rig.click(background, egui::PointerButton::Secondary);
     let menu = rig.settle();
     assert!(label(&menu, "lost.glb").is_none());
-    let trigger = label(&menu, "Восстановить связь").unwrap();
-    rig.frame(RawInput {
-        events: vec![Event::PointerMoved(trigger)],
-        ..Default::default()
-    });
-    let item = label(&rig.settle(), "lost.glb").unwrap();
-    rig.click(item, egui::PointerButton::Primary);
-    assert!(matches!(
-        &rig.editor.dialog,
-        Some(Dialog::Relink { uid, old, .. }) if uid == "id" && old == Path::new("lost.glb")
-    ));
+    assert!(label(&menu, "Создать изображение…").is_some());
+    assert!(label(&menu, "Создать документ Pastrae…").is_none());
+    assert!(label(&menu, "Собрать ресурсы").is_none());
+    assert!(label(&menu, "Восстановить связь").is_none());
 }
 
 #[test]
@@ -471,6 +470,8 @@ fn browser_gpu_snapshots_at_native_and_high_dpi() {
                 }
             }
             let ready = match title {
+                "environment-scene" => label(&out,"Сохранить окружение").is_some(),
+                "environment-model" => label(&out,"Настройки просмотра").is_some(),
                 "image" => out.shapes.iter().any(|s| {
                     matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("240 × 150"))
                 }),
@@ -559,6 +560,16 @@ fn browser_gpu_snapshots_at_native_and_high_dpi() {
     rig.editor.open("models/Знак.png".into()).unwrap();
     rig.editor.browser.visible = false;
     snapshot(&mut rig, "image");
+    rig.editor.activate(0);
+    rig.editor
+        .tab()
+        .selection
+        .replace(Some(crate::selection::Target::Environment));
+    rig.editor.save(0, "room.scene".into()).unwrap();
+    rig.size = vec2(740., 510.);
+    snapshot(&mut rig, "environment-scene");
+    rig.editor.open_model("models/crate.glb".into()).unwrap();
+    snapshot(&mut rig, "environment-model");
 }
 
 #[derive(Debug)]
@@ -569,5 +580,74 @@ impl egui::DroppedFile for TestDrop {
     }
     fn bytes(&self) -> Result<Vec<u8>, String> {
         std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn browser_search_centers_hint_and_query_at_each_scale() {
+    use crate::components::input::{SearchStyle, search};
+    for dpi in [1., 1.5, 2.] {
+        let ctx = Context::default();
+        crate::theme::style(&ctx);
+        ctx.set_pixels_per_point(dpi);
+        let rect = Rect::from_min_size(pos2(20., 20.), vec2(480., 29.));
+        for value in ["", "Модель"] {
+            let mut query = value.to_owned();
+            let hint = "Поиск файлов и папок…";
+            let output = crate::checks::ui_frame(&ctx, Default::default(), |ui| {
+                search(
+                    ui,
+                    rect,
+                    &mut query,
+                    hint,
+                    egui::Id::unique("compact_search_test"),
+                    SearchStyle::Compact,
+                );
+            });
+            let center = label(&output, if value.is_empty() { hint } else { value }).unwrap();
+            assert!(
+                (center.y - rect.center().y).abs() <= 1.,
+                "{dpi} {value:?}: {center:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn environment_picker_operates_in_the_inspector_and_model_toolbar() {
+    use crate::selection::Target;
+    for size in [vec2(740., 510.), vec2(1280., 740.)] {
+        let mut rig = Rig::new();
+        rig.size = size;
+        rig.editor.browser.visible = false;
+        rig.editor.tab().document.name = "Рассвет".into();
+        rig.editor.save(0, "morning.scene".into()).unwrap();
+        rig.editor
+            .tab()
+            .selection
+            .replace(Some(Target::Environment));
+        rig.editor.tab().document.environment.ambient = 1.73;
+        let save = label(&rig.settle(), "Сохранить окружение").unwrap();
+        rig.click(save, egui::PointerButton::Primary);
+        rig.editor.create();
+        rig.editor
+            .tab()
+            .selection
+            .replace(Some(Target::Environment));
+        for trigger in ["Своё окружение", "Настройки просмотра"] {
+            let button = label(&rig.settle(), trigger).expect(trigger);
+            rig.click(button, egui::PointerButton::Primary);
+            let preset = label(&rig.settle(), "Рассвет").expect("preset visible");
+            rig.click(preset, egui::PointerButton::Primary);
+            assert_eq!(
+                rig.editor.tab().document.environment.ambient,
+                1.73,
+                "{trigger} {size:?}"
+            );
+            if !rig.editor.tab().is_model {
+                rig.editor.tab().undo();
+                rig.editor.open_model("models/crate.glb".into()).unwrap();
+            }
+        }
     }
 }

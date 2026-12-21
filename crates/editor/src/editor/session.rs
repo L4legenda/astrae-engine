@@ -30,6 +30,8 @@ pub(super) struct Tabs {
     active: Option<usize>,
     #[serde(default)]
     shading: ShadingChoices,
+    #[serde(default)]
+    model_environment: super::environment::Source,
 }
 
 impl Tabs {
@@ -48,6 +50,7 @@ impl Tabs {
 
     fn restore(self, editor: &mut Editor, restore_tabs: bool) {
         editor.shading = self.shading;
+        editor.environments.model = self.model_environment;
         if !restore_tabs {
             return;
         }
@@ -122,6 +125,7 @@ impl Editor {
             .position(|(id, _)| Some(id) == selected);
         if let Some(saved) = &self.saved_tabs
             && saved.shading == self.shading
+            && saved.model_environment == self.environments.model
             && saved.active == active
             && saved
                 .open
@@ -149,6 +153,7 @@ impl Editor {
             open,
             active,
             shading: self.shading,
+            model_environment: self.environments.model.clone(),
         })
     }
 
@@ -202,6 +207,33 @@ mod tests {
         reopened.save_settings(&draft).unwrap();
         assert_eq!(reopened.shading.scene, None);
         assert_eq!(reopened.shading.model, Some(Shading::Wire));
+    }
+
+    #[test]
+    fn model_environment_restores_without_reopening_the_source_scene() {
+        let (dir, root) = crate::checks::project();
+        let path = dir.path().join("tabs.json");
+        let project = Project::open(dir.path()).unwrap();
+        let mut editor = Editor::for_project(&project, None).unwrap();
+        editor.create();
+        editor.tab().document.environment.exposure = -1.5;
+        editor.save(0, "night.scene".into()).unwrap();
+        let preset = super::super::environment::choices(&root).unwrap()[0]
+            .0
+            .clone();
+        editor.open_model("models/crate.glb".into()).unwrap();
+        editor.saved_tabs = editor.changed_tabs();
+        let source = super::super::environment::Source::Preset(preset);
+        editor.choose_environment(source.clone()).unwrap();
+        editor.changed_tabs().unwrap().write(&path).unwrap();
+        let mut reopened = Editor::for_project(&project, None).unwrap();
+        Tabs::read(&path)
+            .unwrap()
+            .unwrap()
+            .restore(&mut reopened, false);
+        reopened.open_model("models/crate.glb".into()).unwrap();
+        assert_eq!(reopened.environment_source(), source);
+        assert_eq!(reopened.tab().document.environment.exposure, -1.5);
     }
 
     #[test]

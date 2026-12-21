@@ -115,3 +115,65 @@ fn metal_or_vulkan_neural_cloth() -> anyhow::Result<()> {
     assert!(x[76].y < 0.85 && stretch < 1.25);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a native wgpu adapter"]
+fn pose_guides_follow_animation_with_bounded_lag_and_release() -> anyhow::Result<()> {
+    use astrae_physics::{STEP, nedo::Guide};
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let (device, queue) = pollster::block_on(adapter.request_device(&Default::default()))?;
+    let nedo = Nedo::new(&device, &queue)?;
+    let sheet = Surface::grid(Vec3::ZERO, Vec3::X, Vec3::Z, [2; 2])?;
+    let mut cloth = nedo.cloth(&sheet, Fabric::default(), &[])?;
+    let frame = Frame {
+        acceleration: Vec3::ZERO,
+        iterations: 3,
+        ..Default::default()
+    };
+    let mut guides: Vec<_> = sheet
+        .positions
+        .iter()
+        .map(|&start| Guide {
+            position: start + Vec3::Y * 0.2,
+            velocity: Vec3::Y,
+            frequency_hz: 2.0,
+            max_distance: 0.05,
+        })
+        .collect();
+    assert!(cloth.step_guided(&frame, &guides[..3], 0.5).is_err());
+    assert!(cloth.step_guided(&frame, &guides, f32::NAN).is_err());
+    guides[0].max_distance = -1.0;
+    assert!(cloth.step_guided(&frame, &guides, 0.5).is_err());
+    guides[0].max_distance = 0.05;
+    cloth.step_guided(&frame, &guides, 0.5)?;
+    for p in cloth.read_positions()? {
+        assert!((p.y - 0.15).abs() < 1e-5);
+    }
+
+    // With uniform translation the elastic gradient vanishes, so the
+    // moving spring's first step can be checked independently of the network.
+    cloth.reset(&sheet.positions)?;
+    for g in &mut guides {
+        g.max_distance = 1.0;
+    }
+    cloth.step_guided(&frame, &guides, 0.5)?;
+    let w = std::f32::consts::TAU * 2.0 * STEP;
+    let expected = (w * w * 0.2 + w * STEP) / (1.0 + w * w + w);
+    for p in cloth.read_positions()? {
+        assert!((p.y - expected).abs() < 1e-5);
+    }
+    for g in &mut guides {
+        g.velocity = Vec3::ZERO;
+    }
+    for _ in 0..75 {
+        cloth.step_guided(&frame, &guides, 0.5)?;
+    }
+    for (point, goal) in cloth.read_positions()?.iter().zip(&guides) {
+        assert!(point.distance(goal.position) < 0.0005);
+    }
+    cloth.reset(&sheet.positions)?;
+    cloth.step(&frame)?;
+    assert_eq!(cloth.read_positions()?, sheet.positions);
+    Ok(())
+}
