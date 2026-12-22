@@ -80,9 +80,9 @@ def browser(c, root, *, compact):
                 region = (0, 220, 470, 358)
                 assert old.crop(region).tobytes() == new.crop(region).tobytes()
             return
-        run(c, t, click("browser.menu.primitive"), wait(8))
-        assert len([k for k in inspect(c, t)[1] if k.startswith("browser.shape.")]) == 8
-        run(c, t, click("browser.shape.Torus"), wait(6))
+        run(c, t, {"op": "hover", "target": "browser.menu.primitive"}, wait(8))
+        assert len([k for k in inspect(c, t)[1] if k.startswith("browser.menu.primitive.")]) == 8
+        run(c, t, click("browser.menu.primitive.Torus"), wait(6))
         screenshot(c, t, root, "torus")
         run(c, t, click("browser.create.confirm"), wait(18))
         assert (files / "Тор.glb").is_file() and (files / "Тор.editdata").is_file()

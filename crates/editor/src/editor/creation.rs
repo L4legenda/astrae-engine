@@ -1,5 +1,9 @@
 use super::{Dialog, Editor};
-use crate::files::{self, model::primitives::Settings, transfer};
+use crate::files::{
+    self,
+    model::primitives::{Settings, Shape},
+    transfer,
+};
 use anyhow::{Result, ensure};
 use astrae_assets::{
     authoring::{Document, native},
@@ -11,7 +15,7 @@ use std::{io::Cursor, path::PathBuf};
 pub(crate) enum Kind {
     Scene,
     Image,
-    Primitive,
+    Primitive(Shape),
     Fog,
 }
 
@@ -20,7 +24,7 @@ impl Kind {
         match self {
             Self::Scene => ".scene",
             Self::Image => ".png",
-            Self::Primitive => ".glb",
+            Self::Primitive(_) => ".glb",
             Self::Fog => ".fog",
         }
     }
@@ -66,10 +70,10 @@ impl Form {
         Ok(target)
     }
 
-    pub fn suggest(&mut self, editor: &Editor) {
+    fn suggest(&mut self, editor: &Editor) {
         let stem = match self.kind {
             Kind::Image => "Новое изображение",
-            Kind::Primitive => self.mesh.shape.label(),
+            Kind::Primitive(shape) => shape.label(),
             Kind::Fog => "Туман",
             Kind::Scene => "Новая сцена",
         };
@@ -85,7 +89,8 @@ impl Form {
             .find(|name| {
                 let p = parent.join(format!("{name}{}", self.kind.suffix()));
                 !p.exists()
-                    && (self.kind != Kind::Primitive || !p.with_extension("editdata").exists())
+                    && (!matches!(self.kind, Kind::Primitive(_))
+                        || !p.with_extension("editdata").exists())
             })
             .unwrap_or_else(|| stem.into());
     }
@@ -104,8 +109,15 @@ impl Editor {
             focus: true,
             error: None,
         };
-        if kind == Kind::Fog {
-            form.mesh.size = glam::Vec3::new(10., 2., 10.);
+        match kind {
+            Kind::Primitive(shape) => {
+                form.mesh.shape = shape;
+                if shape == Shape::Torus {
+                    form.mesh.rings = 24;
+                }
+            }
+            Kind::Fog => form.mesh.size = glam::Vec3::new(10., 2., 10.),
+            _ => {}
         }
         form.suggest(self);
         self.dialog = Some(Dialog::Create(Box::new(form)));
@@ -135,7 +147,7 @@ impl Editor {
                 image.write_to(&mut data, image::ImageFormat::Png)?;
                 files::atomic_create(&path, data.get_ref())?;
             }
-            Kind::Primitive => {
+            Kind::Primitive(_) => {
                 form.mesh
                     .build(form.stem())?
                     .publish(&self.root, &relative, false)?;

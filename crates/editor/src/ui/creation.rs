@@ -5,10 +5,11 @@ use crate::{
         Editor,
         creation::{Form, Kind},
     },
-    files::model::primitives::{Cap, Shape},
+    files::model::primitives::{Cap, Settings, Shape},
     theme::{ERROR, MUTED},
 };
 use egui::{Align, Layout, RichText, Ui};
+use std::ops::RangeInclusive;
 
 pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, form: &mut Form) -> bool {
     let id = egui::Id::unique("create_resource");
@@ -20,7 +21,7 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, form: &mut Form) ->
             let title = match form.kind {
                 Kind::Scene => "Создать сцену",
                 Kind::Image => "Создать изображение",
-                Kind::Primitive => "Создать примитив",
+                Kind::Primitive(shape) => shape.label(),
                 Kind::Fog => "Создать туман",
             };
             ui.label(RichText::new(title).size(21.));
@@ -63,8 +64,8 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, form: &mut Form) ->
                                     .color(MUTED),
                             );
                         }
-                        Kind::Primitive => mesh_options(ui, editor, form),
-                        Kind::Fog => dimensions(ui, form, 1000.),
+                        Kind::Primitive(_) => mesh_options(ui, &mut form.mesh),
+                        Kind::Fog => dimensions(ui, &mut form.mesh.size, &[0, 1, 2], 0.01..=1000.),
                         Kind::Scene => {}
                     }
                 });
@@ -101,70 +102,28 @@ pub(super) fn show(ctx: &egui::Context, editor: &mut Editor, form: &mut Form) ->
     true
 }
 
-fn dimensions(ui: &mut Ui, form: &mut Form, max: f32) {
+fn dimensions(ui: &mut Ui, size: &mut glam::Vec3, axes: &[usize], range: RangeInclusive<f32>) {
     ui.horizontal_wrapped(|ui| {
-        for (i, name) in ["X", "Y", "Z"].iter().enumerate() {
-            if form.kind == Kind::Primitive && form.mesh.shape == Shape::Plane && i == 1 {
-                continue;
-            }
-            ui.label(*name);
-            let min = if form.kind == Kind::Fog { 0.01 } else { 0.0001 };
-            ui.add(number::value(
-                &mut form.mesh.size[i],
-                min..=max,
-                0.02,
-                |v| v.suffix(" м"),
-            ));
+        for &i in axes {
+            ui.label(["X", "Y", "Z"][i]);
+            ui.add(number::value(&mut size[i], range.clone(), 0.02, |v| {
+                v.suffix(" м")
+            }));
         }
     });
 }
 
-fn mesh_options(ui: &mut Ui, editor: &Editor, form: &mut Form) {
+fn mesh_options(ui: &mut Ui, p: &mut Settings) {
     use Shape::*;
-    let previous = form.mesh.shape;
-    let columns = if ui.available_width() >= 350. { 4 } else { 2 };
-    let width = ((ui.available_width() + 6.) / columns as f32 - 6.).floor();
-    ui.scope(|ui| {
-        ui.spacing_mut().item_spacing = egui::Vec2::splat(6.);
-        for row in Shape::ALL.chunks(columns) {
-            ui.horizontal(|ui| {
-                for &shape in row {
-                    let (_, rect) = ui.allocate_space(egui::vec2(width, 30.));
-                    let option = Button::dialog(shape.label(), previous == shape).show_at(
-                        ui,
-                        rect,
-                        shape.label(),
-                    );
-                    crate::mcp::inspect::response(
-                        ui,
-                        format_args!("browser.shape.{shape:?}"),
-                        "button",
-                        &option,
-                    );
-                    if option.clicked() && previous != shape {
-                        form.mesh.shape = shape;
-                        form.mesh.rings = if shape == Torus { 24 } else { 16 };
-                        let automatic = form.name == previous.label()
-                            || form
-                                .name
-                                .strip_prefix(previous.label())
-                                .and_then(|s| s.strip_prefix(" ("))
-                                .and_then(|s| s.strip_suffix(')'))
-                                .is_some_and(|s| s.parse::<usize>().is_ok());
-                        if automatic {
-                            form.suggest(editor);
-                        }
-                        form.error = None;
-                    }
-                }
-            });
-        }
-    });
-    if matches!(form.mesh.shape, Plane | Cube) {
-        dimensions(ui, form, 10000.);
+    if matches!(p.shape, Plane | Cube) {
+        let axes: &[_] = if p.shape == Plane {
+            &[0, 2]
+        } else {
+            &[0, 1, 2]
+        };
+        dimensions(ui, &mut p.size, axes, 0.0001..=10000.);
         return;
     }
-    let p = &mut form.mesh;
     egui::Grid::new("shape_parameters")
         .num_columns(2)
         .spacing([20., 8.])

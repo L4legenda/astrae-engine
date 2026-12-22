@@ -41,7 +41,7 @@ pub(super) fn menu(
     entry: Option<(&Path, bool)>,
     action: &mut Option<Action>,
 ) {
-    use crate::editor::creation::Kind;
+    use crate::{editor::creation::Kind, files::model::primitives::Shape};
     let folder = entry
         .filter(|(_, directory)| *directory)
         .map_or(folder, |(path, _)| path);
@@ -158,14 +158,27 @@ pub(super) fn menu(
                         }
                     }
                 });
-                for (id, icon, title, kind) in [
-                    ("image", Icon::Picture, "Создать изображение…", Kind::Image),
-                    ("primitive", Icon::Box, "Создать примитив…", Kind::Primitive),
-                    ("fog", Icon::Fog, "Создать туман…", Kind::Fog),
-                ] {
-                    if asset_menu_item(ui, id, icon, title, "") {
-                        *action = Some(Action::Create(folder.to_owned(), kind));
-                    }
+                if asset_menu_item(ui, "image", Icon::Picture, "Создать изображение…", "")
+                {
+                    *action = Some(Action::Create(folder.to_owned(), Kind::Image));
+                }
+                submenu(
+                    ui,
+                    "primitive",
+                    Icon::Box,
+                    "Создать примитив",
+                    |ui| {
+                        for shape in Shape::ALL {
+                            let id = format!("primitive.{shape:?}");
+                            if asset_menu_item(ui, &id, Icon::Box, shape.label(), "") {
+                                *action =
+                                    Some(Action::Create(folder.to_owned(), Kind::Primitive(shape)));
+                            }
+                        }
+                    },
+                );
+                if asset_menu_item(ui, "fog", Icon::Fog, "Создать туман…", "") {
+                    *action = Some(Action::Create(folder.to_owned(), Kind::Fog));
                 }
             });
     });
