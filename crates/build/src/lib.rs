@@ -13,7 +13,7 @@ use std::{
 mod layout;
 
 const MIB: u64 = 1024 * 1024;
-const DEFAULT_MIB: u64 = 8192;
+const MAX_MIB: u64 = 8192;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -95,6 +95,7 @@ fn lock(profile: &Path) -> Option<File> {
 struct Candidate {
     profile: PathBuf,
     expired: bool,
+    recent: bool,
     entry: Entry,
 }
 
@@ -123,12 +124,12 @@ fn candidates(profile: &Path, mut entries: Vec<Entry>, now: SystemTime, plan: &m
             *copies += 1;
             *copies <= 2 && age(&entry) < 30 * DAY
         });
-        if !dormant && (*count <= 2 || active) {
-            continue;
-        }
+        // Retention is a preference only. Even a single variant can exceed the cap.
+        let recent = !dormant && (*count <= 2 || active);
         plan.push(Candidate {
             profile: profile.to_owned(),
-            expired: age(&entry) >= 30 * DAY,
+            recent,
+            expired: !recent && age(&entry) >= 30 * DAY,
             entry,
         });
     }
@@ -144,34 +145,29 @@ fn collect(home: &Path, limit: u64, now: SystemTime) -> io::Result<usize> {
     let mut total = 0_u64;
     let mut measured = Vec::new();
     let mut plan = Vec::new();
-    for profile in layout::profiles(&root) {
-        // Don't scan a busy profile. Avoid holding a lock during a potentially slow walk.
-        if lock(&profile).is_none() {
-            continue;
-        }
-        // Older Cargo also keeps unhashed executables in deps/. Count them
-        // against the budget even though they are never eviction candidates.
-        if let Ok(stamp) = layout::stamp(std::slice::from_ref(&profile)) {
-            total = total.saturating_add(stamp.bytes);
-            measured.push((profile, stamp.oldest));
-        } else {
-            // A link or a disappearing file must not invalidate other complete units.
-            let entries = layout::inventory(&profile);
-            for entry in &entries {
-                total = total.saturating_add(entry.stamp.bytes);
-            }
-            candidates(&profile, entries, now, &mut plan);
-        }
+    let profiles = layout::profiles(&root);
+    for profile in &profiles {
+        // Count busy profiles too, but never evict from them without Cargo's lock.
+        let stamp = layout::usage(profile)?;
+        total = total.saturating_add(stamp.bytes);
+        measured.push((profile, stamp.oldest));
     }
     // Common case: a young cache under budget. Don't read hundreds of fingerprints.
     for (profile, oldest) in measured {
         let expired =
             oldest.is_some_and(|time| now.duration_since(time).unwrap_or_default() >= 30 * DAY);
-        if total > limit || expired {
-            candidates(&profile, layout::inventory(&profile), now, &mut plan);
+        if (total > limit || expired) && lock(profile).is_some() {
+            candidates(profile, layout::inventory(profile), now, &mut plan);
         }
     }
-    plan.sort_by_key(|item| (!item.expired, item.entry.kind, item.entry.stamp.newest));
+    plan.sort_by_key(|item| {
+        (
+            !item.expired,
+            item.recent,
+            item.entry.kind,
+            item.entry.stamp.newest,
+        )
+    });
     let mut removed = 0;
     for item in plan {
         if !item.expired && total <= limit {
@@ -185,10 +181,22 @@ fn collect(home: &Path, limit: u64, now: SystemTime) -> io::Result<usize> {
             removed += 1;
         }
     }
+    if removed != 0 || total > limit {
+        let remaining = layout::profiles(&root)
+            .iter()
+            .try_fold(0u64, |sum, profile| {
+                layout::usage(profile).map(|s| sum.saturating_add(s.bytes))
+            })?;
+        if remaining > limit {
+            eprintln!(
+                "Astrae cache still over limit ({remaining} > {limit} bytes). Busy or unrecognized files retained. Will retry on next maintenance."
+            );
+        }
+    }
     Ok(removed)
 }
 
-/// Best effort. No new cache is created just by starting the editor.
+/// Enforce the shared cap without creating an absent cache.
 pub fn maintain() -> io::Result<usize> {
     let home = env::var_os("CARGO_HOME")
         .filter(|path| !path.is_empty())
@@ -200,7 +208,8 @@ pub fn maintain() -> io::Result<usize> {
     let budget = env::var("ASTRAE_BUILD_CACHE_MIB")
         .ok()
         .and_then(|text| text.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_MIB);
+        .unwrap_or(MAX_MIB)
+        .min(MAX_MIB);
     collect(&home, budget.saturating_mul(MIB), SystemTime::now())
 }
 

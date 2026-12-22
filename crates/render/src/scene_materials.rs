@@ -10,7 +10,7 @@ use astrae_assets::{
     lighting::{LightKind, Lighting, WorldLight},
     model::{ModelMesh, ModelMeshId, ModelVertex, PbrMaterial, PbrMaterialId},
 };
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 
 use crate::pbr::StaticGeometry;
 use crate::{Frame, Gpu, Light, PbrFrame, PbrObject, PbrRenderer, PostProcess, Tonemap};
@@ -19,9 +19,27 @@ use crate::{Frame, Gpu, Light, PbrFrame, PbrObject, PbrRenderer, PostProcess, To
 struct PreparedGeometry {
     objects: Vec<PbrObject<'static>>,
     palettes: Vec<Option<Arc<[Mat4]>>>,
+    mirror_plane: Option<Vec4>,
 }
 
 impl PreparedGeometry {
+    // Imported Astrae.PlanarMirror surfaces lie on local XY, facing +Z.
+    // The renderer shares one reflection target across coplanar panes.
+    fn register_mirror(&mut self, transform: Mat4) -> bool {
+        let Some(normal) = transform
+            .inverse()
+            .transpose()
+            .transform_vector3(Vec3::Z)
+            .try_normalize()
+        else {
+            return false;
+        };
+        let plane = normal.extend(-normal.dot(transform.w_axis.truncate()));
+        self.mirror_plane
+            .get_or_insert(plane)
+            .abs_diff_eq(plane, 0.0001)
+    }
+
     fn push(&mut self, object: PbrObject<'static>, palette: Option<Arc<[Mat4]>>) {
         self.objects.push(object);
         self.palettes.push(palette);
@@ -109,6 +127,13 @@ impl SceneMaterials {
                                 && assets
                                     .surface_data(id)
                                     .is_none_or(|data| data.params.cast_shadows);
+                            if joints.is_none()
+                                && assets.pbr_material(id).name == "Astrae.PlanarMirror"
+                                && geometry.register_mirror(transform)
+                            {
+                                primitive = primitive.mirror();
+                                primitive.casts_shadows = false;
+                            }
                             geometry.push(primitive, joints.clone());
                         }
                         surface += 1;
@@ -197,7 +222,11 @@ impl SceneMaterials {
     }
 
     pub fn translate(&mut self, offset: Vec3) {
-        for object in &mut Arc::make_mut(&mut self.geometry).objects {
+        let geometry = Arc::make_mut(&mut self.geometry);
+        if let Some(plane) = &mut geometry.mirror_plane {
+            plane.w -= plane.truncate().dot(offset);
+        }
+        for object in &mut geometry.objects {
             object.transform.w_axis += offset.extend(0.);
         }
         self.revision = self.revision.wrapping_add(1);
@@ -297,45 +326,78 @@ impl SceneMaterials {
                 },
             )
         };
+        let main = PbrFrame {
+            view_projection: frame.view_projection,
+            camera_position: eye,
+            ambient,
+            clear,
+            lights: &lights,
+            objects: &self.geometry.objects,
+            viewport: size.map(|value| value as f32),
+            clip_plane: [0., 0., 0., 1.],
+            time,
+            post,
+            environment: if preview {
+                [1., 0.]
+            } else {
+                [
+                    if !lit || !self.probe_loaded {
+                        0.
+                    } else if authored_probe.is_some() {
+                        environment.intensity
+                    } else {
+                        0.32
+                    },
+                    environment.rotation_degrees.to_radians(),
+                ]
+            },
+        };
+        let mut reflected = self
+            .geometry
+            .mirror_plane
+            .and_then(|plane| reflected_frame(main, plane));
+        if let Some(view) = &mut reflected {
+            // Cutaway scenes can be open behind the camera. Reflect the preview
+            // studio or the scene's ambient light beyond the modeled surfaces.
+            view.post.skybox |= preview;
+            if !view.post.skybox {
+                let [r, g, b] = ambient.map(f64::from);
+                view.clear = wgpu::Color { r, g, b, a: 1. };
+            }
+        }
         renderer.render_scene_into(
             gpu,
             assets,
             encoder,
             target,
-            &PbrFrame {
-                view_projection: frame.view_projection,
-                camera_position: eye,
-                ambient,
-                clear,
-                lights: &lights,
-                objects: &self.geometry.objects,
-                viewport: size.map(|value| value as f32),
-                clip_plane: [0., 0., 0., 1.],
-                time,
-                post,
-                environment: if preview {
-                    [1., 0.]
-                } else {
-                    [
-                        if !lit || !self.probe_loaded {
-                            0.
-                        } else if authored_probe.is_some() {
-                            environment.intensity
-                        } else {
-                            0.32
-                        },
-                        environment.rotation_degrees.to_radians(),
-                    ]
-                },
-            },
+            &main,
             lit || preview,
             Some(StaticGeometry {
                 revision: self.revision,
                 palettes: &self.geometry.palettes,
             }),
-            None,
+            reflected.as_ref(),
         )
     }
+}
+
+fn reflected_frame(main: PbrFrame<'_>, plane: Vec4) -> Option<PbrFrame<'_>> {
+    if plane.dot(main.camera_position.extend(1.)) <= 0.02 {
+        return None;
+    }
+    let normal = plane.truncate();
+    let reflection = Mat4::from_cols(
+        Vec3::X.reflect(normal).extend(0.),
+        Vec3::Y.reflect(normal).extend(0.),
+        Vec3::Z.reflect(normal).extend(0.),
+        (-2. * plane.w * normal).extend(1.),
+    );
+    Some(PbrFrame {
+        view_projection: main.view_projection * reflection,
+        camera_position: reflection.transform_point3(main.camera_position),
+        clip_plane: normal.extend(plane.w - 0.002).to_array(),
+        ..main
+    })
 }
 
 fn authored_lights(frame: &Frame, lighting: &Lighting) -> Vec<Light> {
@@ -472,5 +534,47 @@ fn srgb_to_linear(channel: f32) -> f32 {
         channel / 12.92
     } else {
         ((channel + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coplanar_mirrors_share_a_view_after_translation() {
+        let mut materials = SceneMaterials::default();
+        let geometry = Arc::make_mut(&mut materials.geometry);
+        let wall = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        assert!(geometry.register_mirror(wall));
+        assert!(geometry.register_mirror(wall * Mat4::from_translation(Vec3::X)));
+        assert!(!geometry.register_mirror(wall * Mat4::from_translation(Vec3::Z)));
+        materials.translate(-2. * Vec3::X);
+        let plane = materials.geometry.mirror_plane.unwrap();
+        let main = PbrFrame {
+            view_projection: Mat4::IDENTITY,
+            camera_position: Vec3::ONE,
+            ambient: [0.; 3],
+            clear: wgpu::Color::BLACK,
+            lights: &[],
+            objects: &[],
+            viewport: [64.; 2],
+            clip_plane: [0., 0., 0., 1.],
+            time: 0.,
+            post: PostProcess::default(),
+            environment: [0.; 2],
+        };
+        let view = reflected_frame(main, plane).unwrap();
+        assert!(
+            view.camera_position
+                .abs_diff_eq(Vec3::new(-5., 1., 1.), 1e-5)
+        );
+        let point = Vec3::new(-2., 1., 3.);
+        assert!(
+            view.view_projection
+                .transform_point3(point)
+                .abs_diff_eq(point, 1e-5)
+        );
+        assert!(reflected_frame(view, plane).is_none());
     }
 }

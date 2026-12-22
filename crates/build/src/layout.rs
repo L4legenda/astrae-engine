@@ -47,12 +47,15 @@ pub(super) fn managed(profile: &Path) -> bool {
     let Some(workspace) = profile.parent() else {
         return false;
     };
-    let tag = workspace.join("CACHEDIR.TAG");
     directory(profile)
-        && !profile
-            .join(".cargo-artifact-lock")
-            .try_exists()
-            .unwrap_or(true)
+        && tagged(workspace)
+        && fs::symlink_metadata(profile.join(".cargo-artifact-lock"))
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+}
+
+fn tagged(workspace: &Path) -> bool {
+    let tag = workspace.join("CACHEDIR.TAG");
+    directory(workspace)
         && file(&tag)
         && fs::read(tag)
             .is_ok_and(|bytes| bytes.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"))
@@ -70,20 +73,32 @@ pub(super) fn profiles(root: &Path) -> Vec<PathBuf> {
             if !hex(&workspace.file_name().to_string_lossy(), 14) || !directory(&path) {
                 continue;
             }
-            for profile in ["debug", "release", "astrae-tool"] {
-                let profile = path.join(profile);
-                if directory(&profile) && file(&profile.join(".cargo-build-lock")) {
-                    result.push(profile);
+            if !tagged(&path) {
+                continue;
+            }
+            // Cargo places explicit --target builds one tagged level deeper.
+            // Discover custom profiles by their Cargo lock, never by name alone.
+            for child in children(&path) {
+                let dir = child.path();
+                if tagged(&dir) {
+                    result.extend(children(&dir).map(|item| item.path()));
+                } else {
+                    result.push(dir);
                 }
             }
         }
     }
+    result.retain(|p| managed(p) && file(&p.join(".cargo-build-lock")));
     result
 }
 
-fn measure(path: &Path, info: fs::Metadata, stamp: &mut Stamp) -> io::Result<()> {
+fn measure(path: &Path, info: fs::Metadata, stamp: &mut Stamp, strict: bool) -> io::Result<()> {
     if redirected(&info) || !(info.is_file() || info.is_dir()) {
-        return Err(io::Error::other("Unexpected link or special file"));
+        return if strict {
+            Err(io::Error::other("Unexpected link or special file"))
+        } else {
+            Ok(())
+        };
     }
     let modified = info.modified()?;
     stamp.newest = stamp.newest.max(modified);
@@ -94,13 +109,29 @@ fn measure(path: &Path, info: fs::Metadata, stamp: &mut Stamp) -> io::Result<()>
     } else {
         for child in fs::read_dir(path)? {
             let child = child?;
-            measure(&child.path(), child.metadata()?, stamp)?;
+            let result = child
+                .metadata()
+                .and_then(|info| measure(&child.path(), info, stamp, strict));
+            if let Err(error) = result
+                && (strict || error.kind() != io::ErrorKind::NotFound)
+            {
+                return Err(error);
+            }
         }
     }
     Ok(())
 }
 
 pub(super) fn stamp(paths: &[PathBuf]) -> io::Result<Stamp> {
+    scan(paths, true)
+}
+
+// Size accounting tolerates links without following them. Deletion never does.
+pub(super) fn usage(profile: &Path) -> io::Result<Stamp> {
+    scan(&[profile.to_owned()], false)
+}
+
+fn scan(paths: &[PathBuf], strict: bool) -> io::Result<Stamp> {
     let mut result = Stamp {
         oldest: None,
         newest: SystemTime::UNIX_EPOCH,
@@ -108,7 +139,7 @@ pub(super) fn stamp(paths: &[PathBuf]) -> io::Result<Stamp> {
         files: 0,
     };
     for path in paths {
-        measure(path, fs::symlink_metadata(path)?, &mut result)?;
+        measure(path, fs::symlink_metadata(path)?, &mut result, strict)?;
     }
     Ok(result)
 }
@@ -262,25 +293,37 @@ fn script_directory(path: &Path, unit: &str, hash: &str) -> bool {
 // different directory. Remove a unit only with its matching fingerprint.
 fn legacy(profile: &Path, entries: &mut Vec<Entry>) {
     let mut products: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    for item in children(&profile.join("deps")) {
+    for item in children(&profile.join("deps")).chain(children(&profile.join("examples"))) {
         let name = item.file_name();
         let name = name.to_string_lossy();
         let (stem, ext) = name.split_once('.').unwrap_or((&name, ""));
-        if !matches!(
-            ext,
-            "" | "d"
-                | "rlib"
-                | "rmeta"
-                | "exe"
-                | "dll"
-                | "dll.exp"
-                | "dll.lib"
-                | "pdb"
-                | "so"
-                | "dylib"
-                | "a"
-                | "lib"
-        ) {
+        // Incremental builds also link codegen objects into deps/.
+        let object =
+            ext.strip_suffix(".rcgu.o").is_some_and(|key| {
+                let mut parts = key.split('.');
+                parts.next().is_some_and(|id| {
+                    id.len() == 25 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                }) && parts.next().is_some_and(|id| {
+                    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                }) && parts.next().is_none()
+            });
+        if !object
+            && !matches!(
+                ext,
+                "" | "d"
+                    | "rlib"
+                    | "rmeta"
+                    | "exe"
+                    | "dll"
+                    | "dll.exp"
+                    | "dll.lib"
+                    | "pdb"
+                    | "so"
+                    | "dylib"
+                    | "a"
+                    | "lib"
+            )
+        {
             continue;
         }
         if hashed(stem).is_some() && file(&item.path()) {

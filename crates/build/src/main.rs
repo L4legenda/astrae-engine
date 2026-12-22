@@ -30,9 +30,6 @@ fn main() -> std::io::Result<()> {
         }
     }
     let status = cargo.status()?;
-    if !status.success() {
-        std::process::exit(status.code().unwrap_or(1));
-    }
     if !args.iter().any(|arg| {
         [
             OsStr::new("--help"),
@@ -43,11 +40,14 @@ fn main() -> std::io::Result<()> {
     }) {
         match astrae_build::maintain() {
             Ok(count) if count > 0 => {
-                eprintln!("Astrae removed {count} old build cache entries.");
+                eprintln!("Astrae removed {count} build cache entries.");
             }
             Err(error) => eprintln!("Astrae skipped build cache maintenance: {error}"),
             _ => {}
         }
+    }
+    if !status.success() {
+        std::process::exit(status.code().unwrap_or(1));
     }
     Ok(())
 }

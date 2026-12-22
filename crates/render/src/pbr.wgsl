@@ -44,7 +44,7 @@ struct Material {
     emissive: vec4<f32>,
     // x = metallic, y = roughness, z = unlit (1.0)
     metallic_roughness: vec4<f32>,
-    // x = alpha cutoff enabled, y = cutoff, z = woven fabric pattern
+    // x = alpha cutoff enabled, y = cutoff, z = woven fabric pattern, w = cloth threads per UV
     flags: vec4<f32>,
     grout_color: vec4<f32>,
     // x = grid period, y = half-width of grout, z = grout roughness
@@ -604,6 +604,23 @@ fn fs_opaque(input: VertexOutput, @builtin(front_facing) front: bool) -> @locati
     return distance_fog(shade(input, front),input.world_position);
 }
 
+// Keep the yarn attached to the skinned mesh. Fade each axis before it
+// reaches the pixel grid so the weave cannot shimmer on distant folds.
+fn cloth_weave(uv: vec2<f32>, threads: f32) -> f32 {
+    let p = uv * threads;
+    let footprint = fwidth(p);
+    let fade = vec2<f32>(1.0) - smoothstep(vec2<f32>(0.18), vec2<f32>(0.5), footprint);
+    let twill = 1.0 - smoothstep(0.60, 1.55, footprint.x + footprint.y);
+    if (twill <= 0.0 && all(fade == vec2<f32>(0.0))) {
+        return 1.0;
+    }
+    // Vary the tension along each yarn to break up the regular grid.
+    let tension = sin(p.yx * vec2<f32>(0.37, 0.28) + p * 1.71);
+    let yarn = cos(p * 6.2831853 + tension * 0.65) * fade;
+    let rib = cos((p.x - p.y) * 1.5707963 + tension.x * 0.45) * twill;
+    return 1.0 + 0.075 * yarn.x + 0.05 * yarn.y + 0.075 * rib;
+}
+
 fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
     if (material.surface_options.w > 0.0) {
         return hover_border(input.uv, input.color.r, material.surface_options.w, input.opacity);
@@ -687,14 +704,23 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
         0.04,
         1.0,
     );
-    let albedo = base.rgb;
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let cloth = material.flags.w > 0.0;
+    var albedo = base.rgb;
+    if (cloth) {
+        // Broad, dye-coloured scattering at grazing angles, without a white rim.
+        let grazing = 1.0 - n_dot_v;
+        albedo *= cloth_weave(input.uv, material.flags.w) * (1.0 + 0.25 * grazing * grazing);
+    }
     let reflectance = material.surface_options.z;
     let dielectric_f0 = 0.16 * reflectance * reflectance;
     let f0 = mix(vec3<f32>(dielectric_f0), albedo, metallic);
+    // Cloth uses the tinted fibre response above instead of a glossy edge.
+    let fresnel_range = select(vec3<f32>(1.0) - f0, vec3<f32>(0.0), cloth);
     let diffuse_color = albedo * (1.0 - metallic);
-    let n_dot_v = max(dot(n, v), 1e-4);
     let texel_scale = camera.camera_position.w * input.clip_position.w;
-    var color = albedo * camera.ambient.rgb * (0.5 + 0.5 * n.y);
+    let ambient = select(0.5 + 0.5 * n.y, 0.86 + 0.14 * n.y, cloth);
+    var color = albedo * camera.ambient.rgb * ambient;
     for (var i = 0u; i < MAX_LIGHTS; i = i + 1u) {
         let light = lights.lights[i];
         let kind = light.direction_kind.w;
@@ -759,7 +785,7 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
             let geometry = geometry_smith(n_dot_v, n_dot_l, roughness);
             let grazing = 1.0 - h_dot_v;
             let grazing2 = grazing * grazing;
-            let fresnel = f0 + (vec3<f32>(1.0) - f0) * (grazing2 * grazing2 * grazing);
+            let fresnel = f0 + fresnel_range * (grazing2 * grazing2 * grazing);
             let specular = distribution * geometry * fresnel / max(4.0 * n_dot_v * n_dot_l, 1e-4);
             let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
             color += (kd * diffuse_color / PI + specular) * radiance * n_dot_l;
@@ -768,7 +794,9 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
     color += emissive;
     // Optional image-based lighting from an installed environment cubemap.
     let env_intensity = camera.environment.x;
-    if (env_intensity > 0.001) {
+    // The default probe has no diffuse convolution. Sampling it directly
+    // prints sharp room features onto cloth, even at maximum roughness.
+    if (env_intensity > 0.001 && (!cloth || camera.environment.z > 0.5)) {
         let env_ndv = max(dot(n, v), 1e-4);
         let reflection_direction = environment_direction(reflect(-v, n));
         let authored = camera.environment.z > 0.5;

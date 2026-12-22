@@ -221,7 +221,7 @@ impl PbrRenderer {
                     f32::from(material.alpha_mode == AlphaMode::Mask),
                     data.map_or(0.5, |d| d.params.alpha_scissor),
                     f32::from(material.woven_pattern),
-                    0.0,
+                    material.cloth_threads.max(0.0),
                 ],
                 grout_color: material.tile_grid.map_or([0.0; 4], |grid| {
                     let [r, g, b] = grid.grout_color;

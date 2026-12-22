@@ -131,6 +131,8 @@ pub struct PbrMaterial {
     pub hover_border_width: f32,
     /// Procedural UV weave with a trim tinted by vertex RGB.
     pub woven_pattern: bool,
+    /// Matte cloth with this many threads per UV unit. Zero disables the effect.
+    pub cloth_threads: f32,
 }
 
 /// Procedural grid in the world XZ plane. Dimensions are in metres.
@@ -163,6 +165,7 @@ impl Default for PbrMaterial {
             print_filter: false,
             hover_border_width: 0.0,
             woven_pattern: false,
+            cloth_threads: 0.0,
         }
     }
 }

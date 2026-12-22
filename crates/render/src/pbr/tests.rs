@@ -117,19 +117,9 @@ fn a_point_shadow_face_can_include_casters_outside_the_camera() {
     assert!(!face.contains_sphere(-caster, 0.25));
 }
 
-#[test]
-#[ignore = "requires a headless GPU adapter"]
-fn surface_material_gpu_edits_update_pixels_without_replacing_handles() {
-    use astrae_assets::{
-        materials::*,
-        model::{ModelMesh, ModelVertex},
-    };
-    let instance = crate::platform_instance();
-    let gpu = pollster::block_on(Gpu::new(&instance, None, false)).unwrap();
-    let capture = crate::Capture::new(&gpu, 32, 32);
-    let mut renderer = PbrRenderer::new(&gpu, crate::Capture::FORMAT, 32, 32);
-    let mut assets = Assets::default();
-    let mesh = assets.add_model_mesh(ModelMesh {
+fn textured_quad(assets: &mut Assets) -> ModelMeshId {
+    use astrae_assets::model::{ModelMesh, ModelVertex};
+    assets.add_model_mesh(ModelMesh {
         vertices: [
             [-0.75, -0.75, 0.5],
             [0.75, -0.75, 0.5],
@@ -148,7 +138,68 @@ fn surface_material_gpu_edits_update_pixels_without_replacing_handles() {
         radius: 2.,
         morph_targets: vec![],
         default_weights: vec![],
-    });
+    })
+}
+
+#[test]
+#[ignore = "requires a headless GPU adapter"]
+fn cloth_weave_resolves_up_close_and_fades_below_a_pixel() -> Result<()> {
+    use crate::Capture;
+    use astrae_assets::model::PbrMaterial;
+    let gpu = pollster::block_on(Gpu::new(&crate::platform_instance(), None, false))?;
+    let capture = Capture::new(&gpu, 64, 64);
+    let mut renderer = PbrRenderer::new(&gpu, Capture::FORMAT, 64, 64);
+    let mut assets = Assets::default();
+    let mesh = textured_quad(&mut assets);
+    let mut contrast = |cloth_threads| -> Result<u8> {
+        let material = assets.add_pbr_material(PbrMaterial {
+            cloth_threads,
+            roughness: 1.0,
+            base_color: [0.3, 0.3, 0.3, 1.0],
+            ..Default::default()
+        });
+        let frame = PbrFrame {
+            view_projection: Mat4::IDENTITY,
+            camera_position: Vec3::Z * 10.0,
+            ambient: [1.0; 3],
+            clear: wgpu::Color::BLACK,
+            lights: &[],
+            objects: &[PbrObject::new(mesh, material, Mat4::IDENTITY)],
+            viewport: [64.0; 2],
+            clip_plane: [0.0, 0.0, 0.0, 1.0],
+            time: 0.0,
+            post: PostProcess {
+                tonemap: Tonemap::Linear,
+                ..Default::default()
+            },
+            environment: [0.0; 2],
+        };
+        let mut encoder = gpu.encoder();
+        renderer.render_into(&gpu, &assets, &mut encoder, &capture.view, &frame)?;
+        capture.copy(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        let pixels = capture.rgba(&gpu)?;
+        let row = (12..52).map(|x| pixels[4 * (32 * 64 + x)]);
+        let min = row.clone().min().unwrap();
+        assert!(min > 0);
+        Ok(row.max().unwrap() - min)
+    };
+    assert!(contrast(0.0)? <= 1);
+    assert!(contrast(5.0)? > 8);
+    assert!(contrast(57.0)? <= 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a headless GPU adapter"]
+fn surface_material_gpu_edits_update_pixels_without_replacing_handles() {
+    use astrae_assets::materials::*;
+    let instance = crate::platform_instance();
+    let gpu = pollster::block_on(Gpu::new(&instance, None, false)).unwrap();
+    let capture = crate::Capture::new(&gpu, 32, 32);
+    let mut renderer = PbrRenderer::new(&gpu, crate::Capture::FORMAT, 32, 32);
+    let mut assets = Assets::default();
+    let mesh = textured_quad(&mut assets);
     assets.set_secondary_uvs(mesh, vec![[0.9, 0.6]; 4]);
     let directory = std::env::temp_dir().join(format!(
         "astrae-material-test-{}-{}",

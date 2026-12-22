@@ -26,7 +26,7 @@ fn successful(result: Output) -> String {
 }
 
 #[test]
-fn changing_output_reuses_cargo_cache_and_a_successful_build_prunes_it() {
+fn changing_output_reuses_cache_and_maintenance_prunes_native_and_target_builds() {
     let tmp = tempfile::tempdir().unwrap();
     let project = tmp.path().join("game project");
     let home = tmp.path().join("cargo home");
@@ -69,13 +69,18 @@ fn main() { println!("{}", probe::ENABLED); }
     )
     .unwrap();
 
-    let build = |tool: &str, feature: &str, dest: &str| {
-        Command::new(tool)
+    let build = |tool: &str, feature: &str, dest: &str, target: Option<&str>| {
+        let mut command = Command::new(tool);
+        if let Some(triple) = target {
+            command.env("CARGO_BUILD_TARGET", triple);
+        } else {
+            command.env_remove("CARGO_BUILD_TARGET");
+        }
+        command
             .current_dir(&project)
             .env("CARGO_HOME", &home)
             .env("CARGO_TARGET_DIR", project.join(dest))
             .env_remove("CARGO_BUILD_BUILD_DIR")
-            .env_remove("CARGO_BUILD_TARGET")
             .env("CARGO_INCREMENTAL", "1")
             .env("ASTRAE_BUILD_CACHE_MIB", "0")
             .args([
@@ -89,7 +94,7 @@ fn main() { println!("{}", probe::ENABLED); }
             .unwrap()
     };
     for feature in ["a", "b", "c"] {
-        successful(build(env!("CARGO"), feature, "target"));
+        successful(build(env!("CARGO"), feature, "target", None));
     }
     let prefix = only_directory(&home.join("astrae/build-v1"));
     let profile = only_directory(&prefix).join("debug");
@@ -112,13 +117,11 @@ fn main() { println!("{}", probe::ENABLED); }
     assert!(!project.join("target/debug/deps").exists());
     assert!(!project.join("target/debug/incremental").exists());
     let tool = env!("CARGO_BIN_EXE_astrae-build");
-    assert!(!build(tool, "missing", "qa").status.success());
-    assert_eq!(variants(), 6);
-    assert_eq!(libraries(), 3);
-    let report = successful(build(tool, "c", "qa"));
+
+    let report = successful(build(tool, "c", "qa", None));
     assert_eq!(report.matches(r#""fresh":true"#).count(), 2);
-    assert_eq!(variants(), 2);
-    assert_eq!(libraries(), 2);
+    assert_eq!(variants(), 0);
+    assert_eq!(libraries(), 0);
     for dest in ["target", "qa"] {
         let executable = project
             .join(dest)
@@ -129,7 +132,34 @@ fn main() { println!("{}", probe::ENABLED); }
             "true"
         );
     }
-    assert!(successful(build(tool, "c", "target")).contains(r#""fresh":true"#));
-    assert_eq!(variants(), 2);
-    assert_eq!(libraries(), 2);
+    successful(build(env!("CARGO"), "a", "target", None));
+    assert!(variants() > 0);
+    assert!(!build(tool, "missing", "qa", None).status.success());
+    assert_eq!(variants(), 0);
+    assert_eq!(libraries(), 0);
+
+    // Exercise the real target-specific layout without installing a cross toolchain.
+    let version = successful(Command::new(env!("CARGO")).arg("-vV").output().unwrap());
+    let host = version
+        .lines()
+        .find_map(|s| s.strip_prefix("host: "))
+        .unwrap();
+    successful(build(env!("CARGO"), "c", "qa", Some(host)));
+    let nested = profile
+        .parent()
+        .unwrap()
+        .join(host)
+        .join("debug/incremental");
+    assert!(fs::read_dir(&nested).unwrap().count() > 0);
+    successful(build(tool, "c", "qa", Some(host)));
+    assert_eq!(fs::read_dir(nested).unwrap().count(), 0);
+    let exe = project
+        .join("qa")
+        .join(host)
+        .join("debug")
+        .join(format!("probe{}", std::env::consts::EXE_SUFFIX));
+    assert_eq!(
+        successful(Command::new(exe).output().unwrap()).trim(),
+        "true"
+    );
 }

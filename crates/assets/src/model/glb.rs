@@ -408,6 +408,7 @@ impl Assets {
             print_filter: false,
             hover_border_width: 0.0,
             woven_pattern: false,
+            cloth_threads: 0.0,
         })
     }
 
