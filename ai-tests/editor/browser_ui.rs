@@ -3,6 +3,7 @@ use super::{dialogs, image_viewer::Viewer, shortcuts::shortcuts};
 use crate::{
     browser_ui::Drawer,
     editor::{Dialog, Editor, creation::Kind},
+    files::model::primitives::Shape,
     view::View,
 };
 use egui::{Context, Event, FullOutput, Key, Modifiers, Pos2, RawInput, Rect, Vec2, pos2, vec2};
@@ -301,6 +302,80 @@ fn browser_dialogue_submenu_creates_both_document_types_in_the_clicked_folder() 
 }
 
 #[test]
+fn browser_primitive_submenu_opens_the_selected_shapes_parameters() {
+    let mut rig = Rig::new();
+    rig.size = vec2(740., 510.);
+    rig.dpi = 1.5;
+    rig.editor.browser.enter("models".into());
+    let folder = label(&rig.settle(), "Декор").unwrap();
+    for (shape, parameters) in [
+        (Shape::Plane, &["X", "Z"][..]),
+        (Shape::Cube, &["X", "Y", "Z"]),
+        (Shape::Circle, &["Радиус", "Сегменты"]),
+        (Shape::Sphere, &["Радиус", "Меридианы", "Кольца"]),
+        (Shape::Ico, &["Радиус", "Подразделения"]),
+        (
+            Shape::Cylinder,
+            &["Радиус", "Высота", "Сегменты", "Без крышек"],
+        ),
+        (
+            Shape::Cone,
+            &[
+                "Радиус",
+                "Верхний радиус",
+                "Высота",
+                "Сегменты",
+                "Без крышек",
+            ],
+        ),
+        (
+            Shape::Torus,
+            &["Большой радиус", "Малый радиус", "Сегменты", "Кольца"],
+        ),
+    ] {
+        rig.click(folder, egui::PointerButton::Secondary);
+        let menu = rig.settle();
+        assert!(label(&menu, shape.label()).is_none());
+        let trigger = label(&menu, "Создать примитив").unwrap();
+        rig.frame(RawInput {
+            events: vec![Event::PointerMoved(trigger)],
+            ..Default::default()
+        });
+        let menu = rig.settle();
+        for choice in Shape::ALL {
+            let item = label(&menu, choice.label()).expect(choice.label());
+            assert!(Rect::from_min_size(Pos2::ZERO, rig.size).contains(item));
+        }
+        rig.click(
+            label(&menu, shape.label()).unwrap(),
+            egui::PointerButton::Primary,
+        );
+        let modal = rig.settle();
+        let Some(Dialog::Create(form)) = &rig.editor.dialog else {
+            panic!("missing creation dialog for {shape:?}");
+        };
+        assert_eq!(form.kind, Kind::Primitive(shape));
+        assert_eq!(form.mesh.shape, shape);
+        assert_eq!(form.name, shape.label());
+        assert_eq!(form.folder, Path::new("models/Декор"));
+        assert!(!egui::Popup::is_any_open(&rig.ctx));
+        for parameter in parameters {
+            assert!(label(&modal, parameter).is_some(), "{shape:?}: {parameter}");
+        }
+        assert_eq!(label(&modal, "Y").is_some(), shape == Shape::Cube);
+        for choice in Shape::ALL {
+            assert_eq!(label(&modal, choice.label()).is_some(), choice == shape);
+        }
+        rig.click(
+            label(&modal, "Отмена").unwrap(),
+            egui::PointerButton::Primary,
+        );
+        assert!(rig.editor.dialog.is_none());
+        rig.settle();
+    }
+}
+
+#[test]
 fn browser_model_placement_uses_the_originating_scene_and_one_undo() {
     let mut rig = Rig::new();
     rig.editor.create();
@@ -476,7 +551,7 @@ fn browser_gpu_snapshots_at_native_and_high_dpi() {
                     matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("240 × 150"))
                 }),
                 "delete" => label(&out, "Всё равно удалить").is_some(),
-                "primitive" => label(&out, "Создать примитив").is_some(),
+                "primitive" => label(&out, "Тор").is_some(),
                 _ => label(&out, "PNG · 240 × 150").is_some()
                     && label(&out, "Нет превью").is_some()
                     && label(&out, "Главная сцена").is_some()
@@ -554,7 +629,7 @@ fn browser_gpu_snapshots_at_native_and_high_dpi() {
     snapshot(&mut rig, "delete");
     rig.editor.dialog = None;
     rig.editor
-        .request_creation("models".into(), Kind::Primitive);
+        .request_creation("models".into(), Kind::Primitive(Shape::Torus));
     snapshot(&mut rig, "primitive");
     rig.editor.dialog = None;
     rig.editor.open("models/Знак.png".into()).unwrap();

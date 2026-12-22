@@ -155,7 +155,7 @@ fn all_primitives_roundtrip_through_the_native_loader_and_bevy_sidecar() {
 
 #[test]
 fn creation_writes_only_inside_the_context_folder_and_preserves_tabs() {
-    use crate::editor::creation::Kind;
+    use crate::{editor::creation::Kind, files::model::primitives::Shape};
     let (_temp, root, mut editor) = with_pair();
     let scene = editor.tab().document.clone();
     let folder = Path::new("models");
@@ -163,7 +163,7 @@ fn creation_writes_only_inside_the_context_folder_and_preserves_tabs() {
         (Kind::Image, "Сетка.png"),
         (Kind::Scene, "Площадка.scene"),
         (Kind::Fog, "Утро.fog"),
-        (Kind::Primitive, "Куб.glb"),
+        (Kind::Primitive(Shape::Cube), "Куб.glb"),
     ] {
         editor.browser.enter("".into());
         editor.request_creation(folder.to_owned(), kind);
