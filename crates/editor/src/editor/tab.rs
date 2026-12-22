@@ -55,6 +55,17 @@ impl Tab {
         let projected = path.as_deref().is_some_and(|path| {
             native::is_packed(path) || (native::is_source(path) && document.native.is_none())
         });
+        let mut selection = Selection::default();
+        let mut free_view = None;
+        if document.is_character_scene()
+            && let Some(actor) = document.nodes.iter().find(|n| n.parent.is_none())
+        {
+            selection.replace(Some(Target::Node(actor.id)));
+            free_view = Some(crate::navigation::CameraView::character(
+                actor.transform.translation.into(),
+                actor.transform.scale,
+            ));
+        }
         Self {
             id,
             initial_camera: document.camera,
@@ -62,13 +73,13 @@ impl Tab {
             path,
             imported_from: None,
             revision,
-            selection: Selection::default(),
+            selection,
             reveal_in_tree: None,
             folded: HashSet::new(),
             camera_visible: true,
             is_model: false,
             applied_environment: None,
-            free_view: None,
+            free_view,
             saved,
             undo: VecDeque::new(),
             redo: Vec::new(),

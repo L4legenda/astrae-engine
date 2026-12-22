@@ -258,6 +258,9 @@ pub struct Model {
 pub(super) struct StoredModel {
     pub(super) model: Model,
     order: Vec<usize>,
+    // Unlike nodes outside the imported scene, hidden outfit parts keep
+    // their material slots so toggling a layer never retargets an edit.
+    hidden_garments: Vec<usize>,
 }
 
 fn parent_first(parents: impl ExactSizeIterator<Item = Option<usize>>) -> Result<Vec<usize>> {
@@ -577,6 +580,10 @@ impl Assets {
         id
     }
 
+    pub fn hidden_garment(&self, id: ModelId, node: usize) -> bool {
+        self.models[id.0].hidden_garments.contains(&node)
+    }
+
     pub fn model(&self, id: ModelId) -> &Model {
         &self.models[id.0].model
     }
@@ -746,6 +753,63 @@ impl Assets {
         )
     }
 
+    /// Keep the cached import intact. Only draw visibility differs between
+    /// outfits, and all variants share vertex buffers and texture handles.
+    pub fn load_node_mesh(
+        &mut self,
+        path: &Path,
+        character: Option<&crate::authoring::Character>,
+    ) -> Result<crate::MeshId> {
+        let Some(character) = character else {
+            return self.load_scene_mesh(path);
+        };
+        let id = self.load_character_view(path, character)?;
+        let mesh = self.static_mesh(id)?;
+        let mesh = self.add_mesh(mesh);
+        self.scene_geometry.insert(mesh, id);
+        self.scene_models.insert(mesh, Some(id));
+        Ok(mesh)
+    }
+
+    /// A static instance uses the same outfit as the editable source.
+    pub fn load_character_view(
+        &mut self,
+        path: &Path,
+        character: &crate::authoring::Character,
+    ) -> Result<ModelId> {
+        let source = self.load_selected_model(
+            &super::canonical_path(path)?,
+            ModelPayload::SceneTextures,
+            Some(character.model_scene),
+        )?;
+        let original = &self.models[source.0];
+        let mut model = Model {
+            name: original.model.name.clone(),
+            nodes: original.model.nodes.clone(),
+            skins: original.model.skins.clone(),
+            animations: Vec::new(),
+        };
+        let mut hidden_garments = Vec::new();
+        for garment in &character.wardrobe {
+            let index = model
+                .nodes
+                .iter()
+                .position(|node| node.visible && node.name == garment.node)
+                .with_context(|| format!("Missing wardrobe node {}", garment.node))?;
+            if !garment.worn {
+                model.nodes[index].visible = false;
+                hidden_garments.push(index);
+            }
+        }
+        let id = ModelId(self.models.len());
+        self.models.push(StoredModel {
+            model,
+            order: original.order.clone(),
+            hidden_garments,
+        });
+        Ok(id)
+    }
+
     fn load_selected_model(
         &mut self,
         canonical: &Path,
@@ -781,7 +845,11 @@ impl Assets {
         let id = ModelId(self.models.len());
         let order = parent_first(model.nodes.iter().map(|n| n.parent))
             .with_context(|| format!("loading node hierarchy of {}", canonical.display()))?;
-        self.models.push(StoredModel { model, order });
+        self.models.push(StoredModel {
+            model,
+            order,
+            hidden_garments: Vec::new(),
+        });
         self.model_paths.insert(key, id);
         Ok(id)
     }

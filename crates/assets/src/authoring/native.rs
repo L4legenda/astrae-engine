@@ -35,6 +35,7 @@ pub use editing::{duplicate_branches, unpack_instance};
 pub use instances::{instantiate, refresh_instances, remap_source, reset_override};
 pub use writeback::save;
 
+pub const CHARACTER: &str = "astrae.character.v1";
 const CAMERA: &str = "astrae.camera.v1";
 const CAMERA_LENS: &str = "astrae.camera_lens.v1";
 const PLAY_CAMERA: &str = "astrae.play_camera.v1";
@@ -455,6 +456,10 @@ pub fn project_level(scene: &ResolvedScene, root: &Path) -> Result<Document> {
         if let Some(value) = entity.components.get(MATERIAL) {
             node.material = serde_json::from_value(value.clone())
                 .with_context(|| format!("material on {}", entity.id))?;
+        }
+        if let Some(value) = entity.components.get(CHARACTER) {
+            node.character = serde_json::from_value(value.clone())
+                .with_context(|| format!("character on {}", entity.id))?;
         }
         node.light = entity_light(entity)?;
         node.visible = entity_visible(entity);

@@ -22,7 +22,11 @@ use crate::{
     selection_outline,
 };
 
-type ModelReference = (PathBuf, Option<String>);
+type ModelReference = (
+    PathBuf,
+    Option<String>,
+    Option<Box<astrae_assets::authoring::Character>>,
+);
 
 struct RenderNode {
     id: u64,
@@ -109,7 +113,7 @@ impl PreviewScene {
             .iter()
             .any(|path| astrae_assets::files::is_model(path))
             && astrae_assets::registry::index(root).is_ok_and(|index| {
-                self.model_refs.iter().any(|(hint, uid)| {
+                self.model_refs.iter().any(|(hint, uid, _)| {
                     let portable = hint.to_string_lossy().replace('\\', "/");
                     let resolved = index.resolve(&portable, uid.as_deref());
                     files.contains(&root.join(resolved)) || files.contains(&root.join(hint))
@@ -223,9 +227,13 @@ impl PreviewScene {
                 continue;
             };
             let mesh = models
-                .entry((path.as_path(), node.mesh_uid.as_deref()))
+                .entry((
+                    path.as_path(),
+                    node.mesh_uid.as_deref(),
+                    node.character.as_deref(),
+                ))
                 .or_insert_with(|| -> Result<MeshId, String> {
-                    let reference = (path.clone(), node.mesh_uid.clone());
+                    let reference = (path.clone(), node.mesh_uid.clone(), node.character.clone());
                     self.model_refs.insert(reference.clone());
                     if let Some((resolved, mesh)) = self.resolved_models.get(&reference) {
                         self.model_paths.insert(resolved.clone());
@@ -253,7 +261,7 @@ impl PreviewScene {
                     self.model_paths.insert(resolved.clone());
                     let mesh = self
                         .assets
-                        .load_scene_mesh(&resolved)
+                        .load_node_mesh(&resolved, node.character.as_deref())
                         .map_err(|error| format!("{} · {error:#}", path.display()))?;
                     self.resolved_models.insert(reference, (resolved, mesh));
                     Ok(mesh)

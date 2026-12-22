@@ -248,7 +248,31 @@ fn objective(ui: &mut Ui, lens: &mut CameraLens, query: &str) -> bool {
 }
 
 fn node_properties(ui: &mut Ui, document: &Document, node: &mut Node, query: &str) -> bool {
-    let mut found = section(
+    let mut found = false;
+    if let Some(actor) = &mut node.character {
+        found |= section(
+            ui,
+            "Персонаж",
+            "гардероб одежда физика скелет анимация character",
+            query,
+            true,
+            |ui| {
+                for garment in &mut actor.wardrobe {
+                    ui.push_id(&garment.node, |ui| {
+                        toggle(ui, &garment.label, &mut garment.worn, true)
+                    });
+                }
+                toggle(ui, "Физика ткани", &mut actor.cloth_physics, true);
+                if document.is_character_scene() {
+                    note(
+                        ui,
+                        "F5 — анимации, скелет и примерка. Сохраните сцену для игры.",
+                    );
+                }
+            },
+        );
+    }
+    found |= section(
         ui,
         "Объект",
         "имя виден видимость родитель группа name visibility parent",

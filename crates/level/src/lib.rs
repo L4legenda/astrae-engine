@@ -197,9 +197,12 @@ pub fn load_with_pivots(
                 relative,
                 node.mesh_uid.as_deref(),
             )?;
-            let model_id = assets
-                .load_model(&model_path)
-                .with_context(|| format!("{}: loading {}", path.display(), relative.display()))?;
+            let model_id = if let Some(actor) = node.character.as_deref() {
+                assets.load_character_view(&model_path, actor)
+            } else {
+                assets.load_model(&model_path)
+            }
+            .with_context(|| format!("{}: loading {}", path.display(), relative.display()))?;
             let mut prepared = astrae_assets::materials::PreparedMaterials::default();
             if let Some(slots) = &node.material {
                 assets.prepare_surfaces(root, slots, Some(model_id), &mut prepared)?;
@@ -209,8 +212,11 @@ pub fn load_with_pivots(
             let poses = model.rest_pose();
             let node_matrices = model.world_matrices(&poses);
             let group_start = objects.len();
-            for (node, node_matrix) in model.nodes.iter().zip(&node_matrices) {
+            for (i, (node, node_matrix)) in model.nodes.iter().zip(&node_matrices).enumerate() {
                 if !node.visible {
+                    if assets.hidden_garment(model_id, i) {
+                        surface += node.primitives.len();
+                    }
                     continue;
                 }
                 if node.primitives.is_empty() {

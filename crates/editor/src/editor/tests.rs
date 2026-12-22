@@ -201,3 +201,34 @@ fn f5_menu_skips_snapshot_and_scene_mode_preserves_unsaved_edits() {
         assert!(arguments.contains("--asset-root"));
     }
 }
+
+#[test]
+fn character_scene_selects_rig_and_preserves_outfit_history() {
+    use astrae_assets::authoring::{Character, Garment};
+    let mut doc = Document::new("Actor".into());
+    let mut actor = Node::new(4, "Rig".into(), Some("actor.glb".into()));
+    actor.character = Some(Box::new(Character {
+        model_scene: 0,
+        cloth_physics: true,
+        wardrobe: vec![Garment {
+            node: "Jacket".into(),
+            label: "Jacket".into(),
+            worn: true,
+        }],
+    }));
+    doc.nodes.push(actor);
+    let mut tab = Tab::new(1, doc, None, None);
+    assert_eq!(tab.selected_node(), Some(4));
+    assert!(tab.free_view.is_some());
+    let before = tab.document.clone();
+    tab.document.nodes[0].character.as_mut().unwrap().wardrobe[0].worn = false;
+    tab.checkpoint(before);
+    let worn = |tab: &Tab| tab.document.nodes[0].character.as_ref().unwrap().wardrobe[0].worn;
+    assert!(!worn(&tab));
+    tab.undo();
+    assert!(worn(&tab));
+    tab.redo();
+    assert!(!worn(&tab));
+    tab.insert("Room".into(), None, Vec3::ZERO);
+    assert!(!tab.document.is_character_scene());
+}

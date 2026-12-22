@@ -196,6 +196,17 @@ impl Default for CameraView {
 }
 
 impl CameraView {
+    /// Editor orbit only. Do not inject camera entities into shared actors.
+    pub(crate) fn character(origin: Vec3, scale: f32) -> Self {
+        Self {
+            pivot: origin + Vec3::Y * (0.58 * scale),
+            distance: 1.65 * scale,
+            yaw: 0.16,
+            pitch: 0.08,
+            ..Self::default()
+        }
+    }
+
     pub fn from_camera(camera: Camera, distance: f32) -> Self {
         let mut view = Self {
             yaw: -camera.yaw_degrees.to_radians(),

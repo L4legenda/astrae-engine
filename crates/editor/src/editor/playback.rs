@@ -84,7 +84,10 @@ impl Editor {
             .context("Сцена не открыта")?;
         let (game, menu) = if self.player.is_none() {
             let project = Manifest::read(&self.manifest_path)?;
-            let menu = interactive && project.game.is_some() && project.settings.play_from_menu;
+            let menu = interactive
+                && project.game.is_some()
+                && project.settings.play_from_menu
+                && !tab.document.is_character_scene();
             (project.game, menu)
         } else {
             (None, false)

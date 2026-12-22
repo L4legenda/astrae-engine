@@ -127,8 +127,9 @@ impl Assets {
         self.model(model)
             .nodes
             .iter()
-            .filter(|n| n.visible)
-            .flat_map(|n| n.primitives.iter().map(|p| p.material))
+            .enumerate()
+            .filter(move |(i, n)| n.visible || self.hidden_garment(model, *i))
+            .flat_map(|(_, n)| n.primitives.iter().map(|p| p.material))
     }
 
     /// Called in the editor and the player. Reuse only a private handle

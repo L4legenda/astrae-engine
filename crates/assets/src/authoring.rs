@@ -10,6 +10,23 @@ use serde::{Deserialize, Serialize};
 use crate::lighting::{Environment, SceneLight};
 use crate::{Assets, Camera, DirectionalLight, Material, MeshId, Object, Scene, Transform};
 
+/// A rig and its initial outfit. Runtime changes belong to each actor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Character {
+    pub model_scene: usize,
+    pub cloth_physics: bool,
+    pub wardrobe: Vec<Garment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Garment {
+    pub node: String,
+    pub label: String,
+    pub worn: bool,
+}
+
 pub mod bevy;
 pub mod native;
 
@@ -106,6 +123,8 @@ pub struct Node {
     pub mesh_uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<Box<crate::materials::MaterialSlots>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<Box<Character>>,
     pub color: [f32; 3],
     pub visible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +146,7 @@ impl Node {
             mesh,
             mesh_uid: None,
             material: None,
+            character: None,
             parent: None,
             color: Self::DEFAULT_COLOR,
             visible: true,
@@ -147,7 +167,7 @@ impl Node {
             .as_ref()
             .map(|path| {
                 let path = resolve_asset_ref(root, path, self.mesh_uid.as_deref())?;
-                assets.load_scene_mesh(&path)
+                assets.load_node_mesh(&path, self.character.as_deref())
             })
             .transpose()
     }
@@ -160,6 +180,13 @@ impl Node {
 }
 
 impl Document {
+    /// A standalone actor has a dedicated interactive preview, even when the
+    /// project normally opens the title screen. Instances in levels do not.
+    pub fn is_character_scene(&self) -> bool {
+        let mut roots = self.nodes.iter().filter(|node| node.parent.is_none());
+        roots.next().is_some_and(|node| node.character.is_some()) && roots.next().is_none()
+    }
+
     pub fn new(name: String) -> Self {
         Self {
             version: 1,
@@ -292,6 +319,20 @@ impl Document {
         self.light.validate()?;
         self.environment.validate()?;
         for node in &self.nodes {
+            if let Some(character) = &node.character {
+                let mut names = HashSet::new();
+                ensure!(
+                    node.mesh.is_some()
+                        && character
+                            .wardrobe
+                            .iter()
+                            .all(|item| !item.node.trim().is_empty()
+                                && !item.label.trim().is_empty()
+                                && names.insert(&item.node)),
+                    "invalid character or duplicate garment on {}",
+                    node.name
+                );
+            }
             if let Some(material) = &node.material {
                 material
                     .validate()

@@ -104,7 +104,10 @@ impl SceneMaterials {
                 let mut surface = 0;
                 let model = assets.model(id);
                 let world = model.world_matrices(&model.rest_pose());
-                for (node, matrix) in model.nodes.iter().zip(&world) {
+                for (index, (node, matrix)) in model.nodes.iter().zip(&world).enumerate() {
+                    if assets.hidden_garment(id, index) {
+                        surface += node.primitives.len();
+                    }
                     if !node.visible || node.primitives.is_empty() {
                         continue;
                     }
