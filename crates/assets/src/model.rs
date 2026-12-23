@@ -15,8 +15,11 @@ use crate::Assets;
 mod bounds;
 mod fbx;
 mod glb;
+mod pose;
 pub use bounds::MeshBounds;
 pub(crate) use bounds::StoredMesh;
+pub use fbx::motion::MotionTarget;
+pub use pose::ModelPose;
 
 type FileInputs = HashSet<PathBuf>;
 
@@ -257,6 +260,10 @@ pub struct Model {
 /// evaluation order once, including GLB files that store children first.
 pub(super) struct StoredModel {
     pub(super) model: Model,
+    // Outfit variants share the imported animation tracks and node numbering.
+    pub(super) clip_source: Option<ModelId>,
+    // The exact bytes that supplied the clip indices (including duplicate names).
+    animation_file: Option<(PathBuf, bevy_scene_format::Revision)>,
     order: Vec<usize>,
     // Unlike nodes outside the imported scene, hidden outfit parts keep
     // their material slots so toggling a layer never retargets an edit.
@@ -318,13 +325,7 @@ impl Model {
     pub fn animation_duration(&self, animation: usize) -> f32 {
         self.animations
             .get(animation)
-            .map(|animation| {
-                animation
-                    .channels
-                    .iter()
-                    .filter_map(|channel| channel.times.last().copied())
-                    .fold(0.0f32, f32::max)
-            })
+            .map(ModelAnimation::duration)
             .unwrap_or(0.0)
     }
 
@@ -378,7 +379,29 @@ impl Model {
         let Some(animation) = self.animations.get(animation) else {
             return;
         };
-        for channel in &animation.channels {
+        animation.apply_transforms(time, poses);
+    }
+
+    /// World-space transforms for every node at the given local poses.
+    pub fn world_matrices(&self, poses: &[NodePose]) -> Vec<Mat4> {
+        let order = parent_first(self.nodes.iter().map(|n| n.parent))
+            .expect("model nodes must form a forest");
+        let mut result = Vec::new();
+        self.evaluate(poses, &order, &mut result);
+        result
+    }
+}
+
+impl ModelAnimation {
+    pub fn duration(&self) -> f32 {
+        self.channels
+            .iter()
+            .filter_map(|channel| channel.times.last().copied())
+            .fold(0., f32::max)
+    }
+
+    fn apply_transforms(&self, time: f32, poses: &mut [NodePose]) {
+        for channel in &self.channels {
             let Some(pose) = poses.get_mut(channel.node) else {
                 continue;
             };
@@ -398,16 +421,9 @@ impl Model {
             }
         }
     }
+}
 
-    /// World-space transforms for every node at the given local poses.
-    pub fn world_matrices(&self, poses: &[NodePose]) -> Vec<Mat4> {
-        let order = parent_first(self.nodes.iter().map(|n| n.parent))
-            .expect("model nodes must form a forest");
-        let mut result = Vec::new();
-        self.evaluate(poses, &order, &mut result);
-        result
-    }
-
+impl Model {
     fn evaluate(&self, poses: &[NodePose], order: &[usize], world: &mut Vec<Mat4>) {
         world.resize(self.nodes.len(), Mat4::IDENTITY);
         for &i in order {
@@ -586,6 +602,43 @@ impl Assets {
 
     pub fn model(&self, id: ModelId) -> &Model {
         &self.models[id.0].model
+    }
+
+    /// Model containing the animation tracks for this scene instance. A wardrobe
+    /// changes visibility only, so its clips can be sampled on the original rig.
+    pub fn animation_source(&self, id: ModelId) -> ModelId {
+        self.models[id.0].clip_source.unwrap_or(id)
+    }
+
+    pub fn animation_file(&self, id: ModelId) -> Option<(&Path, bevy_scene_format::Revision)> {
+        self.models[self.animation_source(id).0]
+            .animation_file
+            .as_ref()
+            .map(|(path, revision)| (path.as_path(), *revision))
+    }
+
+    /// Apply an already committed clip-only edit to each cached scene and payload
+    /// of this file. The meshes, skeleton, material handles and GPU data stay valid.
+    pub fn forget_animation(
+        &mut self,
+        path: &Path,
+        before: bevy_scene_format::Revision,
+        after: bevy_scene_format::Revision,
+        clip: usize,
+    ) -> Vec<ModelId> {
+        let mut changed = Vec::new();
+        for (i, stored) in self.models.iter_mut().enumerate() {
+            if let Some((source, version)) = &mut stored.animation_file
+                && *source == path
+                && *version == before
+                && clip < stored.model.animations.len()
+            {
+                stored.model.animations.remove(clip);
+                *version = after;
+                changed.push(ModelId(i));
+            }
+        }
+        changed
     }
 
     /// Evaluate a frame using the immutable import order and caller's buffer.
@@ -804,6 +857,8 @@ impl Assets {
         let id = ModelId(self.models.len());
         self.models.push(StoredModel {
             model,
+            clip_source: Some(source),
+            animation_file: None,
             order: original.order.clone(),
             hidden_garments,
         });
@@ -846,7 +901,14 @@ impl Assets {
         let order = parent_first(model.nodes.iter().map(|n| n.parent))
             .with_context(|| format!("loading node hierarchy of {}", canonical.display()))?;
         self.models.push(StoredModel {
+            animation_file: (!model.animations.is_empty()).then(|| {
+                (
+                    canonical.to_owned(),
+                    bevy_scene_format::Revision::of(&bytes),
+                )
+            }),
             model,
+            clip_source: None,
             order,
             hidden_garments: Vec::new(),
         });

@@ -177,3 +177,132 @@ fn a_symlink_cannot_redirect_an_import_to_another_project() {
     std::os::unix::fs::symlink(outside, f.root.join("fbx.import.json")).unwrap();
     assert!(Assets::default().load_model(&f.file).is_err());
 }
+
+const ANIMATED: &str = include_str!("../../../../../ai-tests/assets/animated.fbx");
+
+#[test]
+fn fbx_animation_moves_weighted_points_and_holds_the_end_of_the_take() {
+    let f = Fixture::new();
+    fs::write(&f.file, ANIMATED).unwrap();
+    let mut assets = Assets::default();
+    let id = assets.load_model(&f.file).unwrap();
+    let model = assets.model(id);
+    assert_eq!(model.skins.len(), 1);
+    assert_eq!(model.animations.len(), 1);
+    assert_eq!(model.animations[0].name, "Reach");
+    assert_eq!(model.animation_duration(0), 2.);
+    let mut pose = ModelPose::new(&assets, id);
+    let rest = pose.vertices(&assets);
+    assert_eq!(rest.len(), 3);
+    assert!(rest.iter().any(|v| Vec3::from(v.position).length() < 1e-5));
+    for t in [0., 0.5, 1., 2.] {
+        pose.sample(&mut assets, 0, t);
+        for (before, after) in rest.iter().zip(pose.vertices(&assets)) {
+            let delta = Vec3::from(after.position) - Vec3::from(before.position);
+            let expected = if before.position[1] > 0.5 {
+                Vec3::ZERO
+            } else {
+                Vec3::X * t.min(1.)
+            };
+            assert!(
+                delta.abs_diff_eq(expected, 1e-5),
+                "{:?} {delta:?} {expected:?}",
+                before.position
+            );
+        }
+    }
+}
+
+fn skeleton_only() -> String {
+    let mut data = ANIMATED.to_owned();
+    data.replace_range(
+        data.find("    Geometry:").unwrap()..data.find("    Model: 5").unwrap(),
+        "",
+    );
+    data.replace_range(
+        data.find("    C: \"OO\",1,2").unwrap()..data.find("    C: \"OO\",5,0").unwrap(),
+        "",
+    );
+    data
+}
+
+#[test]
+fn fbx_motion_only_retargets_centimeters_without_overwriting_limb_length() {
+    let f = Fixture::new();
+    fs::write(&f.file, skeleton_only()).unwrap();
+    let mut model = Model::default();
+    let node = ModelNode {
+        name: "upper_arm.L".into(),
+        parent: None,
+        translation: Vec3::Y,
+        rotation: Quat::from_rotation_z(0.5),
+        scale: Vec3::ONE,
+        mesh_transform: Mat4::IDENTITY,
+        primitives: Vec::new(),
+        skin: None,
+        visible: true,
+        weights: Vec::new(),
+    };
+    model.nodes.push(node.clone());
+    model.skins.push(ModelSkin {
+        joints: vec![0],
+        inverse_bind: vec![Mat4::IDENTITY],
+    });
+    let clips = model.motion_target().load_fbx(&f.file).unwrap();
+    assert_eq!(clips.len(), 1);
+    let mut pose = model.rest_pose();
+    clips[0].apply_transforms(0.5, &mut pose);
+    assert!(
+        pose[0]
+            .translation
+            .abs_diff_eq(Vec3::new(0.5, 1., 0.), 1e-5),
+        "{:?}",
+        pose[0]
+    );
+    assert_eq!(pose[0].rotation, node.rotation);
+    model.nodes[0].name = "head".into();
+    assert!(model.motion_target().load_fbx(&f.file).is_err());
+    model.nodes[0].name = "other:LeftArm".into();
+    model.nodes.push(node);
+    model.skins[0].joints.push(1);
+    assert!(model.motion_target().load_fbx(&f.file).is_err());
+    fs::write(
+        &f.file,
+        include_bytes!("../../../../../ai-tests/assets/panel.fbx"),
+    )
+    .unwrap();
+    assert!(model.motion_target().load_fbx(&f.file).is_err());
+}
+
+#[test]
+fn fbx_motion_rotation_preserves_target_rest_axes_and_includes_multiple_takes() {
+    let f = Fixture::new();
+    let mut data = skeleton_only()
+        .replace("Lcl Translation", "Lcl Rotation")
+        .replace("AnimCurveNode::T", "AnimCurveNode::R");
+    let stack = data
+        [data.find("    AnimationStack:").unwrap()..data.find("    AnimationLayer:").unwrap()]
+        .replace("6,", "10,")
+        .replace("Reach", "Turn");
+    data.insert_str(data.find("    AnimationLayer:").unwrap(), &stack);
+    data = data.replace("C: \"OO\",7,6", "C: \"OO\",7,6\n    C: \"OO\",7,10");
+    fs::write(&f.file, ANIMATED).unwrap();
+    let mut assets = Assets::default();
+    let id = assets.load_model(&f.file).unwrap();
+    let model = assets.model(id);
+    let joint = model.skins[0].joints[0];
+    fs::write(&f.file, data).unwrap();
+    let clips = model.motion_target().load_fbx(&f.file).unwrap();
+    assert_eq!(clips.len(), 2);
+    assert!(clips.iter().any(|c| c.name == "Turn"));
+    let mut pose = model.rest_pose();
+    clips[0].apply_transforms(1., &mut pose);
+    assert!(
+        pose[joint]
+            .rotation
+            .abs_diff_eq(Quat::from_rotation_x(100f32.to_radians()), 1e-5),
+        "{:?}",
+        pose[joint].rotation
+    );
+    assert_eq!(pose[joint].translation, model.nodes[joint].translation);
+}

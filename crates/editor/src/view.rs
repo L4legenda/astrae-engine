@@ -255,6 +255,12 @@ impl View {
         }
     }
 
+    pub(crate) fn focus_on_bounds(&mut self, tab: &Tab, bounds: astrae_assets::model::MeshBounds) {
+        if !self.piloting() {
+            self.focus_flight = Some(FocusFlight::fit(self.free, tab, self.rect, bounds));
+        }
+    }
+
     fn track_camera(&mut self, editor: &mut Editor) {
         if let Some(pilot) = &mut self.pilot
             && let Some((target, mut camera)) = editor.active_scene().and_then(Tab::selected_camera)

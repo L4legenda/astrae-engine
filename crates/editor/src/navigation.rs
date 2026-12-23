@@ -417,11 +417,39 @@ impl FocusFlight {
                 .and_then(|poses| poses.get(&id).map(|(matrix, _)| matrix.w_axis.truncate())),
             _ => None,
         };
+        Self::to(
+            camera,
+            tab,
+            target.unwrap_or(Vec3::ZERO),
+            if target.is_some() { 3. } else { 8. },
+        )
+    }
+
+    /// Fit a posed actor without changing the viewing angle or the scene camera.
+    pub fn fit(
+        camera: CameraView,
+        tab: &Tab,
+        rect: Rect,
+        bounds: astrae_assets::model::MeshBounds,
+    ) -> Self {
+        let (right, up) = camera.basis();
+        let half = (bounds.max - bounds.min) * 0.5;
+        let extent = up.abs().dot(half).max(right.abs().dot(half) / aspect(rect));
+        let depth = if camera.orthographic() {
+            0.
+        } else {
+            camera.back().abs().dot(half)
+        };
+        let distance = depth + 1.2 * extent / (camera.fov.to_radians() * 0.5).tan();
+        Self::to(camera, tab, bounds.min + half, distance.clamp(0.35, 80.))
+    }
+
+    fn to(camera: CameraView, tab: &Tab, target: Vec3, target_distance: f32) -> Self {
         Self {
             start: camera.pivot,
-            target: target.unwrap_or(Vec3::ZERO),
+            target,
             distance: camera.distance,
-            target_distance: if target.is_some() { 3. } else { 8. },
+            target_distance,
             elapsed: 0.,
             tab: tab.id,
             selection: tab.selection.clone(),

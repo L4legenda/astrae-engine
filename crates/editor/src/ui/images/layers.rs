@@ -446,7 +446,8 @@ impl Inspector {
                         layer,
                         revision: doc.revision,
                         read: Task::spawn(Some(ui.ctx()), move || {
-                            mask_import::choose_image()?
+                            crate::ui::file_dialog::OpenFile::Mask
+                                .choose()?
                                 .map(|p| {
                                     mask_import::read_mask(&p, size).map_err(anyhow::Error::msg)
                                 })

@@ -5,7 +5,7 @@ use glam::{Mat3, Mat4, Vec3};
 
 use crate::{
     Assets, Mesh, Vertex,
-    model::{ModelId, ModelMesh, ModelVertex},
+    model::{ModelId, ModelMesh, ModelPose, ModelVertex},
 };
 
 impl Assets {
@@ -54,6 +54,42 @@ impl Assets {
     }
 }
 
+impl ModelPose {
+    /// Same vertex order as the cached static mesh. Material and lit views use
+    /// GPU skinning. Only flat views and precise ray tests need these vertices.
+    pub fn vertices(&self, assets: &Assets) -> Vec<Vertex> {
+        let mut vertices = Vec::new();
+        for (index, node) in assets.model(self.model()).nodes.iter().enumerate() {
+            if !node.visible || node.primitives.is_empty() {
+                continue;
+            }
+            let joints = node.skin.map(|skin| self.palette(skin).as_ref());
+            let rigid = self.world(index) * node.mesh_transform;
+            for part in &node.primitives {
+                let mesh = assets.model_mesh(self.mesh(index, part.mesh));
+                vertices.extend(mesh.vertices.iter().map(|vertex| {
+                    let transform = skin_transform(joints, vertex).unwrap_or(rigid);
+                    transform_vertex(transform, vertex.position.into(), vertex.normal.into())
+                }));
+            }
+        }
+        vertices
+    }
+}
+
+fn transform_vertex(transform: Mat4, position: Vec3, normal: Vec3) -> Vertex {
+    Vertex {
+        position: transform.transform_point3(position).into(),
+        normal: Mat3::from_mat4(transform)
+            .inverse()
+            .transpose()
+            .mul_vec3(normal)
+            .try_normalize()
+            .unwrap_or(Vec3::Y)
+            .into(),
+    }
+}
+
 fn append(
     target: &mut Mesh,
     source: &ModelMesh,
@@ -82,23 +118,14 @@ fn append(
             }
         }
         let transform = skin_transform(joints, vertex).unwrap_or(transform);
-        position = transform.transform_point3(position);
-        normal = Mat3::from_mat4(transform)
-            .inverse()
-            .transpose()
-            .mul_vec3(normal)
-            .try_normalize()
-            .unwrap_or(Vec3::Y);
-        let radius = position.length();
+        let vertex = transform_vertex(transform, position, normal);
+        let radius = Vec3::from(vertex.position).length();
         ensure!(
             radius.is_finite(),
             "model contains invalid transformed positions"
         );
         target.radius = target.radius.max(radius);
-        target.vertices.push(Vertex {
-            position: position.to_array(),
-            normal: normal.to_array(),
-        });
+        target.vertices.push(vertex);
     }
     ensure!(
         source.indices.len().is_multiple_of(3),

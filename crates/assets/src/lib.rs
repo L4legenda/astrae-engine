@@ -31,6 +31,7 @@ pub struct Vertex {
     pub normal: [f32; 3],
 }
 
+#[derive(Clone)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
@@ -123,6 +124,9 @@ impl Assets {
             }
         }
         for model in &mut other.models {
+            if let Some(source) = &mut model.clip_source {
+                source.0 += offsets.model;
+            }
             for node in &mut model.model.nodes {
                 for primitive in &mut node.primitives {
                     primitive.mesh.0 += offsets.model_mesh;

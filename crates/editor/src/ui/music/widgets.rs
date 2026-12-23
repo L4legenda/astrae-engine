@@ -7,10 +7,7 @@ use crate::{
     mcp::inspect,
     theme::{self, EDGE, FOCUS, HOVER, Icon, MUTED, TEXT, WELL},
 };
-use egui::{
-    Color32, FontFamily, FontId, Rect, Response, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
-    pos2, vec2,
-};
+use egui::{Color32, FontFamily, FontId, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 
 pub const SEARCH: &str = "music.search";
 pub const PALETTE: [Color32; 7] = [
@@ -61,37 +58,7 @@ pub fn heading(ui: &Ui, r: Rect, s: &str, sz: f32, c: Color32) {
         .galley(pos2(r.left(), r.center().y - g.size().y * 0.5), g, c);
 }
 
-pub fn focus(ui: &Ui, r: &Response) {
-    if theme::keyboard_focused(ui, r) {
-        ui.painter().rect_stroke(
-            r.rect.shrink(1.),
-            5.,
-            Stroke::new(1.5_f32, FOCUS),
-            StrokeKind::Inside,
-        );
-    }
-}
-
-pub fn hit(ui: &mut Ui, rect: Rect, id: &str, hint: &str, enabled: bool) -> Response {
-    let r = ui.interact(
-        rect,
-        ui.scope_id().with(id),
-        if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        },
-    );
-    r.widget_info(|| WidgetInfo::labeled(Role::Button, enabled && ui.is_enabled(), hint));
-    if enabled {
-        inspect::response(ui, id, "button", &r);
-    }
-    if enabled {
-        r.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        r
-    }
-}
+pub use crate::components::transport::{focus, hit, slider};
 
 pub fn icon_button(ui: &mut Ui, rect: Rect, id: &str, image: Icon, hint: &str) -> bool {
     let r = Button::flat_icon(image, hint)
@@ -197,42 +164,4 @@ pub fn bars(ui: &Ui, rect: Rect, c: Color32, moving: bool) {
             c,
         );
     }
-}
-
-/// A hit area larger than the visible line. Arrow keys give keyboard control
-/// even when only the compressed transport is visible.
-pub fn slider(
-    ui: &mut Ui,
-    rect: Rect,
-    id: &str,
-    hint: &str,
-    value: f32,
-    step: f32,
-) -> (Response, Option<f32>) {
-    let r = ui
-        .interact(rect, ui.scope_id().with(id), Sense::click_and_drag())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    r.widget_info(|| WidgetInfo::slider(ui.is_enabled(), value as f64, hint));
-    inspect::response(ui, id, "slider", &r);
-    let mut next = None;
-    if (r.clicked() || r.dragged() || r.is_pointer_button_down_on())
-        && let Some(p) = r.interact_pointer_pos()
-    {
-        next = Some(((p.x - rect.left()) / rect.width().max(1.)).clamp(0., 1.));
-    }
-    if r.has_focus() {
-        ui.input_mut(|i| {
-            for (key, x) in [
-                (egui::Key::ArrowLeft, value - step),
-                (egui::Key::ArrowRight, value + step),
-                (egui::Key::Home, 0.),
-                (egui::Key::End, 1.),
-            ] {
-                if i.consume_key(egui::Modifiers::NONE, key) {
-                    next = Some(x.clamp(0., 1.));
-                }
-            }
-        });
-    }
-    (r, next)
 }

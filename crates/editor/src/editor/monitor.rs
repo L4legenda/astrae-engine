@@ -1,6 +1,7 @@
 //! Poll only while the drawer is visible. Directory walks, JSON labels and
 //! incremental indexing stay off the UI thread, with one outstanding job.
-use super::{Editor, browser::Description};
+use super::{Editor, browser::Description, images::Task};
+use crate::files::animation::{Removal, Saved};
 use crate::files::{self, Entry, transfer};
 use anyhow::Result;
 use astrae_assets::{files as kinds, registry::Changes};
@@ -48,6 +49,50 @@ fn description(root: &Path, path: &Path) -> Option<Description> {
 }
 
 impl Editor {
+    pub(crate) fn remove_animation(
+        &self,
+        ctx: &egui::Context,
+        edit: Removal,
+    ) -> Task<(Saved, Result<Changes>)> {
+        let root = self.root.clone();
+        let scanner = self.scanner.clone();
+        Task::spawn(Some(ctx), move || {
+            let (saved, _lock) = edit.save(&root)?;
+            let changes = (|| {
+                let path = saved
+                    .removal
+                    .path
+                    .strip_prefix(root.canonicalize()?)?
+                    .to_owned();
+                scanner.lock().unwrap().run(Some(&[path].into()))
+            })();
+            Ok((saved, changes))
+        })
+    }
+
+    pub(crate) fn animation_saved(&mut self, saved: &Saved, changes: Result<Changes>) {
+        if let Ok(path) = saved.removal.path.strip_prefix(&self.root) {
+            self.browser.update_file(path.to_owned(), Some(saved.size));
+            if let Some((stamp, _)) = self.monitor.previous.get_mut(path) {
+                *stamp = (
+                    saved.size,
+                    saved
+                        .removal
+                        .path
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok(),
+                    false,
+                );
+            }
+        }
+        self.status = "Анимация удалена".into();
+        match changes {
+            Ok(changes) => self.apply_external_moves(&changes),
+            Err(err) => self.status = format!("Анимация удалена, обновите каталог · {err:#}"),
+        }
+    }
+
     pub fn poll_browser(&mut self, ctx: &egui::Context) {
         if crate::mcp::inspect::live_input() {
             return;

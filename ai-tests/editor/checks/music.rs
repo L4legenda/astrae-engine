@@ -433,7 +433,7 @@ fn frame(ctx: &Context, shell: &mut Shell, editor: &mut Editor, raw: RawInput) -
             .show_separator_line(false)
             .exact_size(theme::FOOT)
             .show(ui, |ui| {
-                crate::ui::footer::footer(ui, editor, &mut shell.music)
+                crate::ui::footer::footer(ui, editor, shell, &Default::default())
             });
         shell.bottom_drawer(ctx, ui.available_rect_before_wrap(), editor, &view);
     })

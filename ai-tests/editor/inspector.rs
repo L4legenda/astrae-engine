@@ -471,3 +471,95 @@ fn published_material_keeps_drafts_local_and_protects_a_newer_file() {
     assert!(saved.file.is_none());
     assert!(ProjectMaterial::encode(live).is_err());
 }
+
+#[test]
+fn scene_parameters_scrub_undo_and_survive_save() {
+    use astrae_assets::authoring::native;
+    use bevy_scene_format::{Entity, Scene};
+    use serde_json::json;
+    let (project, assets) = crate::checks::project();
+    let mut scene = Scene::new("Parameters");
+    scene.entities.push(Entity::new("object"));
+    scene.settings.insert("effect".into(), json!({"time": 4.5}));
+    scene.settings.insert(
+        "astrae.inspector.v1".into(),
+        json!({
+            "object": {"title":"Parameters","setting":"effect","fields":[
+                {"target":"time","label":"Time","min":0.1,"max":30,"default":4.5,"step":0.1},
+                {"target":"scale_xz","label":"Width","min":0.1,"max":3,"default":1,"step":0.01}
+            ]}
+        }),
+    );
+    let path = assets.join("object.scene");
+    std::fs::write(&path, serde_json::to_vec(&scene).unwrap()).unwrap();
+    let mut editor = Editor::new(project.path(), "player".into()).unwrap();
+    editor.open("object.scene".into()).unwrap();
+    let tab = editor.tab();
+    let id = tab.document.nodes[0].id;
+    tab.selection.replace(Some(Target::Node(id)));
+    let ctx = Context::default();
+    crate::theme::style(&ctx);
+    let frame = |tab: &mut Tab, events| {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 240.))),
+                events,
+                ..Default::default()
+            },
+            |ui| edit_properties(ui, tab, "parameters", &[]),
+        )
+    };
+    let scrub = |tab: &mut Tab, label: &str| {
+        let out = frame(tab, vec![]);
+        let at = out
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(egui::pos2(200., t.pos.y + t.galley.rect.center().y))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        frame(tab, vec![Event::PointerMoved(at)]);
+        frame(tab, vec![button(at, true)]);
+        let end = at + vec2(20., 0.);
+        frame(tab, vec![Event::PointerMoved(at + vec2(10., 0.))]);
+        frame(tab, vec![Event::PointerMoved(end)]);
+        frame(tab, vec![button(end, false)]);
+    };
+    assert!(!tab.dirty());
+    scrub(tab, "Time");
+    assert!(tab.dirty());
+    tab.undo();
+    assert!(!tab.dirty());
+    tab.redo();
+    assert!(tab.dirty());
+    scrub(tab, "Width");
+    let expected = transform::scale(&tab.document.nodes[0]);
+    assert!(expected.x > 1. && expected.z == expected.x && expected.y == 1.);
+    let duration = tab
+        .document
+        .native
+        .as_ref()
+        .unwrap()
+        .setting("effect")
+        .unwrap()["time"]
+        .as_f64()
+        .unwrap();
+    assert!(duration > 4.5);
+    editor.save(editor.active, "object.scene".into()).unwrap();
+    assert!(!editor.tab().dirty());
+    let reopened = native::open(&path, &assets).unwrap();
+    assert_eq!(transform::scale(&reopened.nodes[0]), expected);
+    assert_eq!(
+        reopened.native.unwrap().setting("effect").unwrap()["time"],
+        duration
+    );
+}

@@ -18,6 +18,7 @@ use glam::Vec3;
 
 pub(super) mod controls;
 mod material;
+mod parameters;
 use controls::{
     choice, color, dropdown, image_field, note, number, overview, section, string, toggle, vector,
 };
@@ -189,14 +190,21 @@ pub(super) fn show_properties(
                 };
                 let mut node = tab.document.nodes[index].clone();
                 let supports = has_materials(tab);
+                let mut edits = Vec::new();
                 if !material_page || !supports || !query.is_empty() {
+                    found |= parameters::show(ui, &tab.document, &mut node, query, &mut edits);
                     found |= node_properties(ui, &tab.document, &mut node, query);
                 }
                 if supports && (material_page || !query.is_empty()) {
                     found |= material::show(ui, &tab.document, &mut node, assets, sources, query);
                 }
-                if node != tab.document.nodes[index] {
+                if node != tab.document.nodes[index] || !edits.is_empty() {
                     let before = tab.document.clone();
+                    if let Some(source) = &mut tab.document.native {
+                        for (group, key, value) in edits {
+                            source.set_number(&group, &key, value);
+                        }
+                    }
                     let parent_changed = node.parent != before.nodes[index].parent;
                     material::update_links(&mut tab.document, index, &mut node);
                     tab.document.nodes[index] = node;
@@ -266,7 +274,7 @@ fn node_properties(ui: &mut Ui, document: &Document, node: &mut Node, query: &st
                 if document.is_character_scene() {
                     note(
                         ui,
-                        "F5 — анимации, скелет и примерка. Сохраните сцену для игры.",
+                        "Клипы — во вкладке «Анимации» внизу. F5 — скелет и примерка. Сохраните сцену для игры.",
                     );
                 }
             },

@@ -1,5 +1,7 @@
 use std::{fs, path::PathBuf};
 
+#[path = "fixtures/animated.rs"]
+pub(crate) mod animated;
 #[path = "checks/browser.rs"]
 mod browser;
 #[path = "checks/deletion.rs"]

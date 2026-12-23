@@ -5,6 +5,41 @@ use astrae_assets::{
     lighting::{LightKind, SceneLight, imported_exposure, imported_intensity},
 };
 
+#[path = "assets/animated.rs"]
+mod animated;
+
+#[test]
+fn animation_morphs_match_the_editor_pose_and_return_to_rest() {
+    use astrae_assets::model::ModelPose;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("actor.glb");
+    std::fs::write(&file, animated::animated_glb()).unwrap();
+    let mut assets = Assets::default();
+    let mut prop = prop::ModelProp::spawn(&mut assets, &file, Mat4::IDENTITY, None).unwrap();
+    assert!(prop.set_animation(&assets, "morph", false));
+    let mut pose = ModelPose::new(&assets, prop.model);
+    let source = assets.model(prop.model).nodes[0].primitives[0].mesh;
+    let mesh = prop.parts()[0].mesh;
+    let initial = assets.model_mesh(mesh).vertices.as_ptr();
+    for step in 1..=4 {
+        prop.advance(0.25, &mut assets);
+        pose.sample(&mut assets, 1, step as f32 / 4.);
+        let runtime = assets.model_mesh(mesh);
+        let editor = assets.model_mesh(pose.mesh(0, source));
+        assert_eq!(runtime.vertices.as_ptr(), initial);
+        assert_eq!(runtime.vertices[0].position, editor.vertices[0].position);
+        assert_eq!(runtime.radius, editor.radius);
+    }
+    let version = assets.model_mesh_version(mesh);
+    prop.advance(0., &mut assets);
+    assert_eq!(assets.model_mesh_version(mesh), version);
+    assert!(prop.set_animation(&assets, "test", false));
+    prop.advance(0., &mut assets);
+    assert_eq!(assets.model_mesh(mesh).vertices[0].position[1], 0.);
+    assert_eq!(assets.model_mesh(source).vertices[0].position[1], 0.);
+}
+
 #[test]
 fn editor_components_and_parent_visibility_reach_both_level_formats() {
     let dir = tempfile::tempdir().unwrap();

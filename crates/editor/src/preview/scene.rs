@@ -1,3 +1,5 @@
+pub(super) mod animation;
+
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -44,6 +46,8 @@ pub struct PreviewScene {
     pub(super) materials_main: SceneMaterials,
     pub(super) materials_camera: SceneMaterials,
     pub(crate) revision: u64,
+    pub(super) static_revision: u64,
+    animations: animation::Animations,
     materials: HashMap<[u32; 3], MaterialId>,
     authored: HashMap<u64, MaterialId>,
     material_paths: HashSet<PathBuf>,
@@ -99,6 +103,8 @@ impl Default for PreviewScene {
             bounds: HashMap::new(),
             legacy_lighting: None,
             revision: 0,
+            static_revision: 0,
+            animations: animation::Animations::default(),
         }
     }
 }
@@ -158,6 +164,7 @@ impl PreviewScene {
             return Ok(());
         }
         self.rebuild(&tab.document, root, reload)?;
+        self.animations.restore_imports(tab.id);
         self.last_tab = Some(key);
         Ok(())
     }
@@ -204,6 +211,7 @@ impl PreviewScene {
             self.bounds.clear();
             self.resolved_models.clear();
         }
+        self.animations.reset(reload);
         self.nodes.clear();
         self.cameras.clear();
         self.node_meshes.clear();
@@ -337,12 +345,15 @@ impl PreviewScene {
                     .max(model.y_axis.truncate().length())
                     .max(model.z_axis.truncate().length());
             self.node_meshes.insert(node.id, mesh);
-            self.nodes.push(RenderNode {
+            let render_node = RenderNode {
                 id: node.id,
                 reference: astrae_assets::files::is_image_reference(path),
                 model,
                 mesh,
-            });
+            };
+            self.animations
+                .register(&self.assets, &render_node, self.nodes.len(), &node.name);
+            self.nodes.push(render_node);
             let mut object = RenderObject::new(mesh, material, model, radius);
             object.casts_shadows = !astrae_assets::files::is_image_reference(path);
             self.frame.objects.push(object);
@@ -357,7 +368,6 @@ impl PreviewScene {
             &self.lighting,
             self.legacy_lighting.is_some(),
         );
-        self.materials_camera.share_geometry(&self.materials_main);
         self.error = (!errors.is_empty()).then(|| errors.join("\n"));
         self.poses = poses;
         self.children = selection_outline::children(&doc.nodes);
@@ -367,6 +377,7 @@ impl PreviewScene {
             self.last_environment = Some(doc.environment.clone());
         }
         self.revision += 1;
+        self.static_revision = self.revision;
         Ok(())
     }
 
@@ -463,13 +474,13 @@ impl PreviewScene {
             let inverse = node.model.inverse();
             let start = inverse.transform_point3(origin);
             let dir = inverse.transform_vector3(ray);
-            if !ray_bounds(start, dir, self.bounds[&node.mesh], best) {
+            if !ray_bounds(start, dir, self.node_bounds(node.id, node.mesh), best) {
                 continue;
             }
             let mesh = self.assets.mesh(node.mesh);
+            let vertices = self.node_vertices(node);
             for triangle in mesh.indices.chunks_exact(3) {
-                let position =
-                    |index: u32| Vec3::from_array(mesh.vertices[index as usize].position);
+                let position = |index: u32| Vec3::from_array(vertices[index as usize].position);
                 let a = position(triangle[0]);
                 let ab = position(triangle[1]) - a;
                 let ac = position(triangle[2]) - a;
@@ -505,7 +516,7 @@ impl PreviewScene {
         let mesh_bounds = |id| {
             self.node_meshes
                 .get(&id)
-                .and_then(|mesh| self.bounds.get(mesh).copied())
+                .map(|&mesh| self.node_bounds(id, mesh))
         };
         if let Some(poses) = self.poses_for(tab) {
             selection_outline::paint(
@@ -535,8 +546,12 @@ impl PreviewScene {
         self.nodes
             .iter()
             .filter(|node| {
-                projected_bounds(matrix * node.model, viewport, self.bounds[&node.mesh])
-                    .is_some_and(|bounds| bounds.intersects(selection))
+                projected_bounds(
+                    matrix * node.model,
+                    viewport,
+                    self.node_bounds(node.id, node.mesh),
+                )
+                .is_some_and(|bounds| bounds.intersects(selection))
             })
             .map(|node| Target::Node(node.id))
             .collect()

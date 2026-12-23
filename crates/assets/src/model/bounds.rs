@@ -53,6 +53,20 @@ impl StoredMesh {
         }
     }
 
+    pub(super) fn edit_vertices(&mut self, edit: impl FnOnce(&mut [ModelVertex])) {
+        edit(&mut self.mesh.vertices);
+        let mut radius_squared = 0.0_f32;
+        self.rest = MeshBounds::EMPTY;
+        for vertex in &self.mesh.vertices {
+            let point = Vec3::from(vertex.position);
+            self.rest.include(point);
+            radius_squared = radius_squared.max(point.length_squared());
+        }
+        self.mesh.radius = radius_squared.sqrt();
+        self.joints.take();
+        self.version = self.version.wrapping_add(1);
+    }
+
     fn joint_bounds(&self) -> Option<Vec<(usize, MeshBounds)>> {
         // A normalised blend of transformed positions lies in their convex hull.
         // Include a vertex in every influencing joint, even for small weights.
@@ -96,17 +110,7 @@ impl Assets {
         let Some(slot) = self.model_meshes.get_mut(id.0) else {
             return false;
         };
-        edit(&mut slot.mesh.vertices);
-        let mut radius_squared = 0.0_f32;
-        slot.rest = MeshBounds::EMPTY;
-        for vertex in &slot.mesh.vertices {
-            let point = Vec3::from(vertex.position);
-            slot.rest.include(point);
-            radius_squared = radius_squared.max(point.length_squared());
-        }
-        slot.mesh.radius = radius_squared.sqrt();
-        slot.joints.take();
-        slot.version = slot.version.wrapping_add(1);
+        slot.edit_vertices(edit);
         self.pbr_revision = self.pbr_revision.wrapping_add(1);
         true
     }

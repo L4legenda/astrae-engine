@@ -436,7 +436,13 @@ impl View {
             EditorShading::Solid => "Сплошной",
             EditorShading::Material => "Предпросмотр материалов",
         };
-        let label = format!("{projection} · {shading}");
+        // Keep the centre of a compact viewport clear for the character.
+        // The selected shading mode is also indicated by the toolbar.
+        let label = if outer.width() < 650. {
+            projection.to_owned()
+        } else {
+            format!("{projection} · {shading}")
+        };
         let galley = painter.layout_no_wrap(label, egui::FontId::proportional(12.), theme::TEXT);
         let rect = Rect::from_min_size(
             outer.left_top() + egui::vec2(12., 12.),

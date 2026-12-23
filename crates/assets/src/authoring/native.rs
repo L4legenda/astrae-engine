@@ -56,6 +56,45 @@ pub struct Source {
     light: DirectionalLight,
 }
 
+const INSPECTOR: &str = "astrae.inspector.v1";
+
+impl Source {
+    /// Optional per-entity inspector descriptions keyed by authored scene ID.
+    pub fn inspector(&self, node: u64) -> Option<&serde_json::Value> {
+        self.scene
+            .settings
+            .get(INSPECTOR)?
+            .get(self.ids.get(&node)?.as_str())
+    }
+
+    pub fn setting(&self, name: &str) -> Option<&serde_json::Value> {
+        self.scene.settings.get(name)
+    }
+
+    pub fn set_number(&mut self, group: &str, field: &str, value: f32) {
+        if value.is_finite() && self.setting(group).is_some_and(|v| v[field].is_number()) {
+            Arc::make_mut(&mut self.scene)
+                .settings
+                .get_mut(group)
+                .unwrap()[field] = serde_json::json!(value);
+        }
+    }
+
+    /// Ignore metadata rewritten by saving, but track settings exposed for editing.
+    pub fn same_inspector_settings(&self, other: &Self) -> bool {
+        self.same_revision(other)
+            || self
+                .setting(INSPECTOR)
+                .and_then(|v| v.as_object())
+                .is_none_or(|panels| {
+                    panels
+                        .values()
+                        .filter_map(|p| p["setting"].as_str())
+                        .all(|name| self.setting(name) == other.setting(name))
+                })
+    }
+}
+
 pub fn is_source(path: &Path) -> bool {
     super::SceneFormat::of_path(path) == super::SceneFormat::Source
 }

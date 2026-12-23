@@ -36,7 +36,7 @@ cargo astrae test --locked --workspace -- --include-ignored --test-threads=2
 равным пути к её корню с `project.astraengine` и [описанием примеров](../docs/architecture.md#проверка-на-внешних-ресурсах) в `tests/editor.json`. Затем запустите
 `cargo astrae test --locked -p astrae-editor external_project -- --include-ignored --test-threads=2`.
 Без переменной используются автономные примеры из `editor/checks/external_project.rs`.
-Маленькая текстовая модель `assets/panel.fbx` проверяет импорт в `astrae-assets`.
+Маленькая текстовая модель [panel.fbx](assets/panel.fbx) проверяет статический импорт в `astrae-assets`. [animated.fbx](assets/animated.fbx) проверяет скелет, веса, смещение начала клипа и перенос движения на выбранный экземпляр. В тестах из этой модели также создаётся отдельный FBX без геометрии. Запуск без внешних ресурсов и GPU — `cargo astrae test --workspace --locked -- fbx_`.
 
 Для проверки только диалогов запустите `cargo astrae test --locked -p astrae-editor narrative -- --include-ignored --test-threads=1` с теми же переменными окружения. В `editor/checks/narrative_ui.rs` проверяются взаимодействия мышью и клавиатурой. При заданном `ASTRAE_DIALOGUE_PREVIEW_DIR` проверка на GPU сохраняет кадры `dialogue-*.png`. Кадр `dialogue-compare.png` показывает граф «Сигнал из туманности» из теста Bevy Editor без системной шапки и нижней панели. Кадры `trace`, `wire`, `lift`, `dissolve` и `restore` помогают сверять подсветку связей и анимацию.
 

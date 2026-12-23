@@ -8,7 +8,7 @@ use anyhow::Result;
 use astrae_assets::{
     Assets, MaterialId, MeshId, SceneLighting,
     lighting::{LightKind, Lighting, WorldLight},
-    model::{ModelMesh, ModelMeshId, ModelVertex, PbrMaterial, PbrMaterialId},
+    model::{ModelMesh, ModelMeshId, ModelPose, ModelVertex, PbrMaterial, PbrMaterialId},
 };
 use glam::{Mat4, Vec3, Vec4};
 
@@ -46,6 +46,16 @@ impl PreparedGeometry {
     }
 }
 
+/// Draws for one imported primitive, including all material override layers.
+/// Retaining the rest state lets a preview release just one instance.
+struct AnimatedPart {
+    draws: std::ops::Range<usize>,
+    node: usize,
+    mesh: ModelMeshId,
+    transform: Mat4,
+    palette: Option<Arc<[Mat4]>>,
+}
+
 /// An optional PBR pass for scenes containing imported materials. Simple
 /// scenes stay on the existing static renderer, including its instancing.
 #[derive(Default)]
@@ -57,7 +67,8 @@ pub struct SceneMaterials {
     environment_error: Option<String>,
     background_requested: bool,
     meshes: HashMap<MeshId, ModelMeshId>,
-    reversed_meshes: HashMap<ModelMeshId, ModelMeshId>,
+    reversed_meshes: HashMap<ModelMeshId, (u64, ModelMeshId)>,
+    animated_parts: HashMap<usize, Vec<AnimatedPart>>,
     materials: HashMap<MaterialId, PbrMaterialId>,
     geometry: Arc<PreparedGeometry>,
     animated_since: Option<std::time::Instant>,
@@ -81,6 +92,7 @@ impl SceneMaterials {
                     || assets.prepared_materials(object.key().material).is_some()
             })
         {
+            self.animated_parts.clear();
             self.geometry = Arc::default();
             self.animated_since = None;
             return;
@@ -92,18 +104,33 @@ impl SceneMaterials {
     pub fn prepare_all(&mut self, assets: &mut Assets, frame: &Frame) {
         self.revision = self.revision.wrapping_add(1);
         let mut geometry = PreparedGeometry::default();
-        for object in &frame.objects {
+        self.animated_parts.clear();
+        for (instance, object) in frame.objects.iter().enumerate() {
             let key = object.key();
+            let imported = assets.scene_model(key.mesh);
+            let surface = imported.or_else(|| assets.surface_model(key.mesh));
+            let animated = surface.filter(|&id| {
+                let model = assets.model(assets.animation_source(id));
+                !model.animations.is_empty() || !model.skins.is_empty()
+            });
+            // Models without authored materials can still have bones and clips.
+            // Keep their per-node colour when expanding them into draw calls.
+            let tint = (animated.is_some()
+                && imported.is_none()
+                && assets.prepared_materials(key.material).is_none())
+            .then(|| self.flat_material(assets, key.material));
             let overrides = assets.prepared_materials(key.material);
             let model_id = if overrides.is_some() {
-                assets.surface_model(key.mesh)
+                surface
             } else {
-                assets.scene_model(key.mesh)
+                imported.or(animated)
             };
             if let Some(id) = model_id {
                 let mut surface = 0;
                 let model = assets.model(id);
                 let world = model.world_matrices(&model.rest_pose());
+                // Body, clothes and accessories can all use the same skin.
+                let mut palettes: Vec<Option<Arc<[Mat4]>>> = vec![None; model.skins.len()];
                 for (index, (node, matrix)) in model.nodes.iter().zip(&world).enumerate() {
                     if assets.hidden_garment(id, index) {
                         surface += node.primitives.len();
@@ -111,19 +138,25 @@ impl SceneMaterials {
                     if !node.visible || node.primitives.is_empty() {
                         continue;
                     }
-                    let joints = node
-                        .skin
-                        .map(|skin| Arc::from(model.joint_matrices(skin, &world)));
+                    let joints = node.skin.map(|skin| {
+                        Arc::clone(
+                            palettes[skin]
+                                .get_or_insert_with(|| model.joint_matrices(skin, &world).into()),
+                        )
+                    });
                     let transform = if joints.is_some() {
                         object.model
                     } else {
                         object.model * *matrix * node.mesh_transform
                     };
                     for part in &node.primitives {
+                        let start = geometry.objects.len();
                         let materials = overrides
                             .map(|slots| slots.surface(surface))
                             .filter(|ids| !ids.is_empty())
-                            .unwrap_or(std::slice::from_ref(&part.material));
+                            .unwrap_or(std::slice::from_ref(
+                                tint.as_ref().unwrap_or(&part.material),
+                            ));
                         for &id in materials {
                             let mut primitive = PbrObject::new(part.mesh, id, transform);
                             primitive.casts_shadows = object.casts_shadows
@@ -138,6 +171,18 @@ impl SceneMaterials {
                                 primitive.casts_shadows = false;
                             }
                             geometry.push(primitive, joints.clone());
+                        }
+                        if animated.is_some() {
+                            self.animated_parts
+                                .entry(instance)
+                                .or_default()
+                                .push(AnimatedPart {
+                                    draws: start..geometry.objects.len(),
+                                    node: index,
+                                    mesh: part.mesh,
+                                    transform,
+                                    palette: joints.clone(),
+                                });
                         }
                         surface += 1;
                     }
@@ -164,13 +209,7 @@ impl SceneMaterials {
                         default_weights: Vec::new(),
                     })
                 });
-                let material = *self.materials.entry(key.material).or_insert_with(|| {
-                    let [r, g, b] = assets.material(key.material).base_color;
-                    assets.add_pbr_material(PbrMaterial {
-                        base_color: [r, g, b, 1.],
-                        ..Default::default()
-                    })
-                });
+                let material = self.flat_material(assets, key.material);
                 let mut primitive = PbrObject::new(mesh, material, object.model);
                 primitive.casts_shadows = object.casts_shadows;
                 geometry.push(primitive, None);
@@ -179,17 +218,7 @@ impl SceneMaterials {
         // Reversed winding keeps mirrored single-sided instances visible.
         for object in &mut geometry.objects {
             if object.transform.determinant() < 0. {
-                object.mesh = *self.reversed_meshes.entry(object.mesh).or_insert_with(|| {
-                    let mut mesh = assets.model_mesh(object.mesh).clone();
-                    for triangle in mesh.indices.chunks_exact_mut(3) {
-                        triangle.swap(1, 2);
-                    }
-                    let reversed = assets.add_model_mesh(mesh);
-                    if let Some(uvs) = assets.secondary_uvs(object.mesh) {
-                        assets.set_secondary_uvs(reversed, uvs.to_vec());
-                    }
-                    reversed
-                });
+                object.mesh = reversed_mesh(&mut self.reversed_meshes, assets, object.mesh);
             }
         }
         if geometry.objects.iter().any(|object| {
@@ -203,6 +232,58 @@ impl SceneMaterials {
             self.animated_since = None;
         }
         self.geometry = Arc::new(geometry);
+    }
+
+    fn flat_material(&mut self, assets: &mut Assets, material: MaterialId) -> PbrMaterialId {
+        *self.materials.entry(material).or_insert_with(|| {
+            let [r, g, b] = assets.material(material).base_color;
+            assets.add_pbr_material(PbrMaterial {
+                base_color: [r, g, b, 1.],
+                ..Default::default()
+            })
+        })
+    }
+
+    /// Update just this object's transforms and joint palettes. The frame and
+    /// all other instances, including copies of the same rig, stay at rest.
+    pub fn set_model_pose(
+        &mut self,
+        assets: &mut Assets,
+        frame: &Frame,
+        instance: usize,
+        pose: Option<&ModelPose>,
+    ) {
+        let Some(parts) = self.animated_parts.get(&instance) else {
+            return;
+        };
+        let object = &frame.objects[instance];
+        let geometry = Arc::make_mut(&mut self.geometry);
+        for part in parts {
+            let (mut mesh, transform, palette) = if let Some(pose) = pose {
+                let node = &assets.model(pose.model()).nodes[part.node];
+                let transform = if node.skin.is_some() {
+                    object.model
+                } else {
+                    object.model * pose.world(part.node) * node.mesh_transform
+                };
+                (
+                    pose.mesh(part.node, part.mesh),
+                    transform,
+                    node.skin.map(|skin| pose.palette(skin)),
+                )
+            } else {
+                (part.mesh, part.transform, part.palette.as_ref())
+            };
+            if transform.determinant() < 0. {
+                mesh = reversed_mesh(&mut self.reversed_meshes, assets, mesh);
+            }
+            for i in part.draws.clone() {
+                geometry.objects[i].transform = transform;
+                geometry.objects[i].mesh = mesh;
+                geometry.palettes[i] = palette.cloned();
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Reuse CPU scene geometry while keeping an independent set of GPU targets and uniforms.
@@ -382,6 +463,35 @@ impl SceneMaterials {
             reflected.as_ref(),
         )
     }
+}
+
+fn reversed_mesh(
+    cache: &mut HashMap<ModelMeshId, (u64, ModelMeshId)>,
+    assets: &mut Assets,
+    source: ModelMeshId,
+) -> ModelMeshId {
+    let version = assets.model_mesh_version(source);
+    if let Some(&(cached, id)) = cache.get(&source)
+        && cached == version
+    {
+        return id;
+    }
+    let mut mesh = assets.model_mesh(source).clone();
+    for triangle in mesh.indices.chunks_exact_mut(3) {
+        triangle.swap(1, 2);
+    }
+    let id = if let Some(&(_, id)) = cache.get(&source) {
+        assets.replace_model_mesh(id, mesh);
+        id
+    } else {
+        let id = assets.add_model_mesh(mesh);
+        if let Some(uvs) = assets.secondary_uvs(source) {
+            assets.set_secondary_uvs(id, uvs.to_vec());
+        }
+        id
+    };
+    cache.insert(source, (version, id));
+    id
 }
 
 fn reflected_frame(main: PbrFrame<'_>, plane: Vec4) -> Option<PbrFrame<'_>> {

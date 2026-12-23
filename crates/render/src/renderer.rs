@@ -215,7 +215,11 @@ impl Renderer {
                     .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("Mesh vertices"),
                         contents: bytemuck::cast_slice(&mesh.vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
+                        usage: if self.editor.is_some() {
+                            wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST
+                        } else {
+                            wgpu::BufferUsages::VERTEX
+                        },
                     });
                 let indices = gpu
                     .device
@@ -242,6 +246,21 @@ impl Renderer {
                 uniform_group(&gpu.device, &self.material_layout, &color)
             });
         }
+    }
+
+    /// Stream only the posed instance. Indices, wire edges and the rest of the
+    /// scene are immutable between samples.
+    pub fn write_editor_vertices(
+        &mut self,
+        gpu: &Gpu,
+        assets: &Assets,
+        object: &RenderObject,
+        vertices: &[Vertex],
+    ) {
+        self.upload(gpu, assets, std::slice::from_ref(object));
+        let buffer = &self.meshes[&object.key().mesh].vertices;
+        gpu.queue
+            .write_buffer(buffer, 0, bytemuck::cast_slice(vertices));
     }
 
     pub fn prepare(

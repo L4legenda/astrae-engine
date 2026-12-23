@@ -6,11 +6,7 @@ use astrae_paint::{
     geom::{Rect, Size},
     raster::Surface,
 };
-use std::{
-    io,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::path::Path;
 
 pub(super) fn can_add(doc: &PhotoDocument, id: LayerId) -> bool {
     doc.document
@@ -70,46 +66,4 @@ pub(super) fn read_mask(path: &Path, size: Size) -> Result<Surface, String> {
     let mut surface = Surface::new(color::PixelFormat::GRAY8);
     surface.write_interleaved(Rect::from_size(size), fitted.as_raw());
     Ok(surface)
-}
-
-pub(super) fn choose_image() -> io::Result<Option<PathBuf>> {
-    #[cfg(target_os = "windows")]
-    let output = {
-        use std::os::windows::process::CommandExt;
-        Command::new("powershell.exe").creation_flags(0x0800_0000)
-            .args(["-NoProfile", "-STA", "-Command", concat!(
-                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
-                "Add-Type -AssemblyName System.Windows.Forms; ",
-                "$dialog = New-Object System.Windows.Forms.OpenFileDialog; ",
-                "$dialog.Title = 'Astrae Editor — маска'; ",
-                "$dialog.Filter = 'Images|*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tga;*.gif;*.ico|All files|*.*'; ",
-                "if ($dialog.ShowDialog() -eq 'OK') { [Console]::Write($dialog.FileName) }; $dialog.Dispose()"
-            )]).output()?
-    };
-    #[cfg(target_os = "macos")]
-    let output = Command::new("/usr/bin/osascript").args(["-e",
-        "try\nreturn POSIX path of (choose file with prompt \"Выберите изображение маски\")\non error number -128\nreturn \"\"\nend try"
-    ]).output()?;
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let output = match Command::new("zenity")
-        .args(["--file-selection", "--title=Изображение маски"])
-        .output()
-    {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Command::new("kdialog")
-            .args(["--getopenfilename", "."])
-            .output()?,
-        result => result?,
-    };
-    if !output.status.success() {
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        if output.status.code() == Some(1) {
-            return Ok(None);
-        }
-        return Err(io::Error::other(
-            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        ));
-    }
-    let value = String::from_utf8(output.stdout).map_err(io::Error::other)?;
-    let path = value.trim_end_matches(['\r', '\n']);
-    Ok((!path.is_empty()).then(|| PathBuf::from(path)))
 }

@@ -212,7 +212,9 @@ impl Tab {
                     || current.environment != saved.environment
                     || current.nodes != saved.nodes
                     || match (&current.native, &saved.native) {
-                        (Some(a), Some(b)) => !a.same_instance_overrides(b),
+                        (Some(a), Some(b)) => {
+                            !a.same_instance_overrides(b) || !a.same_inspector_settings(b)
+                        }
                         (Some(source), None) | (None, Some(source)) => source.has_instances(),
                         (None, None) => false,
                     }

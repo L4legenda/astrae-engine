@@ -10,6 +10,7 @@ use astrae_assets::{
 };
 use bevy_scene_format::Revision;
 
+pub mod animation;
 pub mod images;
 pub mod material;
 pub mod model;

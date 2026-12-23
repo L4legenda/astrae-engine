@@ -1,9 +1,11 @@
+mod animations;
 #[cfg(test)]
 #[path = "../../../ai-tests/editor/browser_ui.rs"]
 mod browser_tests;
 mod creation;
 mod dialogs;
 mod empty;
+mod file_dialog;
 mod footer;
 mod image_viewer;
 mod images;
@@ -50,6 +52,7 @@ pub struct Shell {
     drawer: Drawer,
     images: images::Studio,
     music: music::Music,
+    animations: animations::Animations,
     showing_music: bool,
     sidebar: Sidebar,
     model_view: View,
@@ -68,6 +71,7 @@ impl Default for Shell {
             drawer: Drawer::default(),
             images: Default::default(),
             music: music::Music::default(),
+            animations: animations::Animations::default(),
             showing_music: false,
             sidebar: Sidebar::default(),
             model_view: View::model_view(),
@@ -126,9 +130,13 @@ impl Shell {
             .id();
         self.music.tick(&ctx, editor);
         let music_was_open = self.music.open;
+        let animations_were_open = self.animations.open;
         if editor.dialog.is_none()
             && !self.sidebar.dragging_node()
             && !self.images.modal(editor)
+            && !self
+                .animations
+                .shortcut(&ctx, editor, &mut self.music, preview.scene)
             && !self.music.keys(&ctx, editor)
         {
             shortcuts(&ctx, editor, view, keys);
@@ -178,9 +186,20 @@ impl Shell {
             .frame(Frame::NONE)
             .show_separator_line(false)
             .exact_size(FOOT)
-            .show(ui, |ui| footer(ui, editor, &mut self.music));
+            .show(ui, |ui| footer(ui, editor, self, preview.scene));
+        if self.music.open || editor.browser.visible {
+            self.animations.open = false;
+        } else if self.animations.open {
+            self.drawer_progress = 0.;
+        }
+        let allow_keys = editor.dialog.is_none()
+            && !view.gesture_active()
+            && !self.model_view.gesture_active()
+            && !view.piloting()
+            && !self.sidebar.dragging_node();
+        let focus = self.animations.show(ui, editor, preview.scene, allow_keys);
         let drawer_rect = self.bottom_drawer(&ctx, ui.available_rect_before_wrap(), editor, view);
-        if !music_was_open && self.music.open {
+        if (!music_was_open && self.music.open) || (!animations_were_open && self.animations.open) {
             view.cancel_gesture(editor);
             self.model_view.cancel_gesture(editor);
         }
@@ -221,6 +240,11 @@ impl Shell {
             .filter(|tab| tab.is_model)
             .and_then(|tab| tab.path.clone());
         self.viewing_model = viewing_model;
+        if let Some(bounds) = focus
+            && let Some(tab) = editor.active_tab()
+        {
+            self.render_view(editor, view).focus_on_bounds(tab, bounds);
+        }
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show(ui, |ui| {
@@ -256,6 +280,19 @@ impl Shell {
             editor.dragged_model = None;
         }
         dialogs::show(&ctx, editor, view);
+    }
+
+    pub(crate) fn poll_animations(
+        &mut self,
+        editor: &mut Editor,
+        scene: &mut crate::preview::PreviewScene,
+    ) {
+        scene.prune_animations(&editor.tabs);
+        self.animations.poll(editor, scene);
+    }
+
+    pub(crate) fn animation_sample(&self) -> Option<crate::preview::AnimationSample> {
+        self.animations.sample()
     }
 
     pub fn render_view<'a>(

@@ -197,6 +197,7 @@ impl Display {
             |s| &mut s.scene_sync,
             || self.sync_preview(editor),
         )?;
+        shell.poll_animations(editor, &mut self.scene);
         if editor
             .dragged_model
             .as_ref()
@@ -306,6 +307,7 @@ impl Display {
             output.drop_without_applying_deltas();
             return Ok(());
         }
+        let animation = shell.animation_sample();
         let view = shell.render_view(editor, view);
         let render_scene = editor.active_tab().is_some_and(|tab| !tab.is_image());
         if render_scene {
@@ -318,7 +320,11 @@ impl Display {
             if let Err(error) = measure(
                 &mut sample,
                 |s| &mut s.scene_sync,
-                || self.sync_preview(editor),
+                || {
+                    self.sync_preview(editor)?;
+                    self.scene.set_animation(animation, view.shading);
+                    Ok(())
+                },
             ) {
                 output.drop_without_applying_deltas();
                 return Err(error);

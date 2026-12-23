@@ -13,6 +13,7 @@ use crate::{
 };
 
 pub use scene::PreviewScene;
+pub(crate) use scene::animation::{AnimationSample, AnimationTarget, Rig};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
@@ -116,13 +117,14 @@ impl Preview {
             },
         };
         if self.last_viewport != Some(frame) || scene.materials_main.material_time().is_some() {
+            scene.upload_pose(gpu, &mut self.viewport.renderer);
             self.viewport.encode(
                 gpu,
                 encoder,
                 &scene.assets,
                 &scene.frame,
                 &scene.lighting,
-                scene.revision,
+                scene.static_revision,
                 &mut scene.materials_main,
                 scene.legacy_lighting.as_ref(),
                 &self.viewport.target.clone(),
@@ -179,9 +181,13 @@ impl Preview {
         let Some(image) = self.camera_image.as_mut() else {
             return Ok(());
         };
+        scene.materials_camera.share_geometry(&scene.materials_main);
         let state = (camera, light, scene.revision);
         if image.last == Some(state) && scene.materials_camera.material_time().is_none() {
             return Ok(());
+        }
+        if !scene.materials_camera.active() {
+            scene.upload_pose(gpu, &mut image.target.renderer);
         }
         image.target.encode(
             gpu,
@@ -189,7 +195,7 @@ impl Preview {
             &scene.assets,
             &scene.frame,
             &scene.lighting,
-            scene.revision,
+            scene.static_revision,
             &mut scene.materials_camera,
             scene.legacy_lighting.as_ref(),
             &image.target.target.clone(),

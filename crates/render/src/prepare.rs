@@ -22,6 +22,7 @@ pub(crate) struct DrawKey {
     pub mesh: MeshId,
 }
 
+#[derive(Clone, Copy)]
 pub struct RenderObject {
     key: DrawKey,
     pub(crate) model: Mat4,
@@ -37,6 +38,14 @@ impl RenderObject {
             radius: world_radius,
             casts_shadows: true,
         }
+    }
+
+    /// Substitute an instance-local vertex stream that can move beyond the
+    /// static mesh's bounds. Other copies of the mesh retain normal batching.
+    pub fn with_dynamic_mesh(mut self, mesh: MeshId) -> Self {
+        self.key.mesh = mesh;
+        self.radius = f32::MAX / 2.;
+        self
     }
 
     pub(crate) fn key(&self) -> DrawKey {

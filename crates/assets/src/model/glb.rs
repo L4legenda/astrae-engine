@@ -330,7 +330,7 @@ impl Assets {
                             .chunks(target_count)
                             .map(|chunk| chunk.to_vec())
                             .collect();
-                        AnimationValues::Weights(values)
+                        AnimationValues::Weights(pick(values, cubic))
                     }
                 };
                 channels.push(AnimationChannel {

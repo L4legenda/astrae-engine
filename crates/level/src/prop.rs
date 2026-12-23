@@ -536,65 +536,24 @@ impl ModelProp {
             return;
         }
         let mut signature: Vec<(ModelMeshId, Vec<f32>)> = Vec::new();
-        let mut updates: Vec<(ModelMeshId, ModelMesh)> = Vec::new();
-        let mut seen: Vec<ModelMeshId> = Vec::new();
         for part in &self.parts {
             let Some(base) = self.morph_base.get(&part.mesh) else {
                 continue;
             };
-            if seen.contains(&part.mesh) {
+            if signature.iter().any(|(id, _)| *id == part.mesh) {
                 continue;
             }
-            seen.push(part.mesh);
-            let weights = self.weights.get(part.node).cloned().unwrap_or_default();
-            signature.push((part.mesh, weights.clone()));
+            let weights = self.weights.get(part.node).map_or(&[][..], Vec::as_slice);
             let previous = self
                 .morph_signature
                 .iter()
-                .find(|(mesh, _)| *mesh == part.mesh)
-                .map(|(_, previous)| previous);
-            if previous == Some(&weights) {
-                continue;
+                .find(|(mesh, _)| *mesh == part.mesh);
+            if previous.is_none_or(|(_, previous)| previous != weights) {
+                assets.edit_model_vertices(part.mesh, |vertices| {
+                    base.write_morphed_vertices(weights, vertices);
+                });
             }
-            if weights.iter().all(|weight| weight.abs() < 1e-6) {
-                updates.push((part.mesh, base.clone()));
-                continue;
-            }
-            let mut mesh = base.clone();
-            for (target_index, target) in base.morph_targets.iter().enumerate() {
-                let weight = weights.get(target_index).copied().unwrap_or(0.0);
-                if weight.abs() < 1e-6 {
-                    continue;
-                }
-                for (vertex, delta) in mesh.vertices.iter_mut().zip(&target.positions) {
-                    vertex.position[0] += delta[0] * weight;
-                    vertex.position[1] += delta[1] * weight;
-                    vertex.position[2] += delta[2] * weight;
-                }
-                for (vertex, delta) in mesh.vertices.iter_mut().zip(&target.normals) {
-                    vertex.normal[0] += delta[0] * weight;
-                    vertex.normal[1] += delta[1] * weight;
-                    vertex.normal[2] += delta[2] * weight;
-                }
-            }
-            let mut radius = 0.0f32;
-            for vertex in &mut mesh.vertices {
-                let normal = Vec3::from_array(vertex.normal).normalize_or_zero();
-                vertex.normal = if normal.length_squared() > 0.5 {
-                    normal.to_array()
-                } else {
-                    [0.0, 1.0, 0.0]
-                };
-                radius = radius.max(Vec3::from_array(vertex.position).length());
-            }
-            mesh.radius = radius;
-            updates.push((part.mesh, mesh));
-        }
-        if signature == self.morph_signature {
-            return;
-        }
-        for (mesh_id, mesh) in updates {
-            assets.replace_model_mesh(mesh_id, mesh);
+            signature.push((part.mesh, weights.to_vec()));
         }
         self.morph_signature = signature;
     }

@@ -1,21 +1,28 @@
-use egui::{Color32, Rect, Ui, Vec2};
+use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 
 use crate::{
     components::{icon, panel::PanelBackground},
     editor::Editor,
     effects::paint_button_fx,
-    theme::{self, AMBER, EDGE, FOCUS, Icon, MUTED, OK, PANEL, TEXT},
+    theme::{self, AMBER, CHROME, EDGE, FOCUS, Icon, MUTED, OK, PANEL, TEXT},
 };
 
-pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music::Music) {
-    use egui::{Align2, FontId, Sense, Stroke, pos2, vec2};
+pub(super) fn footer(
+    ui: &mut Ui,
+    editor: &mut Editor,
+    shell: &mut super::Shell,
+    scene: &crate::preview::PreviewScene,
+) {
+    let music = &mut shell.music;
+    let animations = &mut shell.animations;
 
     let rect = ui.max_rect();
     let painter = ui.painter_at(rect);
     PanelBackground::chrome().paint(ui, rect);
     painter.hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, EDGE));
 
-    let narrow = rect.width() < 535.;
+    let has_animations = super::animations::Animations::show_button(editor, scene);
+    let narrow = rect.width() < if has_animations { 710. } else { 535. };
     let browser = Rect::from_min_size(
         pos2(rect.left(), rect.top() + 1.),
         vec2(if narrow { 172. } else { 230. }, rect.height() - 1.),
@@ -76,30 +83,18 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
         browser.right_top(),
         vec2(if narrow { 105. } else { 144. }, browser.height()),
     );
-    let button = ui
-        .interact(sound, ui.scope_id().with("music_toggle"), Sense::click())
-        .on_hover_text("Ctrl+M · Открыть или свернуть музыку");
-    crate::mcp::inspect::response(ui, "footer.music", "button", &button);
-    button
-        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, music.open, "Музыка"));
-    if button.clicked() {
+    if media_tab(
+        ui,
+        sound,
+        "footer.music",
+        "Музыка",
+        (!narrow).then_some("Ctrl+M"),
+        music.open,
+    )
+    .on_hover_text("Ctrl+M · Открыть или свернуть музыку")
+    .clicked()
+    {
         music.toggle(editor);
-    }
-    if music.open {
-        PanelBackground::new([theme::ACTIVE, Color32::from_rgb(35, 30, 36), PANEL])
-            .paint(ui, sound);
-        painter.hline(sound.x_range(), sound.top(), Stroke::new(2.0_f32, FOCUS));
-    } else if button.hovered() {
-        painter.rect_filled(sound, 0., theme::HOVER);
-    }
-    paint_button_fx(ui, &button, 1., 0.);
-    if theme::keyboard_focused(ui, &button) {
-        painter.rect_stroke(
-            sound.shrink(2.),
-            3.,
-            Stroke::new(1.0_f32, FOCUS),
-            egui::StrokeKind::Inside,
-        );
     }
     let moving = music.busy() || music.playing();
     let time = ui.input(|i| i.time as f32);
@@ -120,21 +115,33 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(33));
     }
-    let name = painter.text(
-        pos2(sound.left() + 34., center),
-        Align2::LEFT_CENTER,
-        "Музыка",
-        FontId::proportional(13.),
-        if music.open { FOCUS } else { TEXT },
-    );
-    if !narrow {
-        painter.text(
-            pos2(name.right() + 10., center),
-            Align2::LEFT_CENTER,
-            "Ctrl+M",
-            FontId::proportional(10.),
-            MUTED,
+    let mut notice_left = sound.right() + 8.;
+    if has_animations {
+        let slot = Rect::from_min_size(
+            sound.right_top(),
+            vec2(if narrow { 116. } else { 185. }, browser.height()),
         );
+        if media_tab(
+            ui,
+            slot,
+            "footer.animations",
+            "Анимации",
+            (!narrow).then_some(super::animations::SHORTCUT),
+            animations.open && !music.open && !editor.browser.visible,
+        )
+        .on_hover_text("Ctrl+Shift+A · Просмотр анимаций в 3D-виде")
+        .clicked()
+        {
+            animations.toggle(editor, music);
+        }
+        icon::paint(
+            ui,
+            Icon::Pose,
+            FOCUS,
+            slot.left_center() + vec2(18., 0.),
+            18.,
+        );
+        notice_left = slot.right() + 8.;
     }
     let notice_right = if let Some(dirty) = editor
         .active_scene()
@@ -161,7 +168,7 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
         rect.right() - 8.
     };
     let notice = Rect::from_min_max(
-        pos2(sound.right() + 8., rect.top()),
+        pos2(notice_left, rect.top()),
         pos2(notice_right, rect.bottom()),
     );
     let progress = editor.game_progress();
@@ -180,4 +187,46 @@ pub(super) fn footer(ui: &mut Ui, editor: &mut Editor, music: &mut super::music:
                 .on_hover_text(message);
         }
     }
+}
+
+fn media_tab(
+    ui: &Ui,
+    rect: Rect,
+    id: &str,
+    title: &str,
+    shortcut: Option<&str>,
+    open: bool,
+) -> egui::Response {
+    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    crate::mcp::inspect::response(ui, id, "button", &response);
+    let active = open != response.clicked();
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), active, title)
+    });
+    let painter = ui.painter_at(rect);
+    if active {
+        PanelBackground::new([theme::ACTIVE, CHROME, PANEL]).paint(ui, rect);
+        painter.hline(rect.x_range(), rect.top(), Stroke::new(2., FOCUS));
+    } else if response.hovered() {
+        painter.rect_filled(rect, 0., theme::HOVER);
+    }
+    paint_button_fx(ui, &response, 1., 0.);
+    crate::components::transport::focus(ui, &response);
+    let caption = painter.text(
+        rect.left_center() + vec2(34., 0.),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(13.),
+        if active { FOCUS } else { TEXT },
+    );
+    if let Some(shortcut) = shortcut {
+        painter.text(
+            caption.right_center() + vec2(10., 0.),
+            Align2::LEFT_CENTER,
+            shortcut,
+            FontId::proportional(10.),
+            MUTED,
+        );
+    }
+    response
 }

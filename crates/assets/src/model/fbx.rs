@@ -1,10 +1,36 @@
 //! FBX mesh import. Authored profiles and material rules are opt-in.
 use super::*;
+mod animation;
+pub(super) mod motion;
 mod palette;
 mod profile;
 mod settings;
+mod skin;
 #[cfg(test)]
 mod tests;
+
+fn read_scene(path: &Path, bytes: &[u8], motion_only: bool) -> Result<ufbx::SceneRoot> {
+    ufbx::load_memory(
+        bytes,
+        ufbx::LoadOpts {
+            file_format: ufbx::FileFormat::Fbx,
+            geometry_transform_handling: ufbx::GeometryTransformHandling::HelperNodes,
+            inherit_mode_handling: ufbx::InheritModeHandling::HelperNodes,
+            space_conversion: ufbx::SpaceConversion::AdjustTransforms,
+            target_axes: ufbx::axes_right_handed_y_up(),
+            target_unit_meters: 1.0,
+            generate_missing_normals: true,
+            normalize_normals: true,
+            ignore_geometry: motion_only,
+            ignore_embedded: motion_only,
+            load_external_files: false,
+            use_blender_pbr_material: true,
+            node_depth_limit: 256,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| anyhow::anyhow!("reading FBX {}: {}", path.display(), error.description))
+}
 
 impl Assets {
     pub(super) fn decode_fbx(
@@ -15,27 +41,7 @@ impl Assets {
         scene_index: usize,
         inputs: &mut FileInputs,
     ) -> Result<Model> {
-        let scene = ufbx::load_memory(
-            bytes,
-            ufbx::LoadOpts {
-                file_format: ufbx::FileFormat::Fbx,
-                geometry_transform_handling: ufbx::GeometryTransformHandling::HelperNodes,
-                inherit_mode_handling: ufbx::InheritModeHandling::HelperNodes,
-                space_conversion: ufbx::SpaceConversion::AdjustTransforms,
-                target_axes: ufbx::axes_right_handed_y_up(),
-                target_unit_meters: 1.0,
-                generate_missing_normals: true,
-                normalize_normals: true,
-                ignore_animation: true,
-                load_external_files: false,
-                use_blender_pbr_material: true,
-                node_depth_limit: 256,
-                ..Default::default()
-            },
-        )
-        .map_err(|error| {
-            anyhow::anyhow!("reading FBX {}: {}", path.display(), error.description)
-        })?;
+        let scene = read_scene(path, bytes, false)?;
         let scene: &ufbx::Scene = &scene;
         ensure!(
             !scene.meshes.is_empty(),
@@ -160,6 +166,7 @@ impl Assets {
         }
 
         let mut nodes = Vec::with_capacity(scene.nodes.len());
+        let mut skins = Vec::new();
         for node in &scene.nodes {
             let placement = if let Some(profile) = &profile {
                 let Some(transform) = profile.placement(node)? else {
@@ -170,7 +177,17 @@ impl Assets {
                 None
             };
             let mut primitives = Vec::new();
+            let mut skin = None;
             if let Some(mesh) = &node.mesh {
+                // Profiles select a flattened assembly, without its skeleton.
+                let deformer = mesh
+                    .skin_deformers
+                    .first()
+                    .filter(|d| placement.is_none() && !d.clusters.is_empty());
+                if let Some(deformer) = deformer {
+                    skin = Some(skins.len());
+                    skins.push(skin::skeleton(deformer, node)?);
+                }
                 let material_for = |slot: usize| -> Option<u32> {
                     node.materials
                         .get(slot)
@@ -178,7 +195,8 @@ impl Assets {
                         .map(|material| material.element.typed_id)
                 };
                 for part in &mesh.material_parts {
-                    let Some(mut part_mesh) = fbx_mesh_part(mesh, part)? else {
+                    let Some(mut part_mesh) = fbx_mesh_part(mesh, part, deformer.map(|d| &**d))?
+                    else {
                         continue;
                     };
                     if placement.is_some_and(|matrix| matrix.determinant() < 0.0) {
@@ -215,34 +233,10 @@ impl Assets {
                 });
                 continue;
             }
-            let t = node.local_transform;
-            nodes.push(ModelNode {
-                name: node.element.name.to_string(),
-                parent: node.parent.as_ref().and_then(|parent| {
-                    scene
-                        .nodes
-                        .iter()
-                        .position(|candidate| candidate.element.typed_id == parent.element.typed_id)
-                }),
-                translation: Vec3::new(
-                    t.translation.x as f32,
-                    t.translation.y as f32,
-                    t.translation.z as f32,
-                ),
-                rotation: Quat::from_xyzw(
-                    t.rotation.x as f32,
-                    t.rotation.y as f32,
-                    t.rotation.z as f32,
-                    t.rotation.w as f32,
-                )
-                .normalize(),
-                scale: Vec3::new(t.scale.x as f32, t.scale.y as f32, t.scale.z as f32),
-                mesh_transform: Mat4::IDENTITY,
-                primitives,
-                skin: None,
-                visible: node.visible || node.is_root,
-                weights: Vec::new(),
-            });
+            let mut imported = model_node(node);
+            imported.skin = skin;
+            imported.primitives = primitives;
+            nodes.push(imported);
         }
         ensure!(
             profile.is_none() || nodes.iter().any(|node| !node.primitives.is_empty()),
@@ -252,8 +246,12 @@ impl Assets {
         Ok(Model {
             name: String::new(),
             nodes,
-            skins: Vec::new(),
-            animations: Vec::new(),
+            skins,
+            animations: if profile.is_none() {
+                animation::clips(scene)?
+            } else {
+                Vec::new()
+            },
         })
     }
 
@@ -348,11 +346,56 @@ fn asset_root(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+fn model_node(node: &ufbx::Node) -> ModelNode {
+    let t = node.local_transform;
+    ModelNode {
+        name: node.element.name.to_string(),
+        parent: node.parent.as_ref().map(|p| p.element.typed_id as usize),
+        translation: fbx_vector(t.translation),
+        rotation: fbx_rotation(t.rotation),
+        scale: fbx_vector(t.scale),
+        mesh_transform: Mat4::IDENTITY,
+        primitives: Vec::new(),
+        skin: None,
+        visible: node.visible || node.is_root,
+        weights: Vec::new(),
+    }
+}
+
+fn fbx_rotation(q: ufbx::Quat) -> Quat {
+    Quat::from_xyzw(q.x as f32, q.y as f32, q.z as f32, q.w as f32).normalize()
+}
+
+fn fbx_matrix(m: ufbx::Matrix) -> Mat4 {
+    Mat4::from_cols_array(&[
+        m.m00 as f32,
+        m.m10 as f32,
+        m.m20 as f32,
+        0.0,
+        m.m01 as f32,
+        m.m11 as f32,
+        m.m21 as f32,
+        0.0,
+        m.m02 as f32,
+        m.m12 as f32,
+        m.m22 as f32,
+        0.0,
+        m.m03 as f32,
+        m.m13 as f32,
+        m.m23 as f32,
+        1.0,
+    ])
+}
+
 fn fbx_vector(value: ufbx::Vec3) -> Vec3 {
     Vec3::new(value.x as f32, value.y as f32, value.z as f32)
 }
 
-fn fbx_mesh_part(mesh: &ufbx::Mesh, part: &ufbx::MeshPart) -> Result<Option<ModelMesh>> {
+fn fbx_mesh_part(
+    mesh: &ufbx::Mesh,
+    part: &ufbx::MeshPart,
+    deformer: Option<&ufbx::SkinDeformer>,
+) -> Result<Option<ModelMesh>> {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
     let mut triangles = Vec::new();
@@ -384,7 +427,8 @@ fn fbx_mesh_part(mesh: &ufbx::Mesh, part: &ufbx::MeshPart) -> Result<Option<Mode
                     .get(corner)
                     .copied()
                     .unwrap_or(u32::MAX),
-                u32::MAX,
+                // Weights belong to a control point, not a face corner.
+                mesh.vertex_indices[corner],
             ];
             let index = if let Some(index) = lookup.get(&key) {
                 *index
@@ -415,12 +459,13 @@ fn fbx_mesh_part(mesh: &ufbx::Mesh, part: &ufbx::MeshPart) -> Result<Option<Mode
                     [0.0, 0.0]
                 };
                 let index = vertices.len() as u32;
+                let (joints, weights) = skin::influences(deformer, key[3] as usize);
                 vertices.push(ModelVertex {
                     position: position.to_array(),
                     normal: normal.to_array(),
                     uv,
-                    joints: [0; 4],
-                    weights: [1.0, 0.0, 0.0, 0.0],
+                    joints,
+                    weights,
                     color: [1.0, 1.0, 1.0, 1.0],
                 });
                 lookup.insert(key, index);

@@ -74,24 +74,7 @@ impl Profile {
             return Ok(None);
         }
         let m = node.geometry_to_world;
-        let world = Mat4::from_cols_array(&[
-            m.m00 as f32,
-            m.m10 as f32,
-            m.m20 as f32,
-            0.0,
-            m.m01 as f32,
-            m.m11 as f32,
-            m.m21 as f32,
-            0.0,
-            m.m02 as f32,
-            m.m12 as f32,
-            m.m22 as f32,
-            0.0,
-            m.m03 as f32,
-            m.m13 as f32,
-            m.m23 as f32,
-            1.0,
-        ]);
+        let world = fbx_matrix(m);
         let local = self
             .adjustments
             .get(&id)
