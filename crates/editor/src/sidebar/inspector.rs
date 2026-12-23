@@ -7,7 +7,7 @@ use crate::{
     transform,
 };
 use astrae_assets::{
-    authoring::{CameraLens, Document, Node},
+    authoring::{BodyInertia, CameraLens, Document, Node},
     lighting::{Environment, LightKind, SceneLight},
     materials::{Material3d, TextureSource},
 };
@@ -261,7 +261,7 @@ fn node_properties(ui: &mut Ui, document: &Document, node: &mut Node, query: &st
         found |= section(
             ui,
             "Персонаж",
-            "гардероб одежда физика скелет анимация character",
+            "гардероб одежда физика скелет анимация сила инерция груди таза грудь таз character",
             query,
             true,
             |ui| {
@@ -271,10 +271,25 @@ fn node_properties(ui: &mut Ui, document: &Document, node: &mut Node, query: &st
                     });
                 }
                 toggle(ui, "Физика ткани", &mut actor.cloth_physics, true);
+                let defaults = BodyInertia::default();
+                controls::integer(
+                    ui,
+                    "Инерция груди, %",
+                    &mut actor.body_inertia.chest,
+                    defaults.chest,
+                    0..=BodyInertia::MAX_PERCENT,
+                );
+                controls::integer(
+                    ui,
+                    "Инерция таза, %",
+                    &mut actor.body_inertia.hips,
+                    defaults.hips,
+                    0..=BodyInertia::MAX_PERCENT,
+                );
                 if document.is_character_scene() {
                     note(
                         ui,
-                        "Клипы — во вкладке «Анимации» внизу. F5 — скелет и примерка. Сохраните сцену для игры.",
+                        "0% отключает инерцию, 100% даёт обычную силу. В F5 выберите ходьбу для проверки. Сохраните сцену для игры.",
                     );
                 }
             },

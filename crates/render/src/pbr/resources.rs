@@ -235,6 +235,10 @@ impl PbrRenderer {
                         0.0,
                     ]
                 }),
+                diffuse_fill: material.diffuse_fill.map_or([0.0; 4], |fill| {
+                    let [start, end] = fill.height_range.unwrap_or_default();
+                    [fill.strength.clamp(0.0, 1.0), start, end, 0.0]
+                }),
                 surface_options: [
                     f32::from(material.print_filter),
                     f32::from(material.back_face_texture.is_some()),

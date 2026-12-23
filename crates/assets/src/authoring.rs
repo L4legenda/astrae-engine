@@ -16,7 +16,30 @@ use crate::{Assets, Camera, DirectionalLight, Material, MeshId, Object, Scene, T
 pub struct Character {
     pub model_scene: usize,
     pub cloth_physics: bool,
+    #[serde(default)]
+    pub body_inertia: BodyInertia,
     pub wardrobe: Vec<Garment>,
+}
+
+/// Secondary motion amplitude in percent of the rig's tuned response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BodyInertia {
+    pub chest: u16,
+    pub hips: u16,
+}
+
+impl BodyInertia {
+    pub const MAX_PERCENT: u16 = 500;
+}
+
+impl Default for BodyInertia {
+    fn default() -> Self {
+        Self {
+            chest: 100,
+            hips: 100,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -320,6 +343,13 @@ impl Document {
         self.environment.validate()?;
         for node in &self.nodes {
             if let Some(character) = &node.character {
+                let strength = character.body_inertia;
+                ensure!(
+                    strength.chest.max(strength.hips) <= BodyInertia::MAX_PERCENT,
+                    "body inertia on {} exceeds {}%",
+                    node.name,
+                    BodyInertia::MAX_PERCENT
+                );
                 let mut names = HashSet::new();
                 ensure!(
                     node.mesh.is_some()

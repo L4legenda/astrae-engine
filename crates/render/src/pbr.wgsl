@@ -49,6 +49,8 @@ struct Material {
     grout_color: vec4<f32>,
     // x = grid period, y = half-width of grout, z = grout roughness
     tile_grid: vec4<f32>,
+    // x = strength, yz = optional mesh-space fade from low to high
+    diffuse_fill: vec4<f32>,
     // x = print area filter, y = back face texture, z = dielectric reflectance, w = hover border width
     surface_options: vec4<f32>,
     surface: Surface,
@@ -808,6 +810,23 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
         let irradiance_direction = environment_direction(n);
         let irradiance = textureSampleLevel(environment_diffuse, environment_sampler, irradiance_direction, 0.0).rgb;
         color += albedo * (1.0 - metallic) * irradiance * env_intensity * select(0.12, 1.0, authored);
+    }
+    // Wide, diffuse bounce for painted features. Use room light so the
+    // material darkens with its surroundings and never glows in the dark.
+    let fill = material.diffuse_fill;
+    if (fill.x > 0.0) {
+        // assembly.xyz carries the vertex position before skinning.
+        var strength = fill.x;
+        if (fill.z > fill.y) {
+            strength *= smoothstep(fill.y, fill.z, input.assembly.y);
+        }
+        let room = camera.ambient.rgb;
+        let luminance = dot(room, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let bounce = room + vec3<f32>(luminance / (1.0 + 4.0 * luminance));
+        // Keep a broad sky-to-ground gradient, including under the chin.
+        let wrapped = bounce * (0.95 + 0.26 * n.y);
+        let amount = strength * (1.0 - metallic) * smoothstep(0.0, 0.08, luminance);
+        color = mix(color, diffuse_color * wrapped + emissive, amount);
     }
     // Optional per-object rim glow.
     let glow = input.glow;

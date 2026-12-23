@@ -14,6 +14,7 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Editor, PreviewScene) {
         tab.document.nodes.last_mut().unwrap().character = Some(Box::new(Character {
             model_scene: 0,
             cloth_physics: false,
+            body_inertia: Default::default(),
             wardrobe: vec![Garment {
                 node: "Hat".into(),
                 label: "Hat".into(),

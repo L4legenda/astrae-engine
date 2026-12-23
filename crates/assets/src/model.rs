@@ -138,6 +138,17 @@ pub struct PbrMaterial {
     pub woven_pattern: bool,
     /// Matte cloth with this many threads per UV unit. Zero disables the effect.
     pub cloth_threads: f32,
+    /// Blend directional detail towards diffuse room light for painted surfaces.
+    pub diffuse_fill: Option<DiffuseFill>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiffuseFill {
+    /// Amount of the diffuse lighting blend, from 0 to 1.
+    pub strength: f32,
+    /// Fade in from zero to full strength between these mesh-local Y
+    /// coordinates, before skinning. None applies the same fill everywhere.
+    pub height_range: Option<[f32; 2]>,
 }
 
 /// Procedural grid in the world XZ plane. Dimensions are in metres.
@@ -171,6 +182,7 @@ impl Default for PbrMaterial {
             hover_border_width: 0.0,
             woven_pattern: false,
             cloth_threads: 0.0,
+            diffuse_fill: None,
         }
     }
 }

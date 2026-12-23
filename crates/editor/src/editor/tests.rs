@@ -210,6 +210,7 @@ fn character_scene_selects_rig_and_preserves_outfit_history() {
     actor.character = Some(Box::new(Character {
         model_scene: 0,
         cloth_physics: true,
+        body_inertia: Default::default(),
         wardrobe: vec![Garment {
             node: "Jacket".into(),
             label: "Jacket".into(),
@@ -221,14 +222,24 @@ fn character_scene_selects_rig_and_preserves_outfit_history() {
     assert_eq!(tab.selected_node(), Some(4));
     assert!(tab.free_view.is_some());
     let before = tab.document.clone();
-    tab.document.nodes[0].character.as_mut().unwrap().wardrobe[0].worn = false;
+    let actor = tab.document.nodes[0].character.as_mut().unwrap();
+    actor.wardrobe[0].worn = false;
+    actor.body_inertia.chest = 135;
+    actor.body_inertia.hips = 0;
     tab.checkpoint(before);
-    let worn = |tab: &Tab| tab.document.nodes[0].character.as_ref().unwrap().wardrobe[0].worn;
-    assert!(!worn(&tab));
+    let settings = |tab: &Tab| {
+        let actor = tab.document.nodes[0].character.as_ref().unwrap();
+        (
+            actor.wardrobe[0].worn,
+            actor.body_inertia.chest,
+            actor.body_inertia.hips,
+        )
+    };
+    assert_eq!(settings(&tab), (false, 135, 0));
     tab.undo();
-    assert!(worn(&tab));
+    assert_eq!(settings(&tab), (true, 100, 100));
     tab.redo();
-    assert!(!worn(&tab));
+    assert_eq!(settings(&tab), (false, 135, 0));
     tab.insert("Room".into(), None, Vec3::ZERO);
     assert!(!tab.document.is_character_scene());
 }

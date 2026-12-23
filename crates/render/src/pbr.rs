@@ -144,6 +144,7 @@ struct MaterialUniform {
     flags: [f32; 4],
     grout_color: [f32; 4],
     tile_grid: [f32; 4],
+    diffuse_fill: [f32; 4],
     surface_options: [f32; 4],
     surface: surface::Uniform,
 }

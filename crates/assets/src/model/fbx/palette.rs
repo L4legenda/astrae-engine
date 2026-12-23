@@ -67,6 +67,7 @@ impl Assets {
                 hover_border_width: 0.0,
                 woven_pattern: false,
                 cloth_threads: 0.0,
+                diffuse_fill: None,
             });
             palette.insert(name, PaletteEntry { material, inputs });
         }
