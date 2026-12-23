@@ -480,11 +480,14 @@ fn scene_parameters_scrub_undo_and_survive_save() {
     let (project, assets) = crate::checks::project();
     let mut scene = Scene::new("Parameters");
     scene.entities.push(Entity::new("object"));
-    scene.settings.insert("effect".into(), json!({"time": 4.5}));
+    let gradient = json!({"start":[0.,0.,1.],"middle":[0.,1.,0.],"end":[1.,0.,0.],"midpoint":0.5});
+    scene
+        .settings
+        .insert("effect".into(), json!({"time": 4.5, "gradient":gradient}));
     scene.settings.insert(
         "astrae.inspector.v1".into(),
         json!({
-            "object": {"title":"Parameters","setting":"effect","fields":[
+            "object": {"title":"Parameters","setting":"effect","gradient":gradient,"fields":[
                 {"target":"time","label":"Time","min":0.1,"max":30,"default":4.5,"step":0.1},
                 {"target":"scale_xz","label":"Width","min":0.1,"max":3,"default":1,"step":0.01}
             ]}
@@ -502,7 +505,7 @@ fn scene_parameters_scrub_undo_and_survive_save() {
     let frame = |tab: &mut Tab, events| {
         ctx.run_ui(
             RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 240.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 510.))),
                 events,
                 ..Default::default()
             },
@@ -535,6 +538,15 @@ fn scene_parameters_scrub_undo_and_survive_save() {
         frame(tab, vec![button(end, false)]);
     };
     assert!(!tab.dirty());
+    let current = |tab: &Tab| tab.document.native.as_ref().unwrap().gradient(id).unwrap();
+    let original = current(tab);
+    scrub(tab, "Переход, %");
+    let adjusted = current(tab);
+    assert!(adjusted.midpoint > original.midpoint);
+    assert!(tab.dirty());
+    tab.undo();
+    assert_eq!(current(tab), original);
+    assert!(!tab.dirty());
     scrub(tab, "Time");
     assert!(tab.dirty());
     tab.undo();
@@ -542,6 +554,9 @@ fn scene_parameters_scrub_undo_and_survive_save() {
     tab.redo();
     assert!(tab.dirty());
     scrub(tab, "Width");
+    scrub(tab, "Переход, %");
+    let edited = current(tab);
+    assert!(edited.midpoint > original.midpoint);
     let expected = transform::scale(&tab.document.nodes[0]);
     assert!(expected.x > 1. && expected.z == expected.x && expected.y == 1.);
     let duration = tab
@@ -558,6 +573,14 @@ fn scene_parameters_scrub_undo_and_survive_save() {
     assert!(!editor.tab().dirty());
     let reopened = native::open(&path, &assets).unwrap();
     assert_eq!(transform::scale(&reopened.nodes[0]), expected);
+    assert_eq!(
+        reopened
+            .native
+            .as_ref()
+            .unwrap()
+            .gradient(reopened.nodes[0].id),
+        Some(edited)
+    );
     assert_eq!(
         reopened.native.unwrap().setting("effect").unwrap()["time"],
         duration

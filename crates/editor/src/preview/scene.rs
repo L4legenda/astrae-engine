@@ -50,6 +50,7 @@ pub struct PreviewScene {
     animations: animation::Animations,
     materials: HashMap<[u32; 3], MaterialId>,
     authored: HashMap<u64, MaterialId>,
+    gradients: HashMap<(u64, MeshId), astrae_assets::model::GradientView>,
     material_paths: HashSet<PathBuf>,
     nodes: Vec<RenderNode>,
     node_meshes: HashMap<u64, MeshId>,
@@ -85,6 +86,7 @@ impl Default for PreviewScene {
             materials_camera: SceneMaterials::default(),
             materials: HashMap::new(),
             authored: HashMap::new(),
+            gradients: HashMap::new(),
             material_paths: HashSet::new(),
             nodes: Vec::new(),
             node_meshes: HashMap::new(),
@@ -208,6 +210,7 @@ impl PreviewScene {
             self.materials_camera = SceneMaterials::default();
             self.materials.clear();
             self.authored.clear();
+            self.gradients.clear();
             self.bounds.clear();
             self.resolved_models.clear();
         }
@@ -283,6 +286,19 @@ impl PreviewScene {
                     continue;
                 }
             };
+            let mut mesh = mesh;
+            if let Some(color) = doc.native.as_ref().and_then(|s| s.gradient(node.id)) {
+                let key = (node.id, mesh);
+                if let std::collections::hash_map::Entry::Vacant(slot) = self.gradients.entry(key)
+                    && let Some(view) =
+                        astrae_assets::model::GradientView::new(&mut self.assets, mesh, color)
+                {
+                    slot.insert(view);
+                }
+                if let Some(view) = self.gradients.get_mut(&key) {
+                    mesh = view.update(&mut self.assets, color);
+                }
+            }
             self.bounds.entry(mesh).or_insert_with(|| {
                 self.assets.mesh(mesh).vertices.iter().fold(
                     (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),

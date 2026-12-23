@@ -201,8 +201,8 @@ pub(super) fn show_properties(
                 if node != tab.document.nodes[index] || !edits.is_empty() {
                     let before = tab.document.clone();
                     if let Some(source) = &mut tab.document.native {
-                        for (group, key, value) in edits {
-                            source.set_number(&group, &key, value);
+                        for edit in edits {
+                            edit.apply(source);
                         }
                     }
                     let parent_changed = node.parent != before.nodes[index].parent;

@@ -71,6 +71,21 @@ impl Source {
         self.scene.settings.get(name)
     }
 
+    pub fn gradient(&self, node: u64) -> Option<crate::model::ColorGradient> {
+        let panel = self.inspector(node)?;
+        panel.get("gradient")?;
+        let settings = self.setting(panel["setting"].as_str()?)?;
+        serde::Deserialize::deserialize(&settings["gradient"]).ok()
+    }
+
+    pub fn set_gradient(&mut self, group: &str, value: crate::model::ColorGradient) {
+        if let Some(settings) = Arc::make_mut(&mut self.scene).settings.get_mut(group)
+            && settings["gradient"].is_object()
+        {
+            settings["gradient"] = serde_json::json!(value);
+        }
+    }
+
     pub fn set_number(&mut self, group: &str, field: &str, value: f32) {
         if value.is_finite() && self.setting(group).is_some_and(|v| v[field].is_number()) {
             Arc::make_mut(&mut self.scene)

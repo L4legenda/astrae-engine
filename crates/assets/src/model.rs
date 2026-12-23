@@ -15,6 +15,8 @@ use crate::Assets;
 mod bounds;
 mod fbx;
 mod glb;
+mod gradient;
+pub use gradient::{ColorGradient, GradientView};
 mod pose;
 pub use bounds::MeshBounds;
 pub(crate) use bounds::StoredMesh;
