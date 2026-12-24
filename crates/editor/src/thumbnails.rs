@@ -13,10 +13,10 @@ use std::{
 #[cfg(test)]
 use crate::model_preview::{HEIGHT, WIDTH};
 use crate::model_preview::{load_model_drawables, render};
+use anyhow::{Context as _, Result, ensure};
 use astrae_assets::{
     Assets,
-    authoring::{Document, resolve_asset, resolve_asset_ref},
-    files as project_files,
+    authoring::{Document, resolve_asset},
 };
 use egui::{ColorImage, Context, TextureHandle};
 use glam::Mat4;
@@ -41,7 +41,7 @@ struct Job {
 
 struct Complete {
     path: PathBuf,
-    pixels: Option<ColorImage>,
+    pixels: Result<ColorImage>,
     generation: u64,
 }
 
@@ -60,7 +60,8 @@ struct Cached {
 
 enum CachedImage {
     Pending(u64),
-    Ready(Option<TextureHandle>),
+    Ready(TextureHandle),
+    Failed(String),
 }
 
 struct VisibleCards {
@@ -91,6 +92,16 @@ impl Thumbnails {
         entries: Range<usize>,
     ) {
         let refreshed = revision != self.revision;
+        // A model may have been unavailable during an import or move. Retry
+        // failed cards on re-entry, never on every frame or scroll event.
+        if self
+            .visible
+            .as_ref()
+            .is_none_or(|view| view.folder != folder)
+        {
+            self.entries
+                .retain(|_, entry| !matches!(entry.image, CachedImage::Failed(_)));
+        }
         if refreshed
             || !self.visible.as_ref().is_some_and(|current| {
                 current.folder == folder && current.query == query && current.entries == entries
@@ -137,15 +148,18 @@ impl Thumbnails {
                 if complete.generation == self.generation
                     && let Some(entry) = self.entries.get_mut(&complete.path)
                 {
-                    entry.dimensions = complete.pixels.as_ref().map(ColorImage::source_size);
-                    entry.image = CachedImage::Ready(complete.pixels.map(|pixels| {
-                        self.uploads += 1;
-                        ctx.load_texture(
-                            complete.path.display().to_string(),
-                            pixels,
-                            egui::TextureOptions::LINEAR,
-                        )
-                    }));
+                    entry.dimensions = complete.pixels.as_ref().ok().map(ColorImage::source_size);
+                    entry.image = match complete.pixels {
+                        Ok(pixels) => {
+                            self.uploads += 1;
+                            CachedImage::Ready(ctx.load_texture(
+                                complete.path.display().to_string(),
+                                pixels,
+                                egui::TextureOptions::LINEAR,
+                            ))
+                        }
+                        Err(error) => CachedImage::Failed(format!("{error:#}")),
+                    };
                 }
             }
             if self.uploads == UPLOADS_PER_FRAME {
@@ -173,9 +187,14 @@ impl Thumbnails {
             .id()
     }
     pub fn failed(&self, path: &Path) -> bool {
-        self.entries
-            .get(path)
-            .is_some_and(|entry| matches!(entry.image, CachedImage::Ready(None)))
+        self.failure(path).is_some()
+    }
+
+    pub fn failure(&self, path: &Path) -> Option<&str> {
+        match &self.entries.get(path)?.image {
+            CachedImage::Failed(reason) => Some(reason),
+            _ => None,
+        }
     }
 
     pub fn dimensions(&self, path: &Path) -> Option<egui::Vec2> {
@@ -280,7 +299,8 @@ impl Thumbnails {
         let entry = self.entries.get_mut(path)?;
         entry.last_seen = frame;
         match &entry.image {
-            CachedImage::Ready(texture) => texture.as_ref(),
+            CachedImage::Ready(texture) => Some(texture),
+            CachedImage::Failed(_) => None,
             CachedImage::Pending(_) => {
                 crate::mcp::inspect::pending_asset();
                 None
@@ -290,7 +310,7 @@ impl Thumbnails {
 }
 
 #[cfg(test)]
-fn thumbnail(root: &Path, relative: &Path, kind: Kind) -> Option<ColorImage> {
+fn thumbnail(root: &Path, relative: &Path, kind: Kind) -> Result<ColorImage> {
     let mut assets = Assets::default();
     thumbnail_with_assets(root, relative, kind, &mut assets)
 }
@@ -300,30 +320,25 @@ fn thumbnail_with_assets(
     relative: &Path,
     kind: Kind,
     assets: &mut Assets,
-) -> Option<ColorImage> {
-    let path = resolve_asset(root, relative).ok()?;
+) -> Result<ColorImage> {
+    let path = resolve_asset(root, relative)?;
     if matches!(kind, Kind::Image) {
-        return crate::editor::images::decode(&path, [356, 222]).ok();
+        return crate::editor::images::decode(&path, [356, 222]);
     }
-    if path.metadata().ok()?.len() > 64 << 20 {
-        return None;
-    }
-    let drawables = if matches!(kind, Kind::Model) {
-        load_model_drawables(assets, &path, Mat4::IDENTITY)?
+    ensure!(path.metadata()?.len() <= 64 << 20, "Файл больше 64 МиБ");
+    if matches!(kind, Kind::Model) {
+        let drawables = load_model_drawables(assets, &path, Mat4::IDENTITY, None)?;
+        render(assets, &drawables, false)
     } else {
-        let doc = if project_files::is_native_scene(&path) {
-            Document::open(&path, root).ok()?
-        } else {
-            Document::from_legacy(&path, root).ok()?
-        };
-        return scene_thumbnail(root, &doc, assets);
-    };
-    render(assets, &drawables, false)
+        let doc = Document::open(&path, root).context("Не удалось открыть сцену")?;
+        scene_thumbnail(root, &doc, assets)
+    }
 }
 
-fn scene_thumbnail(root: &Path, doc: &Document, assets: &mut Assets) -> Option<ColorImage> {
-    let poses = doc.world_poses().ok()?;
+fn scene_thumbnail(root: &Path, doc: &Document, assets: &mut Assets) -> Result<ColorImage> {
+    let poses = doc.world_poses()?;
     let mut drawables = Vec::new();
+    let mut first_error = None;
     for node in doc.nodes.iter().take(256) {
         let (matrix, visible) = poses[&node.id];
         if !visible || is_ceiling(&node.name) {
@@ -332,12 +347,23 @@ fn scene_thumbnail(root: &Path, doc: &Document, assets: &mut Assets) -> Option<C
         let Some(relative) = &node.mesh else {
             continue;
         };
-        let Ok(resolved) = resolve_asset_ref(root, relative, node.mesh_uid.as_deref()) else {
-            continue;
-        };
-        if let Some(mut added) = load_model_drawables(assets, &resolved, matrix) {
-            drawables.append(&mut added);
+        let model = crate::preview::resolve_mesh(root, relative, node.mesh_uid.as_deref())
+            .map_err(anyhow::Error::msg)
+            .and_then(|path| {
+                load_model_drawables(assets, &path, matrix, node.character.as_deref()).with_context(
+                    || format!("Не удалось загрузить модель «{}»", relative.display()),
+                )
+            });
+        match model {
+            Ok(added) => drawables.extend(added),
+            Err(error) if first_error.is_none() => first_error = Some(error),
+            Err(_) => {}
         }
+    }
+    if drawables.is_empty()
+        && let Some(error) = first_error
+    {
+        return Err(error);
     }
     render(assets, &drawables, true)
 }
@@ -388,7 +414,7 @@ mod tests {
             );
             send.send(Complete {
                 path,
-                pixels: Some(ColorImage::filled([1, 1], egui::Color32::WHITE)),
+                pixels: Ok(ColorImage::filled([1, 1], egui::Color32::WHITE)),
                 generation,
             })
             .unwrap();
@@ -402,7 +428,7 @@ mod tests {
             thumbs
                 .entries
                 .values()
-                .filter(|entry| matches!(entry.image, CachedImage::Ready(Some(_))))
+                .filter(|entry| matches!(entry.image, CachedImage::Ready(_)))
                 .count()
         };
         thumbnails.update(&ctx, 0);
@@ -415,6 +441,58 @@ mod tests {
             thumbnails.entries[old].image,
             CachedImage::Pending(_)
         ));
+    }
+
+    #[test]
+    fn scene_thumbnail_uses_the_characters_current_outfit_without_changing_the_model() {
+        let (_dir, mut editor, _scene) = crate::checks::animated::fixture();
+        let root = editor.root.clone();
+        let doc = &mut editor.tab().document;
+        doc.nodes.truncate(1);
+        let mut assets = Assets::default();
+        let bare = scene_thumbnail(&root, doc, &mut assets).unwrap();
+        doc.nodes[0].character.as_mut().unwrap().wardrobe[0].worn = true;
+        let dressed = scene_thumbnail(&root, doc, &mut assets).unwrap();
+        assert!(bare.pixels() != dressed.pixels());
+        doc.nodes[0].character = None;
+        let original = scene_thumbnail(&root, doc, &mut assets).unwrap();
+        assert!(original.pixels() == dressed.pixels());
+    }
+
+    #[test]
+    fn revisiting_a_folder_retries_a_scene_when_its_model_becomes_available() {
+        let (dir, mut editor, _scene) = crate::checks::animated::fixture();
+        let root = editor.root.clone();
+        let path = Path::new("actor.scene");
+        let source = astrae_assets::authoring::native::save(&editor.tab().document, true).unwrap();
+        std::fs::write(root.join(path), source.0).unwrap();
+        let model = root.join("actor.glb");
+        let staging = dir.path().join("staged.glb");
+        std::fs::rename(&model, &staging).unwrap();
+        let ctx = Context::default();
+        let mut thumbnails = Thumbnails::default();
+        let poll = |thumbnails: &mut Thumbnails| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                thumbnails.focus(&ctx, 0, Path::new(""), "", 0..1);
+                if thumbnails
+                    .image(&ctx, &root, path, Kind::Scene, None)
+                    .is_some()
+                {
+                    return true;
+                }
+                if thumbnails.failed(path) {
+                    return false;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(!poll(&mut thumbnails));
+        assert_eq!(thumbnails.failure(path), Some("Файл не найден · actor.glb"));
+        std::fs::rename(staging, model).unwrap();
+        thumbnails.focus(&ctx, 0, Path::new("models"), "", 0..1);
+        assert!(poll(&mut thumbnails));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Shared, CPU-side model projection for file cards and transparent image layers.
 //! Both go through the asset loader, including the skin, material and texture caches.
+use anyhow::{Context, Result, ensure};
 use astrae_assets::{
     Assets,
+    authoring::Character,
     model::{AlphaMode, Model, ModelMeshId, NodePose, PbrMaterialId, Texture},
 };
 use egui::ColorImage;
@@ -22,14 +24,27 @@ pub fn load_model_drawables(
     assets: &mut Assets,
     path: &Path,
     matrix: Mat4,
-) -> Option<Vec<Drawable>> {
-    let model_id = assets.load_model(path).ok()?;
+    character: Option<&Character>,
+) -> Result<Vec<Drawable>> {
+    let model_id = match character {
+        Some(actor) => assets.load_model_scene(path, actor.model_scene)?,
+        None => assets.load_model(path)?,
+    };
     let model = assets.model(model_id);
     let rest = model.rest_pose();
-    Some(drawables(model, &rest, matrix))
+    Ok(collect_drawables(model, &rest, matrix, character))
 }
 
 pub(crate) fn drawables(model: &Model, poses: &[NodePose], matrix: Mat4) -> Vec<Drawable> {
+    collect_drawables(model, poses, matrix, None)
+}
+
+fn collect_drawables(
+    model: &Model,
+    poses: &[NodePose],
+    matrix: Mat4,
+    character: Option<&Character>,
+) -> Vec<Drawable> {
     let node_matrices = model.world_matrices(poses);
     let joint_sets: Vec<Vec<Mat4>> = (0..model.skins.len())
         .map(|skin| model.joint_matrices(skin, &node_matrices))
@@ -37,6 +52,16 @@ pub(crate) fn drawables(model: &Model, poses: &[NodePose], matrix: Mat4) -> Vec<
     let mut out = Vec::new();
     for (node, node_matrix) in model.nodes.iter().zip(&node_matrices) {
         if !node.visible || node.primitives.is_empty() {
+            continue;
+        }
+        // The worker reuses imports across cards. Keep outfit visibility local
+        // to this instance without caching a new copy of the rig for each edit.
+        if character.is_some_and(|actor| {
+            actor
+                .wardrobe
+                .iter()
+                .any(|item| !item.worn && item.node == node.name)
+        }) {
             continue;
         }
         if let Some(skin) = node.skin {
@@ -147,15 +172,19 @@ fn project_model(
     })
 }
 
-pub fn render(assets: &Assets, objects: &[Drawable], scene: bool) -> Option<ColorImage> {
-    const TRIANGLE_LIMIT: usize = 100_000;
+pub fn render(assets: &Assets, objects: &[Drawable], scene: bool) -> Result<ColorImage> {
+    // Detailed rigs can exceed 100k triangles even in a one-character scene.
+    // Bound geometry separately from the rasterizer's pixel budget.
+    const TRIANGLE_LIMIT: usize = 500_000;
     let triangles: usize = objects
         .iter()
         .map(|drawable| assets.model_mesh(drawable.mesh).indices.len() / 3)
         .sum();
-    if triangles == 0 || triangles > TRIANGLE_LIMIT {
-        return None;
-    }
+    ensure!(triangles > 0, "Нет видимой геометрии для превью");
+    ensure!(
+        triangles <= TRIANGLE_LIMIT,
+        "Слишком много треугольников для превью ({triangles} из {TRIANGLE_LIMIT})"
+    );
     let toward = if scene {
         Vec3::new(0.42, 0.62, 0.96).normalize()
     } else {
@@ -168,11 +197,9 @@ pub fn render(assets: &Assets, objects: &[Drawable], scene: bool) -> Option<Colo
         min,
         max,
         vertices: geometry,
-    } = project_model(assets, objects, toward, key)?;
+    } = project_model(assets, objects, toward, key)
+        .context("Не удалось определить границы модели")?;
     let bounds = max - min;
-    if !bounds.is_finite() {
-        return None;
-    }
     let scale =
         (WIDTH as f32 * 0.81 / bounds.x.max(1e-6)).min(HEIGHT as f32 * 0.78 / bounds.y.max(1e-6));
     let center = (min + max) * 0.5;
@@ -202,10 +229,11 @@ pub fn render(assets: &Assets, objects: &[Drawable], scene: bool) -> Option<Colo
                 assets,
                 drawable.material,
                 &mut remaining_pixels,
-            )?;
+            )
+            .context("Превышен лимит отрисовки превью")?;
         }
     }
-    Some(ColorImage::new([WIDTH, HEIGHT], pixels))
+    Ok(ColorImage::new([WIDTH, HEIGHT], pixels))
 }
 
 fn background(scene: bool) -> Vec<egui::Color32> {

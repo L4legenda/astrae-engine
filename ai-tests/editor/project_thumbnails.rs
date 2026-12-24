@@ -6,7 +6,7 @@ fn external_project_thumbnails_use_materials() {
     for name in &fixture.cases.scenes {
         let start = std::time::Instant::now();
         let image = thumbnail_with_assets(&root, Path::new(name), Kind::Scene, &mut assets)
-            .unwrap_or_else(|| panic!("{name}: thumbnail"));
+            .unwrap_or_else(|error| panic!("{name}: thumbnail · {error:#}"));
         eprintln!("{name}: {:?}", start.elapsed());
         assert_eq!(image.resolution(), [WIDTH, HEIGHT]);
         let (mut cool, mut varied) = (0usize, 0usize);
@@ -32,7 +32,7 @@ fn external_project_thumbnails_use_materials() {
     for name in &fixture.cases.models {
         let start = std::time::Instant::now();
         let image = thumbnail_with_assets(&root, Path::new(name), Kind::Model, &mut assets)
-            .unwrap_or_else(|| panic!("{name}: model thumbnail"));
+            .unwrap_or_else(|error| panic!("{name}: model thumbnail · {error:#}"));
         eprintln!("{name}: {:?}", start.elapsed());
         save_fixture_thumbnail(&image, name, "model-");
     }

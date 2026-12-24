@@ -293,7 +293,12 @@ pub(super) fn card(
             StrokeKind::Inside,
         );
     }
-    response.on_hover_text(format!("{}\n{} · {}", name, entry.path.display(), label))
+    let mut hint = format!("{}\n{} · {}", name, entry.path.display(), label);
+    if let Some(reason) = thumbnails.failure(path) {
+        hint.push('\n');
+        hint.push_str(reason);
+    }
+    response.on_hover_text(hint)
 }
 
 pub(super) fn card_action(

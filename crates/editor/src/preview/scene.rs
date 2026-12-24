@@ -250,25 +250,7 @@ impl PreviewScene {
                         self.model_paths.insert(resolved.clone());
                         return Ok(*mesh);
                     }
-                    let resolved =
-                        resolve_mesh(root, path, node.mesh_uid.as_deref()).map_err(|error| {
-                            let mut name = path.to_string_lossy().replace('\\', "/");
-                            // Reopened scenes can contain a runtime placeholder.
-                            // Use the registry's last known name in the diagnostic.
-                            if name.starts_with(".astrae-engine/missing/")
-                                && let Ok(index) = astrae_assets::registry::index(root)
-                            {
-                                index.save_ref(&mut name, &mut node.mesh_uid.clone());
-                            }
-                            if error
-                                .downcast_ref::<std::io::Error>()
-                                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                            {
-                                format!("Файл не найден · {name}")
-                            } else {
-                                format!("{name} · {error:#}")
-                            }
-                        })?;
+                    let resolved = resolve_mesh(root, path, node.mesh_uid.as_deref())?;
                     self.model_paths.insert(resolved.clone());
                     let mesh = self
                         .assets
@@ -610,8 +592,24 @@ fn edges() -> impl Iterator<Item = (usize, usize)> {
     })
 }
 
-fn resolve_mesh(root: &Path, path: &Path, uid: Option<&str>) -> Result<std::path::PathBuf> {
-    astrae_assets::authoring::resolve_asset_ref(root, path, uid)
+pub(crate) fn resolve_mesh(root: &Path, path: &Path, uid: Option<&str>) -> Result<PathBuf, String> {
+    astrae_assets::authoring::resolve_asset_ref(root, path, uid).map_err(|error| {
+        let mut name = path.to_string_lossy().replace('\\', "/");
+        // A missing asset's runtime placeholder is not a useful path to the user.
+        if name.starts_with(".astrae-engine/missing/")
+            && let Ok(index) = astrae_assets::registry::index(root)
+        {
+            index.save_ref(&mut name, &mut uid.map(str::to_owned));
+        }
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            format!("Файл не найден · {name}")
+        } else {
+            format!("{name} · {error:#}")
+        }
+    })
 }
 
 fn projected_bounds(matrix: Mat4, rect: Rect, bounds: (Vec3, Vec3)) -> Option<Rect> {

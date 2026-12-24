@@ -14,6 +14,7 @@ use crate::{
 
 pub use scene::PreviewScene;
 pub(crate) use scene::animation::{AnimationSample, AnimationTarget, Rig};
+pub(crate) use scene::resolve_mesh;
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 
