@@ -10,7 +10,6 @@ struct Targets {
     color: wgpu::TextureView,
     edges: wgpu::TextureView,
     weights: wgpu::TextureView,
-    stencil: wgpu::TextureView,
     groups: [wgpu::BindGroup; 4],
 }
 
@@ -30,7 +29,7 @@ impl Smaa {
             label: Some("SMAA 1x High shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("smaa/smaa.wgsl").into()),
         });
-        let pipeline = |label, vertex, fragment, target_format, stencil, blend| {
+        let pipeline = |label, vertex, fragment, target_format, blend| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: None,
@@ -51,29 +50,10 @@ impl Smaa {
                     })],
                 }),
                 primitive: Default::default(),
-                depth_stencil: stencil,
+                depth_stencil: None,
                 multisample: Default::default(),
                 multiview_mask: None,
                 cache: None,
-            })
-        };
-        let stencil_state = |compare, pass_op, write_mask| {
-            let face = wgpu::StencilFaceState {
-                compare,
-                pass_op,
-                ..Default::default()
-            };
-            Some(wgpu::DepthStencilState {
-                format: Stencil8,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::Always),
-                stencil: wgpu::StencilState {
-                    front: face,
-                    back: face,
-                    read_mask: 1,
-                    write_mask,
-                },
-                bias: Default::default(),
             })
         };
         let neighborhood = |blend| {
@@ -82,7 +62,6 @@ impl Smaa {
                 "neighborhood_blending_vertex_main",
                 "neighborhood_blending_fragment_main",
                 format,
-                None,
                 blend,
             )
         };
@@ -92,12 +71,7 @@ impl Smaa {
                     "SMAA edge detection",
                     "edge_detection_vertex_main",
                     "luma_edge_detection_fragment_main",
-                    Rg8Unorm,
-                    stencil_state(
-                        wgpu::CompareFunction::Always,
-                        wgpu::StencilOperation::Replace,
-                        1,
-                    ),
+                    Rgba8Unorm,
                     None,
                 ),
                 pipeline(
@@ -105,11 +79,6 @@ impl Smaa {
                     "blending_weight_calculation_vertex_main",
                     "blending_weight_calculation_fragment_main",
                     Rgba8Unorm,
-                    stencil_state(
-                        wgpu::CompareFunction::Equal,
-                        wgpu::StencilOperation::Keep,
-                        0,
-                    ),
                     None,
                 ),
                 neighborhood(None),
@@ -156,7 +125,7 @@ impl Smaa {
             return;
         }
         let device = &gpu.device;
-        let attachment = |label, format, view_formats, usage| {
+        let attachment = |label, format, view_formats| {
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some(label),
                 size: extent(size),
@@ -164,29 +133,22 @@ impl Smaa {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: usage | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
                 view_formats,
             })
         };
-        let sampled = wgpu::TextureUsages::TEXTURE_BINDING;
-        let color_tex = attachment("SMAA color", COLOR_FORMAT, &[Rgba8Unorm], sampled);
+        let color_tex = attachment("SMAA color", COLOR_FORMAT, &[Rgba8Unorm]);
         let color = color_tex.create_view(&Default::default());
         // Luma detection samples the gamma-encoded bytes; blending samples linear color.
         let gamma_color = color_tex.create_view(&wgpu::TextureViewDescriptor {
             format: Some(Rgba8Unorm),
             ..Default::default()
         });
-        let edges =
-            attachment("SMAA edges", Rg8Unorm, &[], sampled).create_view(&Default::default());
-        let weights =
-            attachment("SMAA weights", Rgba8Unorm, &[], sampled).create_view(&Default::default());
-        let stencil = attachment(
-            "SMAA edge mask",
-            Stencil8,
-            &[],
-            wgpu::TextureUsages::empty(),
-        )
-        .create_view(&Default::default());
+        // RG holds the contrast-adjusted edges. Alpha replaces the stencil
+        // bit that marks pixels above the initial luma threshold.
+        let edges = attachment("SMAA edges", Rgba8Unorm, &[]).create_view(&Default::default());
+        let weights = attachment("SMAA weights", Rgba8Unorm, &[]).create_view(&Default::default());
         let metrics = wgpu::BindGroupEntry {
             binding: 1,
             resource: self.metrics.as_entire_binding(),
@@ -248,7 +210,6 @@ impl Smaa {
             color,
             edges,
             weights,
-            stencil,
             groups,
         });
     }
@@ -274,22 +235,6 @@ impl Smaa {
             (1, "SMAA weights", &t.weights, false),
             (output, "SMAA neighborhood blending", target, transparent),
         ] {
-            let stencil = (index < 2).then_some(wgpu::RenderPassDepthStencilAttachment {
-                view: &t.stencil,
-                depth_ops: None,
-                stencil_ops: Some(wgpu::Operations {
-                    load: if index == 0 {
-                        wgpu::LoadOp::Clear(0)
-                    } else {
-                        wgpu::LoadOp::Load
-                    },
-                    store: if index == 0 {
-                        wgpu::StoreOp::Store
-                    } else {
-                        wgpu::StoreOp::Discard
-                    },
-                }),
-            });
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -305,13 +250,10 @@ impl Smaa {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: stencil,
+                depth_stencil_attachment: None,
                 ..Default::default()
             });
             pass.set_pipeline(&self.pipelines[index]);
-            if index < 2 {
-                pass.set_stencil_reference(1);
-            }
             pass.set_bind_group(0, &t.groups[index], &[]);
             pass.draw(0..3, 0..1);
         }

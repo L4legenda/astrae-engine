@@ -20,6 +20,7 @@ struct Camera {
     fog: vec4<f32>,
     fog_start: f32,
     mip_bias: f32,
+    point_spot_only: u32,
 };
 
 struct Light {
@@ -90,6 +91,7 @@ struct VertexOutput {
     @location(6) color: vec4<f32>,
     @location(7) @interpolate(flat) focused: u32,
     @location(8) assembly: vec4<f32>,
+    @location(9) @interpolate(flat) outside_lights: u32,
 };
 
 struct ShadowOutput {
@@ -298,6 +300,7 @@ fn pbr_vertex(input: PbrVertex) -> VertexOutput {
     output.opacity = effects.x;
     output.assembly = vec4<f32>(position, select(effects.w, -1.0, billboard));
     output.color = color;
+    output.outside_lights = flags >> 4u;
     return output;
 }
 
@@ -492,6 +495,20 @@ fn fs_contact_depth(input: VertexOutput) {
     }
 }
 
+// A segment safely inside the clip volume cannot cross a screen edge.
+// Stay on the ordered path near a boundary, including the near plane.
+fn contact_inside(p: vec4<f32>, margin: f32) -> bool {
+    return all(abs(p.xy) < vec2<f32>(p.w - margin)) & (p.z > margin) & (p.z < p.w - margin);
+}
+
+fn contact_candidate(start: vec4<f32>, ray: vec4<f32>, t: f32) -> bool {
+    let clip = start + t * ray;
+    let ndc = clip.xyz / clip.w;
+    let uv = ndc.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    let tap = vec2<i32>(uv * camera.viewport.xy);
+    return textureLoad(contact_depth, tap, 0) < ndc.z;
+}
+
 fn contact_shadow(
     position: vec3<f32>,
     pixel: vec2<f32>,
@@ -512,8 +529,23 @@ fn contact_shadow(
     let offset = camera.screen_uv.zw * camera.viewport.xy / camera.screen_uv.xy;
     let noise = fract(52.9829189 * fract(dot(floor(pixel + offset), vec2<f32>(0.06711056, 0.00583715))));
     let receiver = vec2<i32>(pixel);
-    for (var i = 0u; i < steps; i += 1u) {
-        let t = (f32(i) + max(noise, 0.1)) / f32(steps);
+    let jitter = max(noise, 0.1);
+    var i = 0u;
+    let margin = max(start.w, end.w) * 1e-5;
+    // Read independent depths together until a possible hit. Only skip
+    // complete groups with no closer sample. The first uncertain group
+    // and the tail still use the ordered receiver and thickness tests.
+    if (contact_inside(start, margin) && contact_inside(end, margin)) {
+        for (; i + 3u <= steps; i += 3u) {
+            if (contact_candidate(start, ray, (f32(i) + jitter) / f32(steps))
+                | contact_candidate(start, ray, (f32(i + 1u) + jitter) / f32(steps))
+                | contact_candidate(start, ray, (f32(i + 2u) + jitter) / f32(steps))) {
+                break;
+            }
+        }
+    }
+    for (; i < steps; i += 1u) {
+        let t = (f32(i) + jitter) / f32(steps);
         let clip = start + t * ray;
         let ndc = clip.xyz / clip.w;
         let uv = ndc.xy * vec2<f32>(0.5, -0.5) + 0.5;
@@ -522,11 +554,8 @@ fn contact_shadow(
             break;
         }
         let tap = vec2<i32>(uv * camera.viewport.xy);
-        if (all(tap == receiver)) {
-            continue;
-        }
         let depth = textureLoad(contact_depth, tap, 0);
-        if (depth >= ndc.z) {
+        if (depth >= ndc.z || all(tap == receiver)) {
             continue;
         }
         let blocker = camera.inverse_view_projection * vec4<f32>(ndc.xy, depth, 1.0);
@@ -601,6 +630,13 @@ fn fs_main(input: VertexOutput, @builtin(front_facing) front: bool) -> @location
     return distance_fog(shade(input, front),input.world_position);
 }
 
+// Uses the same invariant vs_main position and raster state as fs_opaque.
+// Colour writes are disabled while populating the main depth attachment.
+@fragment
+fn fs_opaque_depth() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
 @fragment
 fn fs_opaque(input: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     return distance_fog(shade(input, front),input.world_position);
@@ -621,6 +657,114 @@ fn cloth_weave(uv: vec2<f32>, threads: f32) -> f32 {
     let yarn = cos(p * 6.2831853 + tension * 0.65) * fade;
     let rib = cos((p.x - p.y) * 1.5707963 + tension.x * 0.45) * twill;
     return 1.0 + 0.075 * yarn.x + 0.05 * yarn.y + 0.075 * rib;
+}
+
+struct Brdf {
+    normal: vec3<f32>,
+    view: vec3<f32>,
+    n_dot_v: f32,
+    roughness: f32,
+    metallic: f32,
+    f0: vec3<f32>,
+    fresnel_range: vec3<f32>,
+    diffuse_color: vec3<f32>,
+};
+
+// The two call sites use literal flags so a room with only point and spot
+// lights can omit the area-light sample loop and directional shadow path.
+fn direct_lighting(input: VertexOutput, brdf: Brdf, ambient: vec3<f32>, point_spot_only: bool) -> vec3<f32> {
+    let n = brdf.normal;
+    let v = brdf.view;
+    let texel_scale = camera.camera_position.w * input.clip_position.w;
+    var color = ambient;
+    // One loop keeps ordinary lights on a single iteration. Sample every
+    // corner of a rectangular emitter before advancing to the next light.
+    var i = 0u;
+    var corner = 0u;
+    var outside = input.outside_lights;
+    while i < MAX_LIGHTS {
+        // The mask covers at most 28 lights, so its complement always
+        // contains a set bit. Consume the current light only once per panel.
+        if (!point_spot_only && corner == 0u) {
+            let skip = firstTrailingBit(~outside);
+            i += skip;
+            outside >>= skip + 1u;
+        }
+        let light = lights.lights[i];
+        let kind = light.direction_kind.w;
+        if (kind < 0.0) {
+            break;
+        }
+        let rect = !point_spot_only && kind > 2.5;
+        let sample_index = corner;
+        if (rect) {
+            corner = (corner + 1u) & 3u;
+        }
+        if (corner == 0u) {
+            i += 1u;
+        }
+        var l: vec3<f32>;
+        var contact_length = camera.contact_shadows.x;
+        var radiance = light.color_intensity.rgb * light.color_intensity.w;
+        if (!point_spot_only && kind < 0.5) {
+            l = normalize(-light.direction_kind.xyz);
+        } else {
+            var emitter = light.position_range.xyz;
+            if (rect) {
+                // Two-point Gaussian quadrature along each dimension of the emitter.
+                let u = select(-0.5773503, 0.5773503, (sample_index & 1u) != 0u);
+                let v = select(-0.5773503, 0.5773503, (sample_index & 2u) != 0u);
+                emitter += u * light.half_width.xyz + v * light.half_height.xyz;
+            }
+            let offset = emitter - input.world_position;
+            let distance2 = dot(offset, offset);
+            let range = light.position_range.w;
+            if ((range <= 0.0) | (distance2 >= range * range) | (dot(n, offset) <= 0.0)) {
+                continue;
+            }
+            l = offset * inverseSqrt(max(distance2, 1e-10));
+            contact_length = min(contact_length, sqrt(distance2));
+            let ratio2 = distance2 / max(range * range, 1e-8);
+            let falloff = 1.0 - ratio2 * ratio2;
+            radiance *= falloff * falloff / (distance2 + 0.25);
+            if (rect) {
+                radiance *= max(dot(-l, light.direction_kind.xyz), 0.0) * 0.25;
+            } else if (kind > 1.5) {
+                // Outside the cone the BRDF and shadow filter cannot contribute.
+                let angle = dot(-l, light.direction_kind.xyz);
+                if (angle <= light.shadow.z) {
+                    continue;
+                }
+                let cone = (angle - light.shadow.z) / max(light.shadow.y - light.shadow.z, 1e-5);
+                radiance *= smoothstep(0.0, 1.0, cone);
+            }
+        }
+        let n_dot_l = max(dot(n, l), 0.0);
+        if (n_dot_l <= 0.0) {
+            continue;
+        }
+        if (!point_spot_only && kind < 0.5) {
+            radiance *= directional_shadow_visibility(input.world_position, light.shadow.x);
+        } else if (!rect && light.shadow.x >= 0.0) {
+            radiance *= point_shadow(light.position_range.xyz, light.shadow.x, light.position_range.w, input.world_position, texel_scale);
+        }
+        if (camera.contact_shadows.z > 0.0 && light.shadow.w > 0.5
+            && contact_length > 0.002 && any(radiance > vec3<f32>(0.0))) {
+            radiance *= contact_shadow(input.world_position, input.clip_position.xy, n, l, contact_length);
+        }
+        let h = normalize(v + l);
+        let n_dot_h = max(dot(n, h), 0.0);
+        let h_dot_v = max(dot(h, v), 0.0);
+        let distribution = distribution_ggx(n_dot_h, brdf.roughness);
+        let geometry = geometry_smith(brdf.n_dot_v, n_dot_l, brdf.roughness);
+        let grazing = 1.0 - h_dot_v;
+        let grazing2 = grazing * grazing;
+        let fresnel = brdf.f0 + brdf.fresnel_range * (grazing2 * grazing2 * grazing);
+        let specular = distribution * geometry * fresnel / max(4.0 * brdf.n_dot_v * n_dot_l, 1e-4);
+        let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - brdf.metallic);
+        color += (kd * brdf.diffuse_color / PI + specular) * radiance * n_dot_l;
+    }
+    return color;
 }
 
 fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
@@ -720,78 +864,13 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
     // Cloth uses the tinted fibre response above instead of a glossy edge.
     let fresnel_range = select(vec3<f32>(1.0) - f0, vec3<f32>(0.0), cloth);
     let diffuse_color = albedo * (1.0 - metallic);
-    let texel_scale = camera.camera_position.w * input.clip_position.w;
     let ambient = select(0.5 + 0.5 * n.y, 0.86 + 0.14 * n.y, cloth);
     var color = albedo * camera.ambient.rgb * ambient;
-    for (var i = 0u; i < MAX_LIGHTS; i = i + 1u) {
-        let light = lights.lights[i];
-        let kind = light.direction_kind.w;
-        if (kind < 0.0) {
-            break;
-        }
-        let rect = kind > 2.5;
-        let sample_count = select(1u, 4u, rect);
-        for (var sample_index = 0u; sample_index < sample_count; sample_index += 1u) {
-            var l: vec3<f32>;
-            var contact_length = camera.contact_shadows.x;
-            var radiance = light.color_intensity.rgb * light.color_intensity.w;
-            if (kind < 0.5) {
-                l = normalize(-light.direction_kind.xyz);
-            } else {
-                var emitter = light.position_range.xyz;
-                if (rect) {
-                    // Two-point Gaussian quadrature along each dimension of the emitter.
-                    let u = select(-0.5773503, 0.5773503, (sample_index & 1u) != 0u);
-                    let v = select(-0.5773503, 0.5773503, (sample_index & 2u) != 0u);
-                    emitter += u * light.half_width.xyz + v * light.half_height.xyz;
-                }
-                let offset = emitter - input.world_position;
-                let distance2 = dot(offset, offset);
-                let range = light.position_range.w;
-                if (range <= 0.0 || distance2 >= range * range || dot(n, offset) <= 0.0) {
-                    continue;
-                }
-                l = offset * inverseSqrt(max(distance2, 1e-10));
-                contact_length = min(contact_length, sqrt(distance2));
-                let ratio2 = distance2 / max(range * range, 1e-8);
-                let falloff = 1.0 - ratio2 * ratio2;
-                radiance *= falloff * falloff / (distance2 + 0.25);
-                if (rect) {
-                    radiance *= max(dot(-l, light.direction_kind.xyz), 0.0) * 0.25;
-                } else {
-                    if (kind > 1.5) {
-                        let angle = dot(-l, light.direction_kind.xyz);
-                        let cone = (angle - light.shadow.z) / max(light.shadow.y - light.shadow.z, 1e-5);
-                        radiance *= smoothstep(0.0, 1.0, cone);
-                    }
-
-                }
-            }
-            let n_dot_l = max(dot(n, l), 0.0);
-            if (n_dot_l <= 0.0) {
-                continue;
-            }
-            if (kind < 0.5) {
-                radiance *= directional_shadow_visibility(input.world_position, light.shadow.x);
-            } else if (!rect && light.shadow.x >= 0.0) {
-                radiance *= point_shadow(light.position_range.xyz, light.shadow.x, light.position_range.w, input.world_position, texel_scale);
-            }
-            if (camera.contact_shadows.z > 0.0 && light.shadow.w > 0.5
-                && contact_length > 0.002 && any(radiance > vec3<f32>(0.0))) {
-                radiance *= contact_shadow(input.world_position, input.clip_position.xy, n, l, contact_length);
-            }
-            let h = normalize(v + l);
-            let n_dot_h = max(dot(n, h), 0.0);
-            let h_dot_v = max(dot(h, v), 0.0);
-            let distribution = distribution_ggx(n_dot_h, roughness);
-            let geometry = geometry_smith(n_dot_v, n_dot_l, roughness);
-            let grazing = 1.0 - h_dot_v;
-            let grazing2 = grazing * grazing;
-            let fresnel = f0 + fresnel_range * (grazing2 * grazing2 * grazing);
-            let specular = distribution * geometry * fresnel / max(4.0 * n_dot_v * n_dot_l, 1e-4);
-            let kd = (vec3<f32>(1.0) - fresnel) * (1.0 - metallic);
-            color += (kd * diffuse_color / PI + specular) * radiance * n_dot_l;
-        }
+    let brdf = Brdf(n, v, n_dot_v, roughness, metallic, f0, fresnel_range, diffuse_color);
+    if (camera.point_spot_only != 0u) {
+        color = direct_lighting(input, brdf, color, true);
+    } else {
+        color = direct_lighting(input, brdf, color, false);
     }
     color += emissive;
     // Optional image-based lighting from an installed environment cubemap.

@@ -203,9 +203,9 @@ fn luma_edge_detection_fragment_main(in: EdgeDetectionVaryings) -> @location(0) 
     var delta: vec4<f32> = vec4(abs(L - vec2(Lleft, Ltop)), 0.0, 0.0);
     var edges = step(threshold, delta.xy);
 
-    // Then discard if there is no edge:
+    // A flat pixel has zero weight in both directions.
     if (dot(edges, vec2(1.0)) == 0.0) {
-        discard;
+        return vec4(0.0);
     }
 
     // Calculate right and bottom deltas:
@@ -552,7 +552,13 @@ fn blending_weight_calculation_fragment_main(in: BlendingWeightCalculationVaryin
 
     var weights = vec4(0.0);
 
-    var e = textureSample(edges_texture, linear_sampler, in.tex_coord).rg;
+    // Keep the original bilinear sample even when the interpolated UV is
+    // just off the texel centre. Alpha records the pre-adaptation edge test.
+    let flags = textureSample(edges_texture, linear_sampler, in.tex_coord);
+    if (flags.a < 0.5) {
+        return weights;
+    }
+    let e = flags.rg;
 
     if (e.g > 0.0) {    // Edge at north
         // Diagonals have both north and west edges, so searching for them in

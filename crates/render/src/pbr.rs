@@ -68,7 +68,8 @@ struct CameraUniform {
     fog: [f32; 4],
     fog_start: f32,
     mip_bias: f32,
-    padding: [f32; 2],
+    point_spot_only: u32,
+    padding: u32,
 }
 
 impl CameraUniform {
@@ -114,7 +115,8 @@ impl CameraUniform {
             fog: frame.post.fog.uniform(),
             fog_start: frame.post.fog.start,
             mip_bias: 0.0,
-            padding: [0.0; 2],
+            point_spot_only: u32::from(frame.point_spot_only()),
+            padding: 0,
             focus: frame
                 .reveal()
                 .map_or([0; 4], |wave| [wave.subject[0], wave.subject[1], 0, 0]),
@@ -367,22 +369,45 @@ struct ShadowCaster {
 #[derive(Default)]
 struct ShadowLayer {
     matrix: Option<Mat4>,
+    // The immutable prefix can be saved separately from moving casters.
     casters: Vec<ShadowCaster>,
+    fixed: usize,
+    static_depth: Option<wgpu::TextureView>,
+}
+
+#[derive(Debug, PartialEq)]
+enum ShadowUpdate {
+    Unchanged,
+    Redraw,
+    Animate,
 }
 
 impl ShadowLayer {
-    fn update(&mut self, matrix: Mat4, dynamic: bool, draws: &mut Vec<ShadowCaster>) -> bool {
-        if !dynamic && self.matrix == Some(matrix) && self.casters == *draws {
-            return false;
+    fn update(
+        &mut self,
+        matrix: Mat4,
+        fixed: usize,
+        draws: &mut Vec<ShadowCaster>,
+    ) -> ShadowUpdate {
+        let stable = self.matrix == Some(matrix)
+            && self.fixed == fixed
+            && self.casters[..fixed] == draws[..fixed];
+        // Both faces must be static to skip the pass. When an animated
+        // caster leaves, restore the background even on the last frame.
+        if stable && self.casters.len() == fixed && draws.len() == fixed {
+            return ShadowUpdate::Unchanged;
         }
-        // Dynamic geometry is not represented by its model matrix alone.
-        // Invalidate the layer until its last animated caster has left.
-        self.matrix = (!dynamic).then_some(matrix);
+        self.matrix = Some(matrix);
+        self.fixed = fixed;
         std::mem::swap(&mut self.casters, draws);
-        true
+        if stable {
+            ShadowUpdate::Animate
+        } else {
+            self.static_depth = None;
+            ShadowUpdate::Redraw
+        }
     }
 }
-
 pub(crate) struct StaticGeometry<'a> {
     pub(crate) revision: u64,
     pub(crate) palettes: &'a [Option<Arc<[Mat4]>>],
@@ -435,6 +460,7 @@ pub struct PbrRenderer {
     surface_pipelines: HashMap<(surface::PipelineKey, Option<Arc<str>>), wgpu::RenderPipeline>,
     fallback_array: wgpu::TextureView,
     pipelines: Pipelines,
+    opaque_depth: Option<[wgpu::RenderPipeline; 2]>,
     reflection_pipelines: Pipelines,
     outline: outline::OutlinePass,
     contact_prepass: [wgpu::RenderPipeline; 2],
@@ -446,7 +472,10 @@ pub struct PbrRenderer {
     contact_prepass_group: wgpu::BindGroup,
     cached_shadows: Option<ShadowKey>,
     shadow_faces: [ShadowLayer; SHADOW_LAYERS],
+    cache_static_depth: bool,
+    fixed_shadows: Vec<ShadowCaster>,
     shadow_draws: Vec<ShadowCaster>,
+    animated_shadows: Vec<ShadowCaster>,
     synced_assets: Option<(u64, u64)>,
     static_instances: Option<(u64, u64)>,
     forward_group: Option<wgpu::BindGroup>,
@@ -456,7 +485,7 @@ pub struct PbrRenderer {
     shadow_layers: Vec<wgpu::TextureView>,
     shadow_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
-    _shadow_texture: wgpu::Texture,
+    shadow_texture: wgpu::Texture,
     shadow_frame_group: wgpu::BindGroup,
     shadow_cameras: Vec<wgpu::Buffer>,
     shadow_groups: Vec<wgpu::BindGroup>,
@@ -775,7 +804,7 @@ impl PbrRenderer {
             .map(|geometry| (geometry.revision, assets.pbr_revision()));
         if instance_key.is_none() || self.static_instances != instance_key {
             self.geometry
-                .upload(gpu, assets, frame.objects, geometry.as_ref())?;
+                .upload(gpu, assets, frame, geometry.as_ref())?;
             self.static_instances = instance_key;
         }
         let frustum = Frustum::new(frame.view_projection);
@@ -949,6 +978,9 @@ impl PbrRenderer {
                 directional: directional_shadow_light,
             });
         if lit && shadow_maps_dirty(self.cached_shadows.as_ref(), shadow_key.as_ref()) {
+            if !shadow_lights.is_empty() || directional_shadow_light.is_some() {
+                self.prepare_shadow_casters(frame.objects, geometry.is_some());
+            }
             for (index, (_, light)) in shadow_lights.iter().enumerate() {
                 for face in 0..SHADOW_FACES {
                     let matrix = point_face_matrix(light.position, light.range, face);
@@ -958,7 +990,6 @@ impl PbrRenderer {
                         frame.objects,
                         index * SHADOW_FACES + face,
                         matrix,
-                        geometry.is_some(),
                     );
                 }
             }
@@ -970,7 +1001,6 @@ impl PbrRenderer {
                     frame.objects,
                     DIRECTIONAL_SHADOW_LAYER,
                     matrix,
-                    geometry.is_some(),
                 );
             }
             self.cached_shadows = shadow_key;
@@ -978,7 +1008,13 @@ impl PbrRenderer {
         if let Some(reflection) = reflected {
             let size = render_size.map(|pixels| (pixels / 2).max(1));
             let shared = std::ptr::eq(frame.objects, reflection.objects);
-            self.reflection_pass(gpu, assets, encoder, reflection, size, shared)?;
+            // Reflections bind the main light buffer, even when the reflected
+            // camera has its own object list. Classify that same set of lights.
+            let reflected = PbrFrame {
+                lights: frame.lights,
+                ..*reflection
+            };
+            self.reflection_pass(gpu, assets, encoder, &reflected, size, shared)?;
         }
         if self.forward_group.is_none() {
             let depth = self

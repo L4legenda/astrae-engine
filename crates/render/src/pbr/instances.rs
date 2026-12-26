@@ -9,6 +9,29 @@ pub(super) struct InstanceBuffers {
     palette: Vec<[[f32; 4]; 4]>,
 }
 
+// The low four instance flags describe geometry. Use the remaining bits to
+// exclude distant point and spot lights from the mixed-light shader loop.
+const LIGHT_MASK_SHIFT: u32 = 4;
+
+fn excluded_lights(bounds: MeshBounds, lights: &[Light]) -> u32 {
+    let mut mask = 0;
+    for (i, light) in lights
+        .iter()
+        .take((u32::BITS - LIGHT_MASK_SHIFT) as usize)
+        .enumerate()
+    {
+        if matches!(light.kind, LightKind::Point | LightKind::Spot { .. }) {
+            let closest = light.position.clamp(bounds.min, bounds.max);
+            // Leave a margin at grazing intersections, as for the view frustum.
+            let radius = light.range + 0.001;
+            if closest.distance_squared(light.position) > radius * radius {
+                mask |= 1 << i;
+            }
+        }
+    }
+    mask
+}
+
 impl InstanceBuffers {
     pub(super) fn new(device: &wgpu::Device) -> Self {
         let joints_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -36,9 +59,13 @@ impl InstanceBuffers {
         &mut self,
         gpu: &Gpu,
         assets: &Assets,
-        objects: &[PbrObject<'_>],
+        frame: &PbrFrame<'_>,
         geometry: Option<&StaticGeometry<'_>>,
     ) -> Result<()> {
+        let objects = frame.objects;
+        // A static instance buffer can outlive its light list. Only write
+        // exclusions for buffers rebuilt with the current lights every frame.
+        let filter_lights = geometry.is_none() && !frame.point_spot_only();
         self.records.clear();
         self.records.reserve(objects.len());
         let mut joint_data = JointUpload {
@@ -63,6 +90,9 @@ impl InstanceBuffers {
             }
             if object.billboards {
                 flags |= 8;
+            }
+            if filter_lights && let Some(bounds) = self.bounds[index] {
+                flags |= excluded_lights(bounds, frame.lights) << LIGHT_MASK_SHIFT;
             }
             let (indent, indent_normal) = indent_slots(object.indent);
             self.records.push(InstanceData {
@@ -187,21 +217,7 @@ impl PbrRenderer {
             );
             frame.view_projection.project_point3(center).z
         });
-        let [opaque_draws, masks, blends, adds, prepass, effects] = stages;
-        #[derive(Clone, Copy)]
-        enum DrawPhase {
-            Surface,
-            Depth,
-            Silhouette,
-        }
-        for (mut draws, pipelines, merge, phase) in [
-            (opaque_draws, opaque, true, DrawPhase::Surface),
-            (masks, &pipelines.mask, true, DrawPhase::Surface),
-            (prepass, &pipelines.mask, true, DrawPhase::Depth),
-            (blends, &pipelines.blend, false, DrawPhase::Surface),
-            (adds, &pipelines.additive, false, DrawPhase::Surface),
-            (effects, &pipelines.blend, false, DrawPhase::Silhouette),
-        ] {
+        for draws in &mut stages {
             let priority = |((_, id), _): &((ModelMeshId, PbrMaterialId), u32)| {
                 self.materials[id]
                     .surface
@@ -211,8 +227,36 @@ impl PbrRenderer {
             if draws.iter().any(|d| priority(d) != 0) {
                 draws.sort_by_key(priority);
             }
+        }
+        // Pre-fill the forward depth buffer only for ordinary opaque geometry.
+        // Leave clipped views, reflected winding and custom depth/stencil rules
+        // untouched. LessEqual in the colour pass preserves coplanar draw order.
+        let [opaque_draws, masks, blends, adds, prepass, effects] = &stages;
+        let prime = self.opaque_depth.as_ref().filter(|_| {
+            !reflected
+                && frame.clip_plane == [0.0, 0.0, 0.0, 1.0]
+                && frame.active_contacts(true).is_some()
+                && opaque_draws
+                    .iter()
+                    .all(|((_, id), _)| self.materials[id].surface.is_none())
+        });
+        #[derive(Clone, Copy)]
+        enum DrawPhase {
+            Surface,
+            Depth,
+            Silhouette,
+        }
+        let depth = prime.map(|pipelines| (opaque_draws, pipelines, true, DrawPhase::Surface));
+        for (draws, pipelines, merge, phase) in depth.into_iter().chain([
+            (opaque_draws, opaque, true, DrawPhase::Surface),
+            (masks, &pipelines.mask, true, DrawPhase::Surface),
+            (prepass, &pipelines.mask, true, DrawPhase::Depth),
+            (blends, &pipelines.blend, false, DrawPhase::Surface),
+            (adds, &pipelines.additive, false, DrawPhase::Surface),
+            (effects, &pipelines.blend, false, DrawPhase::Silhouette),
+        ]) {
             let mut bound_variant = None;
-            let mut draws = draws.into_iter().peekable();
+            let mut draws = draws.iter().copied().peekable();
             while let Some(((mesh_id, material_id), instances)) =
                 next_instance_run(&mut draws, merge)
             {
@@ -280,6 +324,28 @@ pub(super) fn draw_points(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn light_mask_preserves_grazing_lights_and_never_wraps_to_slot_zero() {
+        let bounds = MeshBounds {
+            min: -Vec3::ONE,
+            max: Vec3::ONE,
+        };
+        let distant = Light::point(Vec3::X * 4., Vec3::ONE, 1., 2.);
+        let mut lights = vec![distant; 32];
+        lights[0].position = Vec3::X * 3.;
+        lights[1] = Light::directional(Vec3::X, Vec3::ONE, 1.);
+        lights[2] = Light::rect(
+            Vec3::X * 4.,
+            -Vec3::X,
+            Vec3::ONE,
+            1.,
+            2.,
+            [Vec3::Y, Vec3::Z],
+        );
+        lights[3] = Light::spot(Vec3::X * 4., -Vec3::X, Vec3::ONE, 1., 2., [10., 30.]);
+        assert_eq!(excluded_lights(bounds, &lights), 0x0fff_fff8);
+    }
 
     #[test]
     fn translucent_objects_follow_the_camera_and_keep_equal_depth_order() {

@@ -255,6 +255,7 @@ impl PbrRenderer {
             bind_group_layouts: &[Some(&frame_layout), Some(&material_layout)],
             immediate_size: 0,
         });
+        const DEPTH_ONLY: &str = "fs_opaque_depth";
         let pipeline = |label: &str,
                         entry: &str,
                         blend: Option<wgpu::BlendState>,
@@ -295,7 +296,11 @@ impl PbrRenderer {
                     targets: &[Some(wgpu::ColorTargetState {
                         format: HDR_FORMAT,
                         blend,
-                        write_mask: wgpu::ColorWrites::ALL,
+                        write_mask: if entry == DEPTH_ONLY {
+                            wgpu::ColorWrites::empty()
+                        } else {
+                            wgpu::ColorWrites::ALL
+                        },
                     })],
                 }),
                 multiview_mask: None,
@@ -321,6 +326,9 @@ impl PbrRenderer {
                     pipeline(label, entry, blend, depth_write, None),
                 ]
             };
+        // Tile-based GPUs can already reject occluded opaque fragments on chip.
+        let discrete = gpu.adapter.get_info().device_type == wgpu::DeviceType::DiscreteGpu;
+        let opaque_depth = discrete.then(|| pair("PBR opaque depth", DEPTH_ONLY, None, true));
         let pipelines = Pipelines {
             opaque: pair("PBR opaque pipeline", "fs_opaque", None, true),
             mask: pair("PBR mask pipeline", "fs_main", None, true),
@@ -512,7 +520,9 @@ impl PbrRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let shadow_view = shadow_texture.create_view(&wgpu::TextureViewDescriptor {
@@ -686,6 +696,7 @@ impl PbrRenderer {
             surface_pipelines: HashMap::new(),
             fallback_array: surface::array_view(reflection_fallback.texture()),
             pipelines,
+            opaque_depth,
             motion: None,
             motion_shader: shader,
             reflection_pipelines,
@@ -699,7 +710,10 @@ impl PbrRenderer {
             contact_prepass_group,
             cached_shadows: None,
             shadow_faces: std::array::from_fn(|_| ShadowLayer::default()),
+            cache_static_depth: discrete,
+            fixed_shadows: Vec::new(),
             shadow_draws: Vec::new(),
+            animated_shadows: Vec::new(),
             synced_assets: None,
             static_instances: None,
             forward_group: None,
@@ -715,7 +729,7 @@ impl PbrRenderer {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            _shadow_texture: shadow_texture,
+            shadow_texture,
             shadow_frame_group,
             shadow_cameras,
             shadow_groups,

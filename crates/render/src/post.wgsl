@@ -263,37 +263,53 @@ fn fxaa_color(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
 
 const BLOOM_KERNEL = array<f32, 5>(0.2865048, 0.7316156, 1.0, 0.7316156, 0.2865048);
 
-fn bloom_axis(uv: f32, size: f32, step: f32) -> array<vec2<f32>, 3> {
+struct BloomAxis {
+    uv: vec3<f32>,
+    weight: vec3<f32>,
+}
+
+// On odd dimensions the reduced target rounds down. Keep the original
+// sample positions, then distribute each tap to its two nearest texels.
+fn bloom_footprint(position: f32, base: f32, texels: vec3<f32>) -> vec3<f32> {
+    let p = clamp(position - base, 0.0, 5.0);
+    return max(1.0 - abs(p - texels), vec3<f32>(0.0));
+}
+
+fn bloom_weights(p: f32, base: f32, step: f32, texels: vec3<f32>) -> vec3<f32> {
+    return BLOOM_KERNEL[0] * bloom_footprint(p - 2.0 * step, base, texels)
+         + BLOOM_KERNEL[1] * bloom_footprint(p - step, base, texels)
+         + BLOOM_KERNEL[2] * bloom_footprint(p, base, texels)
+         + BLOOM_KERNEL[3] * bloom_footprint(p + step, base, texels)
+         + BLOOM_KERNEL[4] * bloom_footprint(p + 2.0 * step, base, texels);
+}
+
+fn bloom_axis(uv: f32, size: f32, step: f32) -> BloomAxis {
     let position = uv * size - 0.5;
     let base = floor(position - 2.0 * step);
-    var weights: array<f32, 6>;
+    // Pack the six weights into three pairs. Each pair is one bilinear
+    // lookup. Keep the common, evenly spaced kernel in registers.
+    var left: vec3<f32>;
+    var right: vec3<f32>;
     if step == 1.0 {
         let fraction = fract(position);
-        weights[0] = BLOOM_KERNEL[0] * (1.0 - fraction);
-        for (var i = 1; i < 5; i += 1) {
-            weights[i] = mix(BLOOM_KERNEL[i], BLOOM_KERNEL[i - 1], fraction);
-        }
-        weights[5] = BLOOM_KERNEL[4] * fraction;
+        let even = vec3<f32>(BLOOM_KERNEL[0], BLOOM_KERNEL[2], BLOOM_KERNEL[4]);
+        let odd = vec2<f32>(BLOOM_KERNEL[1], BLOOM_KERNEL[3]);
+        left = mix(even, vec3<f32>(0.0, odd), fraction);
+        right = mix(vec3<f32>(odd, 0.0), even, fraction);
     } else {
-        // A half-size target rounds down on odd dimensions. Deposit each
-        // tap into the two texels it would have sampled before packing.
-        for (var i = 0; i < 5; i += 1) {
-            let sample_position = position + f32(i - 2) * step - base;
-            let left = min(u32(max(floor(sample_position), 0.0)), 4u);
-            let fraction = clamp(sample_position - f32(left), 0.0, 1.0);
-            weights[left] += BLOOM_KERNEL[i] * (1.0 - fraction);
-            weights[left + 1u] += BLOOM_KERNEL[i] * fraction;
-        }
+        left = bloom_weights(position, base, step, vec3<f32>(0.0, 2.0, 4.0));
+        right = bloom_weights(position, base, step, vec3<f32>(1.0, 3.0, 5.0));
     }
-    var result: array<vec2<f32>, 3>;
-    for (var i = 0u; i < 3u; i += 1u) {
-        let left = weights[i * 2u];
-        let right = weights[i * 2u + 1u];
-        let weight = left + right;
-        let offset = right / max(weight, 1e-6);
-        result[i] = vec2<f32>((base + f32(i * 2u) + 0.5 + offset) / size, weight);
-    }
-    return result;
+    let weight = left + right;
+    let offset = right / max(weight, vec3<f32>(1e-6));
+    return BloomAxis((base + vec3<f32>(0.5, 2.5, 4.5) + offset) / size, weight);
+}
+
+fn bloom_row(acc: vec3<f32>, xs: BloomAxis, y: f32, weight: f32) -> vec3<f32> {
+    let a = textureSampleLevel(bloom_tex, linear_sampler, vec2<f32>(xs.uv.x, y), 0.0).rgb;
+    let b = textureSampleLevel(bloom_tex, linear_sampler, vec2<f32>(xs.uv.y, y), 0.0).rgb;
+    let c = textureSampleLevel(bloom_tex, linear_sampler, vec2<f32>(xs.uv.z, y), 0.0).rgb;
+    return acc + a * xs.weight.x * weight + b * xs.weight.y * weight + c * xs.weight.z * weight;
 }
 
 fn sample_bloom(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
@@ -301,13 +317,9 @@ fn sample_bloom(uv: vec2<f32>, texel: vec2<f32>) -> vec3<f32> {
     let step = min(size * texel * 2.0, vec2<f32>(1.0));
     let xs = bloom_axis(uv.x, size.x, step.x);
     let ys = bloom_axis(uv.y, size.y, step.y);
-    var bloom = vec3<f32>(0.0);
-    for (var y = 0; y < 3; y += 1) {
-        for (var x = 0; x < 3; x += 1) {
-            bloom += textureSampleLevel(bloom_tex, linear_sampler, vec2<f32>(xs[x].x, ys[y].x), 0.0).rgb
-                * xs[x].y * ys[y].y;
-        }
-    }
+    var bloom = bloom_row(vec3<f32>(0.0), xs, ys.uv.x, ys.weight.x);
+    bloom = bloom_row(bloom, xs, ys.uv.y, ys.weight.y);
+    bloom = bloom_row(bloom, xs, ys.uv.z, ys.weight.z);
     let sum = 1.0 + 2.0 * (BLOOM_KERNEL[0] + BLOOM_KERNEL[1]);
     return bloom / (sum * sum);
 }

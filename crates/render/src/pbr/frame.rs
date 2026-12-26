@@ -374,6 +374,13 @@ impl PbrFrame<'_> {
         })
     }
 
+    pub(super) fn point_spot_only(&self) -> bool {
+        self.lights
+            .iter()
+            .take(MAX_LIGHTS)
+            .all(|light| matches!(light.kind, LightKind::Point | LightKind::Spot { .. }))
+    }
+
     pub(super) fn active_contacts(&self, lit: bool) -> Option<ContactShadows> {
         self.post.contact_shadows.filter(|settings| {
             lit && settings.active()

@@ -82,7 +82,7 @@ impl PbrRenderer {
             let other = self
                 .separate_reflection
                 .get_or_insert_with(|| InstanceBuffers::new(&gpu.device));
-            other.upload(gpu, assets, frame.objects, None)?;
+            other.upload(gpu, assets, frame, None)?;
             self.separate_reflection.as_ref().unwrap()
         };
         let visible: Vec<_> = buffers

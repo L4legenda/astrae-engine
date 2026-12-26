@@ -2,25 +2,16 @@
 use super::*;
 
 impl PbrRenderer {
-    pub(super) fn render_shadow_layer(
+    // Resolve materials, mesh versions and animation once for all lights.
+    pub(super) fn prepare_shadow_casters(
         &mut self,
-        gpu: &Gpu,
-        encoder: &mut wgpu::CommandEncoder,
         objects: &[PbrObject<'_>],
-        layer: usize,
-        matrix: Mat4,
         static_geometry_changed: bool,
     ) {
-        let frustum = (layer != DIRECTIONAL_SHADOW_LAYER).then(|| Frustum::new(matrix));
-        self.shadow_draws.clear();
-        let mut dynamic = static_geometry_changed;
+        self.fixed_shadows.clear();
+        self.animated_shadows.clear();
         for (index, object) in objects.iter().enumerate() {
             if !object.casts_shadows || object.mirror || object.outline_only || object.billboards {
-                continue;
-            }
-            if let (Some(frustum), Some(bounds)) = (&frustum, self.geometry.bounds[index])
-                && !frustum.intersects_bounds(bounds.min, bounds.max)
-            {
                 continue;
             }
             let Some(material) = self.materials.get(&object.material) else {
@@ -38,11 +29,17 @@ impl PbrRenderer {
             let Some(&version) = self.mesh_versions.get(&object.mesh) else {
                 continue;
             };
-            dynamic |= authored.is_some_and(|s| s.camera_dependent)
+            let animated = static_geometry_changed
+                || authored.is_some_and(|s| s.camera_dependent)
                 || object.joints.is_some()
                 || object.paper_motion.is_some()
                 || object.assembly_progress.is_some();
-            self.shadow_draws.push(ShadowCaster {
+            let list = if animated {
+                &mut self.animated_shadows
+            } else {
+                &mut self.fixed_shadows
+            };
+            list.push(ShadowCaster {
                 material: authored.map(|m| (object.material, m.version)),
                 mesh: object.mesh,
                 version,
@@ -50,27 +47,127 @@ impl PbrRenderer {
                 instance: index as u32,
             });
         }
+    }
+
+    pub(super) fn render_shadow_layer(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        objects: &[PbrObject<'_>],
+        layer: usize,
+        matrix: Mat4,
+    ) {
+        let frustum = (layer != DIRECTIONAL_SHADOW_LAYER).then(|| Frustum::new(matrix));
+        let visible =
+            |draw: &&ShadowCaster| match (&frustum, self.geometry.bounds[draw.instance as usize]) {
+                (Some(frustum), Some(bounds)) => frustum.intersects_bounds(bounds.min, bounds.max),
+                _ => true,
+            };
+        self.shadow_draws.clear();
+        self.shadow_draws
+            .extend(self.fixed_shadows.iter().filter(visible).copied());
+        let fixed = self.shadow_draws.len();
+        self.shadow_draws
+            .extend(self.animated_shadows.iter().filter(visible).copied());
         let cache = &mut self.shadow_faces[layer];
-        if !cache.update(matrix, dynamic, &mut self.shadow_draws) {
+        let moved = cache.matrix != Some(matrix);
+        let update = cache.update(matrix, fixed, &mut self.shadow_draws);
+        if update == ShadowUpdate::Unchanged {
             return;
         }
-        let matrix = matrix.to_cols_array_2d();
-        gpu.queue
-            .write_buffer(&self.shadow_cameras[layer], 0, bytemuck::bytes_of(&matrix));
-        if layer == DIRECTIONAL_SHADOW_LAYER {
-            gpu.queue.write_buffer(
-                &self.directional_shadow_buffer,
-                0,
-                bytemuck::bytes_of(&matrix),
+        if moved {
+            let matrix = matrix.to_cols_array_2d();
+            gpu.queue
+                .write_buffer(&self.shadow_cameras[layer], 0, bytemuck::bytes_of(&matrix));
+            if layer == DIRECTIONAL_SHADOW_LAYER {
+                gpu.queue.write_buffer(
+                    &self.directional_shadow_buffer,
+                    0,
+                    bytemuck::bytes_of(&matrix),
+                );
+            }
+        }
+
+        let extent = wgpu::Extent3d {
+            width: SHADOW_MAP_SIZE,
+            height: SHADOW_MAP_SIZE,
+            depth_or_array_layers: 1,
+        };
+        // A full depth copy costs 1 MiB at 512². Only cache populated
+        // mixed faces after the same background survives a second frame.
+        let bake = self.cache_static_depth
+            && update == ShadowUpdate::Animate
+            && cache.static_depth.is_none()
+            && fixed >= 16
+            && fixed < cache.casters.len();
+        if bake {
+            cache.static_depth = Some(
+                gpu.device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("PBR static shadow casters"),
+                        size: extent,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: DEPTH_FORMAT,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    })
+                    .create_view(&Default::default()),
             );
         }
+        let cache = &self.shadow_faces[layer];
+        let mut draws = cache.casters.as_slice();
+        let mut load = wgpu::LoadOp::Clear(1.0);
+        if let Some(depth) = &cache.static_depth {
+            if bake {
+                self.draw_shadow_casters(encoder, objects, layer, depth, load, &draws[..fixed]);
+            }
+            encoder.copy_texture_to_texture(
+                depth.texture().as_image_copy(),
+                wgpu::TexelCopyTextureInfo {
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer as u32,
+                    },
+                    ..self.shadow_texture.as_image_copy()
+                },
+                extent,
+            );
+            draws = &draws[fixed..];
+            if draws.is_empty() {
+                return;
+            }
+            load = wgpu::LoadOp::Load;
+        }
+        self.draw_shadow_casters(
+            encoder,
+            objects,
+            layer,
+            &self.shadow_layers[layer],
+            load,
+            draws,
+        );
+    }
+
+    fn draw_shadow_casters(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        objects: &[PbrObject<'_>],
+        layer: usize,
+        view: &wgpu::TextureView,
+        load: wgpu::LoadOp<f32>,
+        casters: &[ShadowCaster],
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("PBR shadow layer"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &self.shadow_layers[layer],
+                view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.0),
+                    load,
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,
@@ -84,8 +181,7 @@ impl PbrRenderer {
         pass.set_vertex_buffer(1, self.geometry.instances.slice(..));
         let mut variant = (false, None);
         let mut points = false;
-        let mut draws = cache
-            .casters
+        let mut draws = casters
             .iter()
             .map(|draw| {
                 let cut = objects[draw.instance as usize].assembly_progress.is_some();
