@@ -3,6 +3,7 @@ pub(crate) mod creation;
 pub(crate) mod deletion;
 pub(crate) mod environment;
 mod game_build;
+mod hair;
 pub mod images;
 mod imports;
 mod lifecycle;
@@ -124,6 +125,7 @@ pub struct Editor {
     pub changed_files: BTreeSet<PathBuf>,
     pub dragged_model: Option<PathBuf>,
     play: Option<PreviewProcess>,
+    hair_drafts: Vec<hair::Draft>,
     game_build: Option<game_build::GameBuild>,
     build: Option<playback::AssetBuild>,
     player: Option<PathBuf>,
@@ -206,6 +208,7 @@ impl Editor {
             changed_files: BTreeSet::new(),
             dragged_model: None,
             play: None,
+            hair_drafts: Vec::new(),
             game_build: None,
             build: None,
             player,

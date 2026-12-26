@@ -2,6 +2,13 @@
 use super::*;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    Project,
+    ActiveScene,
+    RemoteScene,
+}
+
 struct PlayRequest {
     tab: u64,
     revision: u64,
@@ -39,12 +46,16 @@ impl Editor {
     }
 
     pub fn toggle_play(&mut self) -> Result<()> {
-        self.toggle_preview(true)
+        self.toggle_preview(LaunchMode::Project)
+    }
+
+    pub(crate) fn toggle_active_scene(&mut self) -> Result<()> {
+        self.toggle_preview(LaunchMode::ActiveScene)
     }
 
     // Remote scene inspection must not compile arbitrary project code.
     pub(crate) fn toggle_scene_preview(&mut self) -> Result<()> {
-        self.toggle_preview(false)
+        self.toggle_preview(LaunchMode::RemoteScene)
     }
 
     pub(super) fn preview_progress(&self) -> Option<String> {
@@ -57,12 +68,12 @@ impl Editor {
         Some(format!("Подготовка игры… {n}%"))
     }
 
-    fn toggle_preview(&mut self, interactive: bool) -> Result<()> {
+    fn toggle_preview(&mut self, mode: LaunchMode) -> Result<()> {
         if crate::mcp::inspect::synthetic() {
             crate::mcp::inspect::block("Для запуска игры используйте scene_play");
             anyhow::bail!("Для запуска игры используйте scene_play")
         }
-        if self.play.take().is_some() {
+        if self.stop_player() {
             return Ok(());
         }
         if let Some(build) = &mut self.build {
@@ -75,6 +86,9 @@ impl Editor {
         let tab = self
             .active_scene()
             .or_else(|| {
+                if mode == LaunchMode::ActiveScene {
+                    return None;
+                }
                 self.images.active?;
                 self.tabs
                     .get(self.active)
@@ -84,7 +98,7 @@ impl Editor {
             .context("Сцена не открыта")?;
         let (game, menu) = if self.player.is_none() {
             let project = Manifest::read(&self.manifest_path)?;
-            let menu = interactive
+            let menu = mode == LaunchMode::Project
                 && project.game.is_some()
                 && project.settings.play_from_menu
                 && !tab.document.is_character_scene();
@@ -100,7 +114,7 @@ impl Editor {
                 revision: tab.draft_revision(),
                 saved: self.play_scene_path(tab),
             }),
-            interactive,
+            mode != LaunchMode::RemoteScene,
         )
     }
 
@@ -234,9 +248,30 @@ impl Editor {
         player::snapshot(&self.root, &tab.document)
     }
 
-    pub fn check_player(&mut self) {
-        if self.play.as_mut().is_some_and(PreviewProcess::exited) {
-            self.play = None;
+    pub(super) fn stop_player(&mut self) -> bool {
+        let Some(mut player) = self.play.take() else {
+            return false;
+        };
+        player.stop();
+        // Consume an atomic send even if F5 closed before the next timer tick.
+        if let Some(hair) = &mut player.hair {
+            hair.poll(self);
         }
+        true
+    }
+
+    pub fn check_player(&mut self) -> bool {
+        let Some(mut player) = self.play.take() else {
+            return false;
+        };
+        let exited = player.exited();
+        let received = player
+            .hair
+            .as_mut()
+            .is_some_and(|session| session.poll(self));
+        if !exited {
+            self.play = Some(player);
+        }
+        exited || received
     }
 }

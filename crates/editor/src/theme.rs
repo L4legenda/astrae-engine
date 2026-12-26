@@ -222,6 +222,7 @@ pub(super) enum Icon {
     Undo,
     Hammer,
     Play,
+    PlayScene,
     Pause,
     Stop,
 }
@@ -301,6 +302,7 @@ pub(super) fn image(icon: Icon, color: Color32) -> egui::Image<'static> {
         Icon::Trash => egui::include_image!("../art/trash-2.svg"),
         Icon::Hammer => egui::include_image!("../art/hammer.svg"),
         Icon::Play => egui::include_image!("../art/play.svg"),
+        Icon::PlayScene => egui::include_image!("../art/play-scene.svg"),
         Icon::Pause => egui::include_image!("../art/pause.svg"),
         Icon::Stop => egui::include_image!("../art/stop.svg"),
     };

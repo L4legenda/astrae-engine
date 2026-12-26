@@ -383,6 +383,11 @@ impl Renderer {
         }
     }
 
+    /// Solid and wire views use the static renderer instead of PBR.
+    pub fn editor_depth(&self) -> &wgpu::TextureView {
+        &self.depth
+    }
+
     pub fn encode_editor(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -473,7 +478,11 @@ impl Renderer {
                 view: &self.depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Clear(1.0),
-                    store: wgpu::StoreOp::Discard,
+                    store: if self.editor.is_some() {
+                        wgpu::StoreOp::Store
+                    } else {
+                        wgpu::StoreOp::Discard
+                    },
                 }),
                 stencil_ops: None,
             }),

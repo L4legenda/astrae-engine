@@ -2,6 +2,97 @@ use super::*;
 use crate::editor::Editor;
 use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Shape};
 
+fn with_hair(mut scene: Document) -> Document {
+    use astrae_assets::authoring::{
+        Character,
+        hair::{Group, Profile},
+    };
+    scene.nodes.truncate(1);
+    scene.nodes[0].character = Some(Box::new(Character {
+        model_scene: 0,
+        body_inertia: Default::default(),
+        cloth_physics: false,
+        wardrobe: vec![],
+        hair: Profile {
+            groups: vec![Group {
+                name: "Длинные пряди".into(),
+                roots: vec!["curl_L".into()],
+                ..Default::default()
+            }],
+        },
+    }));
+    scene
+}
+
+#[test]
+fn hair_curve_drag_in_a_narrow_inspector_is_one_edit_even_without_cloth() {
+    let mut scene = Document::new("Actor".into());
+    scene
+        .nodes
+        .push(Node::new(1, "Rig".into(), Some("actor.glb".into())));
+    let (project, _) = crate::checks::project();
+    let mut editor = Editor::new(project.path(), "player".into()).unwrap();
+    let tab = editor.tab();
+    tab.document = with_hair(scene);
+    tab.selection.replace(Some(Target::Node(1)));
+    let before = tab.document.clone();
+    let static_revision = tab.scene_revision;
+    let draft = tab.draft_revision();
+    let ctx = Context::default();
+    crate::theme::style(&ctx);
+    let mut time = 0.;
+    let mut frame = |events| {
+        time += 1. / 60.;
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(230., 1200.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| edit_properties(ui, tab, "волос", &[]),
+        );
+        output.textures_delta.clear();
+        output
+    };
+    frame(vec![]);
+    let output = frame(vec![]);
+    let start = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Rect(r) if r.rect.size() == vec2(13., 13.) && r.stroke.width == 2. => {
+                Some(r.rect.center())
+            }
+            _ => None,
+        })
+        .expect("selected curve key");
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: PointerButton::Primary,
+        modifiers: Modifiers::NONE,
+    };
+    frame(vec![Event::PointerMoved(start)]);
+    frame(vec![button(start, true)]);
+    for i in 1..=8 {
+        frame(vec![Event::PointerMoved(start + vec2(0., i as f32 * 3.))]);
+    }
+    frame(vec![button(start + vec2(0., 24.), false)]);
+    let edited = tab.document.clone();
+    assert!(edited != before, "drag from {start:?}");
+    let hair = &edited.nodes[0].character.as_ref().unwrap().hair;
+    let value = hair.groups[0].resolve(None, astrae_assets::authoring::hair::Parameter::Angle);
+    assert!(value.curved && value.keys[0].y < 400);
+    assert_eq!(tab.scene_revision, static_revision);
+    assert_ne!(tab.draft_revision(), draft);
+    assert_eq!(tab.undo_len(), 1);
+    tab.undo();
+    assert!(tab.document == before);
+    tab.redo();
+    assert!(tab.document == edited);
+}
+
 #[test]
 fn one_scrub_is_one_undo_even_after_many_live_updates() {
     let (project, _) = crate::checks::project();
@@ -124,6 +215,30 @@ fn gpu_inspector_layouts_and_surface_preview() {
     let mesh = Target::Node(mesh);
     let mut time = 0.;
     let mut seen = Vec::new();
+    // Optional external character. All edits and the unsaved preview live in
+    // memory or a temporary directory, even with a project from the user.
+    let character = std::env::var_os("ASTRAE_TEST_CHARACTER").map(|path| {
+        let fixture = crate::checks::external_project::fixture();
+        let path =
+            astrae_assets::authoring::resolve_asset(&fixture.root, std::path::Path::new(&path))
+                .unwrap();
+        let doc = Document::open(&path, &fixture.root).unwrap();
+        assert!(doc.is_character_scene());
+        let actor = doc.nodes.iter().find(|n| n.parent.is_none()).unwrap();
+        let profile = &actor.character.as_ref().unwrap().hair;
+        let mut preview = PreviewScene::default();
+        preview.sync(&doc, &fixture.root, false).unwrap();
+        let layout = preview.hair_layout(actor).expect("measurable hair");
+        assert!(
+            profile
+                .groups
+                .iter()
+                .flat_map(|g| &g.roots)
+                .all(|r| layout.samples.contains_key(r))
+        );
+        let selection = Target::Node(actor.id);
+        (doc, selection, layout, fixture.root)
+    });
     for (name, selection, page, w, h, dpi, query) in [
         ("object", mesh, 0, 310, 675, 1., ""),
         ("material", mesh, 1, 310, 745, 1., ""),
@@ -133,12 +248,34 @@ fn gpu_inspector_layouts_and_surface_preview() {
         ("camera", Target::Camera, 0, 310, 616, 1., ""),
         ("environment", Target::Environment, 0, 310, 565, 1., ""),
         ("query", mesh, 1, 310, 550, 1., "roughness"),
+        ("hair", mesh, 0, 280, 1060, 1., "волос"),
+        ("hair-dpi", mesh, 0, 320, 960, 1.5, "волос"),
     ] {
+        let (before, selection) = if name.starts_with("hair") {
+            if let Some((doc, target, _, _)) = &character {
+                (doc.clone(), *target)
+            } else {
+                (with_hair(before.clone()), selection)
+            }
+        } else {
+            (before.clone(), selection)
+        };
+        editor.tab().document = before.clone();
         editor.tab().selection.replace(Some(selection));
         sidebar.inspector_page = page;
         sidebar.query = query.into();
         sidebar.search_open = !query.is_empty();
         sidebar.sync_materials(&editor, &scene);
+        if name.starts_with("hair")
+            && let Some((_, _, layout, _)) = &character
+        {
+            sidebar.hair_layout = layout.clone();
+        } else if name.starts_with("hair") {
+            sidebar
+                .hair_layout
+                .samples
+                .insert("curl_L".into(), vec![0., 0.22, 0.57, 0.8, 1.]);
+        }
         let size = [(w as f32 * dpi) as u32, (h as f32 * dpi) as u32];
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
         let mut shapes = Vec::new();
@@ -176,44 +313,11 @@ fn gpu_inspector_layouts_and_surface_preview() {
             }
         }
         let jobs = ctx.tessellate(shapes, dpi);
-        let screen = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: size,
-            pixels_per_point: dpi,
-        };
-        let capture = Capture::new(&gpu, size[0], size[1]);
         let mut encoder = gpu.encoder();
         preview
             .encode_material(&gpu, &mut encoder, &scene, &editor.root, &ctx)
             .unwrap();
-        let buffers =
-            renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &jobs, &screen);
-        {
-            let mut pass = encoder
-                .begin_render_pass(&wgpu::RenderPassDescriptor {
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &capture.view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    ..Default::default()
-                })
-                .forget_lifetime();
-            renderer.render(&mut pass, &jobs, &screen);
-        }
-        capture.copy(&mut encoder);
-        gpu.queue
-            .submit(buffers.into_iter().chain([encoder.finish()]));
-        let image =
-            image::RgbaImage::from_raw(size[0], size[1], capture.rgba(&gpu).unwrap()).unwrap();
-        if let Some(folder) = std::env::var_os("ASTRAE_INSPECTOR_QA") {
-            let folder = std::path::PathBuf::from(folder);
-            std::fs::create_dir_all(&folder).unwrap();
-            image.save(folder.join(format!("{name}.png"))).unwrap();
-        }
+        let image = capture_ui(&gpu, &mut renderer, encoder, &jobs, size, dpi, name);
         if name == "material" {
             assert!(
                 image
@@ -236,9 +340,258 @@ fn gpu_inspector_layouts_and_surface_preview() {
         "Источник света",
         "Окружение",
         "Объектив",
+        "Физика волос",
+        "Кривая",
     ] {
         assert!(seen.iter().any(|s| s == field), "{field} not found");
     }
+    if let Some((doc, Target::Node(node), _, root)) = character {
+        editor.tab().document = doc;
+        editor.tab().selection.replace(Some(Target::Node(node)));
+        check_hair_viewport(&mut editor, &root, node, &gpu, &mut renderer);
+    }
+}
+
+// Render the actual viewport alongside the inspector, using the same input and
+// pose path as the editor. The source project is only used for asset loading.
+fn check_hair_viewport(
+    editor: &mut Editor,
+    root: &std::path::Path,
+    node: u64,
+    gpu: &astrae_render::Gpu,
+    renderer: &mut egui_wgpu::Renderer,
+) {
+    use crate::{
+        navigation::CameraView,
+        preview::{AnimationSample, Preview, PreviewScene},
+        sidebar::Sidebar,
+        view::View,
+    };
+    use astrae_render::EditorShading::{Lit, Material, Solid, Wire};
+
+    let ctx = Context::default();
+    crate::theme::style(&ctx);
+    let mut sidebar = Sidebar {
+        query: "волос".into(),
+        search_open: true,
+        ..Default::default()
+    };
+    let mut scene = PreviewScene::default();
+    let tab = editor.tab();
+    let original = tab.document.clone();
+    let history = tab.undo_len();
+    scene.sync_tab(tab, root, false).unwrap();
+    let target = scene
+        .animation_targets(tab)
+        .iter()
+        .find(|t| t.rig.node == node)
+        .unwrap();
+    let bounds = scene.animation_bounds(target);
+    let pose = target.clips.first().map(|clip| AnimationSample {
+        tab: tab.id,
+        rig: target.rig,
+        clip: 0,
+        time: clip.duration * 0.15,
+    });
+    let mut view = View::default();
+    let area = Rect::from_min_size(Pos2::ZERO, vec2(1160., 888.));
+    view.rect = Rect::from_min_size(Pos2::ZERO, vec2(840., area.height()));
+    let side = Rect::from_min_max(view.rect.right_top(), area.max);
+    view.grid = false;
+    let height = bounds.max.y - bounds.min.y;
+    let distance = height * 0.95;
+    let center = (bounds.min + bounds.max) * 0.5 + Vec3::Y * height * 0.26;
+    view.set_free_camera(CameraView::from_camera(
+        astrae_assets::Camera {
+            position: (center + Vec3::Z * distance).into(),
+            yaw_degrees: 0.,
+            pitch_degrees: 0.,
+            fov_degrees: 36.,
+            near: distance * 0.01,
+            far: distance * 100.,
+        },
+        distance,
+    ));
+    let mut preview = Preview::new(gpu, renderer);
+    preview.resize(gpu, renderer, view.rect, 1.);
+    let group = &original
+        .nodes
+        .iter()
+        .find(|n| n.id == node)
+        .unwrap()
+        .character
+        .as_ref()
+        .unwrap()
+        .hair
+        .groups[0];
+    let strand = group.roots.last().unwrap();
+    let mut time = 0.;
+    let mut frame =
+        |events: Vec<Event>, mode, animated: bool, name: Option<&str>, click: Option<&str>| {
+            time += 0.1;
+            view.shading = mode;
+            sidebar.sync_materials(editor, &scene);
+            editor.tab().hair_highlight = None;
+            let input = RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(area),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                ui.painter().image(
+                    preview.content(&scene).viewport.unwrap(),
+                    view.rect,
+                    Rect::from_min_max(Pos2::ZERO, egui::pos2(1., 1.)),
+                    egui::Color32::WHITE,
+                );
+                sidebar.inspector(ui, editor, &mut view, side);
+            });
+            for id in crate::effects::upload_textures(renderer, gpu, output.textures_delta) {
+                renderer.free_texture(&id);
+            }
+            let shapes = output.shapes;
+            let selection = editor.tab().hair_highlight();
+            if let Some(name) = name {
+                if name.ends_with("off") {
+                    assert!(selection.is_none());
+                } else {
+                    let h = &selection.as_ref().expect("no inspector selection").1;
+                    if name.contains("single") {
+                        assert_eq!(h.joints, sidebar.hair_layout.joints[strand]);
+                    } else {
+                        assert_eq!(
+                            h.joints.len(),
+                            group
+                                .roots
+                                .iter()
+                                .map(|r| sidebar.hair_layout.joints[r].len())
+                                .sum::<usize>()
+                        );
+                    }
+                    assert_eq!(h.selection.through, name.ends_with("through"));
+                }
+                let revision = scene.revision;
+                scene.set_hair_highlight(selection);
+                assert_eq!(
+                    scene.revision, revision,
+                    "preview should not invalidate scene assets"
+                );
+                scene.set_animation(if animated { pose } else { None }, mode);
+                let mut encoder = gpu.encoder();
+                preview
+                    .encode(gpu, &mut encoder, &mut scene, &mut view)
+                    .unwrap();
+                let jobs = ctx.tessellate(shapes, 1.);
+                let image = capture_ui(gpu, renderer, encoder, &jobs, [1160, 888], 1., name);
+                let count = image
+                    .enumerate_pixels()
+                    .filter(|(x, _, p)| *x < 840 && p[2] > 135 && p[1] > p[0].saturating_add(45))
+                    .count();
+                eprintln!("{name} · {count} turquoise pixels");
+                return (None, count);
+            }
+            let pos = click.and_then(|label| {
+                shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text().split(" · ").next() == Some(label) => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+            });
+            (pos, 0)
+        };
+    let mut render = |name: &str, mode, clicks: &[&str]| {
+        for &label in clicks {
+            for _ in 0..2 {
+                frame(vec![], Material, false, None, None);
+            }
+            let pos = frame(vec![], Material, false, None, Some(label))
+                .0
+                .unwrap_or_else(|| panic!("missing {label}"));
+            for pressed in [true, false] {
+                frame(
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                    Material,
+                    false,
+                    None,
+                    None,
+                );
+            }
+        }
+        frame(vec![], mode, mode != Material, Some(name), None).1
+    };
+    let baseline = render("editor-off", Material, &["Подсветка"]);
+    let all = render("editor-group", Material, &["Подсветка"]);
+    assert!(all > baseline + 50);
+    let one = render("editor-single", Material, &["Вся группа", strand]);
+    if group.roots.len() > 1 {
+        assert!(one < all);
+    }
+    let through = render("editor-single-through", Material, &["Сквозь модель"]);
+    assert!(through > baseline + 10);
+    assert!(render("editor-lit-through", Lit, &[strand, "Вся группа"]) > 50);
+    assert!(render("editor-solid-through", Solid, &[]) > 50);
+    assert!(render("editor-wire-through", Wire, &[]) > 50);
+    assert_eq!(
+        baseline,
+        render("editor-restored-off", Material, &["Подсветка"])
+    );
+    assert_eq!(editor.tab().document, original);
+    assert_eq!(editor.tab().undo_len(), history);
+}
+
+fn capture_ui(
+    gpu: &astrae_render::Gpu,
+    renderer: &mut egui_wgpu::Renderer,
+    mut encoder: wgpu::CommandEncoder,
+    jobs: &[egui::ClippedPrimitive],
+    size: [u32; 2],
+    dpi: f32,
+    name: &str,
+) -> image::RgbaImage {
+    use astrae_render::Capture;
+    let screen = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: size,
+        pixels_per_point: dpi,
+    };
+    let capture = Capture::new(gpu, size[0], size[1]);
+    let buffers = renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, jobs, &screen);
+    {
+        let mut pass = encoder
+            .begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &capture.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            })
+            .forget_lifetime();
+        renderer.render(&mut pass, jobs, &screen);
+    }
+    capture.copy(&mut encoder);
+    gpu.queue
+        .submit(buffers.into_iter().chain([encoder.finish()]));
+    let image = image::RgbaImage::from_raw(size[0], size[1], capture.rgba(gpu).unwrap()).unwrap();
+    if let Some(folder) = std::env::var_os("ASTRAE_INSPECTOR_QA") {
+        let folder = std::path::PathBuf::from(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        image.save(folder.join(format!("{name}.png"))).unwrap();
+    }
+    image
 }
 
 #[test]
@@ -365,6 +718,8 @@ fn a_material_scrub_creates_one_override_and_undo_restores_import() {
                     tab,
                     "roughness",
                     &mut InspectorAssets {
+                        hair_layout: &Default::default(),
+                        highlight: None,
                         entries: &[],
                         textures: &mut Default::default(),
                         library: &mut Default::default(),
@@ -503,14 +858,16 @@ fn scene_parameters_scrub_undo_and_survive_save() {
     let ctx = Context::default();
     crate::theme::style(&ctx);
     let frame = |tab: &mut Tab, events| {
-        ctx.run_ui(
+        let mut out = ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 510.))),
                 events,
                 ..Default::default()
             },
             |ui| edit_properties(ui, tab, "parameters", &[]),
-        )
+        );
+        out.textures_delta.clear();
+        out
     };
     let scrub = |tab: &mut Tab, label: &str| {
         let out = frame(tab, vec![]);

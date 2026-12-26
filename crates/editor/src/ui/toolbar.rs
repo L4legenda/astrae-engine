@@ -257,38 +257,84 @@ pub(super) fn toolbar(
             let (glyph, label, tint) = if playing {
                 (Icon::Stop, "Остановить", Color32::from_rgb(255, 112, 94))
             } else {
-                (Icon::Play, "Запустить", Color32::from_rgb(115, 219, 102))
+                (
+                    Icon::Play,
+                    "Запустить игру",
+                    Color32::from_rgb(115, 219, 102),
+                )
             };
-            let galley = ui.painter().layout_no_wrap(
-                label.to_owned(),
-                egui::FontId::proportional(13.),
-                TEXT,
-            );
-            let (rect, play) = ui
-                .allocate_exact_size(egui::vec2(galley.size().x + 45., 29.), egui::Sense::click());
-            Surface::new(6.)
-                .effect(Effect::Editor { strength: 1. })
-                .paint(ui, &play);
-            icon::paint(
-                ui,
-                glyph,
-                tint,
-                egui::pos2(rect.left() + 19., rect.center().y),
-                16.,
-            );
-            ui.painter_at(rect).galley(
-                egui::pos2(rect.left() + 34., rect.center().y - galley.size().y * 0.5),
-                galley,
-                TEXT,
-            );
-            crate::mcp::inspect::response(ui, "scene.play", "button", &play);
-            play.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, play.enabled(), label)
-            });
-            if play.on_hover_text("F5").clicked() {
+            let reserve = if playing {
+                0.
+            } else {
+                ui.spacing().item_spacing.x + 32.
+            };
+            let play = play_button(ui, "scene.play", glyph, label, tint, reserve);
+            if play.on_hover_text(format!("{label} · F5")).clicked() {
+                view.cancel_gesture(editor);
                 let result = editor.toggle_play();
                 editor.report(result);
+            } else if !playing && let Some(tab) = editor.active_scene() {
+                let hint = format!(
+                    "Запустить сцену «{}» без главного меню · F6",
+                    tab.document.name
+                );
+                let scene = play_button(
+                    ui,
+                    "scene.play_active",
+                    Icon::PlayScene,
+                    "Запустить сцену",
+                    theme::GOLD,
+                    0.,
+                );
+                if scene.on_hover_text(hint).clicked() {
+                    view.cancel_gesture(editor);
+                    let result = editor.toggle_active_scene();
+                    editor.report(result);
+                }
             }
         },
     );
+}
+
+fn play_button(
+    ui: &mut Ui,
+    id: &str,
+    glyph: Icon,
+    label: &str,
+    tint: Color32,
+    reserve: f32,
+) -> egui::Response {
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.), TEXT);
+    let width = galley.size().x + 45.;
+    let compact = width + reserve > ui.available_width();
+    let size = egui::vec2(if compact { 32. } else { width }, 29.);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    Surface::new(6.)
+        .effect(Effect::Editor { strength: 1. })
+        .paint(ui, &response);
+    let center = if compact {
+        rect.center()
+    } else {
+        rect.left_center() + egui::vec2(19., 0.)
+    };
+    icon::paint(
+        ui,
+        glyph,
+        if response.enabled() { tint } else { MUTED },
+        center,
+        18.,
+    );
+    if !compact {
+        ui.painter_at(rect).galley(
+            egui::pos2(rect.left() + 34., rect.center().y - galley.size().y * 0.5),
+            galley,
+            TEXT,
+        );
+    }
+    crate::mcp::inspect::response(ui, id, "button", &response);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
+    response
 }

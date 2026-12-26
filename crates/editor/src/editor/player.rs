@@ -12,6 +12,7 @@ pub(super) struct PreviewProcess {
     child: Child,
     tab_id: u64,
     revision: u64,
+    pub(super) hair: Option<super::hair::Session>,
     // The running player may still be opening this snapshot.
     _snapshot: Option<tempfile::TempDir>,
 }
@@ -35,6 +36,11 @@ impl PreviewProcess {
             player.arg("--scene").arg(path);
             directory = Some(dir);
         }
+        let hair = if menu {
+            None
+        } else {
+            super::hair::Session::open(&mut player, root, tab)?
+        };
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -52,6 +58,7 @@ impl PreviewProcess {
             })?;
         Ok(Self {
             child,
+            hair,
             tab_id: tab.id,
             revision: tab.draft_revision(),
             _snapshot: directory,
@@ -65,14 +72,18 @@ impl PreviewProcess {
     pub(super) fn exited(&mut self) -> bool {
         self.child.try_wait().is_ok_and(|status| status.is_some())
     }
-}
 
-impl Drop for PreviewProcess {
-    fn drop(&mut self) {
+    pub(super) fn stop(&mut self) {
         if !self.exited() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+}
+
+impl Drop for PreviewProcess {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

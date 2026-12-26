@@ -67,6 +67,7 @@ pub struct Sidebar {
     library: astrae_assets::materials::MaterialLibrary,
     material_key: Option<(u64, u64, u64)>,
     sources: Vec<astrae_assets::materials::Material3d>,
+    hair_layout: astrae_assets::authoring::hair::Layout,
     query: String,
 }
 
@@ -84,6 +85,12 @@ impl Sidebar {
         if key != self.material_key {
             self.material_key = key;
             self.library.clear();
+            self.hair_layout = node
+                .and_then(|(tab, id)| {
+                    let actor = tab.document.nodes.iter().find(|n| n.id == id)?;
+                    scene.hair_layout(actor)
+                })
+                .unwrap_or_default();
             self.sources = node.map_or_else(Vec::new, |(tab, id)| {
                 let color = tab
                     .document
@@ -637,9 +644,26 @@ impl Sidebar {
                     {
                         environment::scene_picker(ui, editor);
                     }
+                    if let Some(index) = editor.hair_draft() {
+                        ui.colored_label(theme::AMBER, editor.hair_draft_reason(index));
+                        ui.label("Заменить текущие настройки волос вариантом из F5?");
+                        ui.horizontal_wrapped(|ui| {
+                            for (accept, title) in
+                                [(true, "Применить из F5"), (false, "Оставить текущие")]
+                            {
+                                if ui.add(Button::action(title)).clicked() {
+                                    let result = editor.resolve_hair_draft(index, accept);
+                                    editor.report(result);
+                                }
+                            }
+                        });
+                        ui.separator();
+                    }
                     self.textures
                         .focus(ui.ctx(), editor.browser.revision, &editor.root, "", 0..0);
                     let mut assets = inspector::InspectorAssets {
+                        hair_layout: &self.hair_layout,
+                        highlight: None,
                         textures: &mut self.textures,
                         library: &mut self.library,
                         published: false,
@@ -655,6 +679,12 @@ impl Sidebar {
                         material_page,
                         &self.sources,
                     );
+                    if let Some(h) = assets.highlight
+                        && let Some((tab, node, _)) = self.material_key
+                        && editor.tabs[editor.active].id == tab
+                    {
+                        editor.tabs[editor.active].hair_highlight = Some((node, h));
+                    }
                     if assets.published {
                         self.library.clear();
                         editor.refresh_after_change("Общий файл материала обновлён");

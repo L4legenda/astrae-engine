@@ -212,6 +212,11 @@ impl Shell {
         }
         editor.sync_model_environment();
         let showing_image = editor.active_tab().is_some_and(|tab| tab.is_image());
+        // The open inspector must opt in each frame, including after changing
+        // tabs, filtering the inspector or collapsing the hair section.
+        if let Some(tab) = editor.tabs.get_mut(editor.active) {
+            tab.hair_highlight = None;
+        }
         if editor.images.active.is_none()
             && editor.stories.active.is_none()
             && !editor.active_tab().is_some_and(|tab| tab.is_preview())

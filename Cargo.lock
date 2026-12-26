@@ -274,6 +274,7 @@ dependencies = [
  "astrae-dialogue",
  "astrae-editor-ipc",
  "astrae-editor-protocol",
+ "astrae-hair-ui",
  "astrae-music",
  "astrae-paint",
  "astrae-platform",
@@ -327,6 +328,18 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "astrae-hair-ui"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "astrae-assets",
+ "egui",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

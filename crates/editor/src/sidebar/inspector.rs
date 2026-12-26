@@ -103,11 +103,7 @@ fn checkpoint(ui: &Ui, tab: &mut Tab, before: Document) {
     };
     let key = drag.with(("property-edit", tab.id));
     if ui.data(|d| d.get_temp(key)) == Some((start, tab.draft_revision())) {
-        if tab.selection.active() == Some(Target::Camera) {
-            tab.mark_document_changed();
-        } else {
-            tab.mark_scene_changed();
-        }
+        tab.changed_since(&before);
     } else {
         tab.checkpoint(before);
     }
@@ -136,6 +132,8 @@ pub(super) fn has_materials(tab: &Tab) -> bool {
 }
 
 pub(super) struct InspectorAssets<'a> {
+    pub hair_layout: &'a astrae_assets::authoring::hair::Layout,
+    pub highlight: Option<astrae_hair_ui::Highlight>,
     pub root: &'a std::path::Path,
     pub textures: &'a mut crate::thumbnails::Thumbnails,
     pub library: &'a mut astrae_assets::materials::MaterialLibrary,
@@ -151,6 +149,8 @@ fn edit_properties(ui: &mut Ui, tab: &mut Tab, query: &str, entries: &[Entry]) {
         tab,
         query,
         &mut InspectorAssets {
+            hair_layout: &Default::default(),
+            highlight: None,
             root: std::path::Path::new(""),
             textures: &mut Default::default(),
             library: &mut Default::default(),
@@ -193,7 +193,7 @@ pub(super) fn show_properties(
                 let mut edits = Vec::new();
                 if !material_page || !supports || !query.is_empty() {
                     found |= parameters::show(ui, &tab.document, &mut node, query, &mut edits);
-                    found |= node_properties(ui, &tab.document, &mut node, query);
+                    found |= node_properties(ui, &tab.document, &mut node, query, assets);
                 }
                 if supports && (material_page || !query.is_empty()) {
                     found |= material::show(ui, &tab.document, &mut node, assets, sources, query);
@@ -255,7 +255,13 @@ fn objective(ui: &mut Ui, lens: &mut CameraLens, query: &str) -> bool {
     )
 }
 
-fn node_properties(ui: &mut Ui, document: &Document, node: &mut Node, query: &str) -> bool {
+fn node_properties(
+    ui: &mut Ui,
+    document: &Document,
+    node: &mut Node,
+    query: &str,
+    assets: &mut InspectorAssets<'_>,
+) -> bool {
     let mut found = false;
     if let Some(actor) = &mut node.character {
         found |= section(
@@ -294,6 +300,24 @@ fn node_properties(ui: &mut Ui, document: &Document, node: &mut Node, query: &st
                 }
             },
         );
+        if document.is_character_scene() && node.parent.is_none() && !actor.hair.is_empty() {
+            found |= section(
+                ui,
+                "Физика волос",
+                "пряди хвосты завитки волосы чёлка челка инерция упругость затухание гравитация трение предел угол кривая подсветка сквозь модель hair",
+                query,
+                false,
+                |ui| {
+                    assets.highlight =
+                        astrae_hair_ui::show(ui, &mut actor.hair, assets.hair_layout, None)
+                            .highlight;
+                    note(
+                        ui,
+                        "F5 открывает просмотр анимаций. Ctrl+S сохраняет настройки во всех сценах с этим персонажем.",
+                    );
+                },
+            );
+        }
     }
     found |= section(
         ui,

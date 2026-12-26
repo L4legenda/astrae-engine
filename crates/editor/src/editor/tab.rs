@@ -23,6 +23,7 @@ pub struct Tab {
     pub(super) imported_from: Option<PathBuf>,
     pub(super) revision: Option<Revision>,
     pub selection: Selection,
+    pub(crate) hair_highlight: Option<(u64, astrae_hair_ui::Highlight)>,
     pub reveal_in_tree: Option<Target>,
     pub folded: HashSet<u64>,
     pub camera_visible: bool,
@@ -44,6 +45,11 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub(crate) fn hair_highlight(&self) -> Option<(u64, &astrae_hair_ui::Highlight)> {
+        let (node, highlight) = self.hair_highlight.as_ref()?;
+        (self.selected_node() == Some(*node)).then_some((*node, highlight))
+    }
+
     pub(super) fn new(
         id: u64,
         document: Document,
@@ -74,6 +80,7 @@ impl Tab {
             imported_from: None,
             revision,
             selection,
+            hair_highlight: None,
             reveal_in_tree: None,
             folded: HashSet::new(),
             camera_visible: true,
@@ -288,7 +295,7 @@ impl Tab {
         }
     }
 
-    fn changed_since(&mut self, before: &Document) {
+    pub(crate) fn changed_since(&mut self, before: &Document) {
         let current = &self.document.nodes;
         let old = &before.nodes;
         if current.len() != old.len()
@@ -299,7 +306,29 @@ impl Tab {
         {
             self.tree_revision = self.tree_revision.wrapping_add(1);
         }
-        if current != old
+        // A hair curve changes the F5 snapshot and undo history, but neither
+        // the static viewport nor the rig used to place inspector markers.
+        let different = |(a, b): (&Node, &Node)| {
+            if a == b {
+                return false;
+            }
+            let (Some(actor), Some(previous)) = (&a.character, &b.character) else {
+                return true;
+            };
+            if actor.hair == previous.hair || !actor.hair.same_rig(&previous.hair) {
+                return true;
+            }
+            let mut comparison = b.clone();
+            comparison
+                .character
+                .as_mut()
+                .unwrap()
+                .hair
+                .clone_from(&actor.hair);
+            &comparison != a
+        };
+        if current.len() != old.len()
+            || current.iter().zip(old).any(different)
             || self.document.native != before.native
             || self.document.environment != before.environment
         {

@@ -18,6 +18,8 @@ pub struct Character {
     pub cloth_physics: bool,
     #[serde(default)]
     pub body_inertia: BodyInertia,
+    #[serde(default, skip_serializing_if = "hair::Profile::is_empty")]
+    pub hair: hair::Profile,
     pub wardrobe: Vec<Garment>,
 }
 
@@ -51,6 +53,7 @@ pub struct Garment {
 }
 
 pub mod bevy;
+pub mod hair;
 pub mod native;
 
 pub const SCENE_LIGHT_PROBE: &str = "lighting/probe.ktx2";
@@ -343,6 +346,10 @@ impl Document {
         self.environment.validate()?;
         for node in &self.nodes {
             if let Some(character) = &node.character {
+                character
+                    .hair
+                    .validate()
+                    .with_context(|| format!("hair on {}", node.name))?;
                 let strength = character.body_inertia;
                 ensure!(
                     strength.chest.max(strength.hips) <= BodyInertia::MAX_PERCENT,

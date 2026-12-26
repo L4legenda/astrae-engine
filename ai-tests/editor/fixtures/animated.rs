@@ -15,6 +15,7 @@ pub(crate) fn fixture() -> (tempfile::TempDir, Editor, PreviewScene) {
             model_scene: 0,
             cloth_physics: false,
             body_inertia: Default::default(),
+            hair: Default::default(),
             wardrobe: vec![Garment {
                 node: "Hat".into(),
                 label: "Hat".into(),

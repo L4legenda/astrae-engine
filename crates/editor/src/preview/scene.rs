@@ -27,7 +27,7 @@ use crate::{
 type ModelReference = (
     PathBuf,
     Option<String>,
-    Option<Box<astrae_assets::authoring::Character>>,
+    Option<(usize, Vec<astrae_assets::authoring::Garment>)>,
 );
 
 struct RenderNode {
@@ -45,6 +45,9 @@ pub struct PreviewScene {
     pub cameras: Vec<(u64, Camera)>,
     pub(super) materials_main: SceneMaterials,
     pub(super) materials_camera: SceneMaterials,
+    pub(super) highlight: astrae_render::SkinHighlight,
+    pub(super) highlighted_instance: usize,
+    pub(super) highlight_revision: u64,
     pub(crate) revision: u64,
     pub(super) static_revision: u64,
     animations: animation::Animations,
@@ -84,6 +87,9 @@ impl Default for PreviewScene {
             cameras: Vec::new(),
             materials_main: SceneMaterials::default(),
             materials_camera: SceneMaterials::default(),
+            highlight: Default::default(),
+            highlighted_instance: 0,
+            highlight_revision: 0,
             materials: HashMap::new(),
             authored: HashMap::new(),
             gradients: HashMap::new(),
@@ -203,6 +209,7 @@ impl PreviewScene {
 
     fn rebuild(&mut self, doc: &Document, root: &Path, reload: bool) -> Result<()> {
         let poses = doc.world_poses()?;
+        self.highlight.clear();
         self.lighting = doc.lighting(&poses);
         if reload {
             self.assets = Assets::default();
@@ -244,7 +251,12 @@ impl PreviewScene {
                     node.character.as_deref(),
                 ))
                 .or_insert_with(|| -> Result<MeshId, String> {
-                    let reference = (path.clone(), node.mesh_uid.clone(), node.character.clone());
+                    // A curve drag changes motion, never the static model or its clothes.
+                    let view = node
+                        .character
+                        .as_ref()
+                        .map(|c| (c.model_scene, c.wardrobe.clone()));
+                    let reference = (path.clone(), node.mesh_uid.clone(), view);
                     self.model_refs.insert(reference.clone());
                     if let Some((resolved, mesh)) = self.resolved_models.get(&reference) {
                         self.model_paths.insert(resolved.clone());
@@ -411,6 +423,50 @@ impl PreviewScene {
 
     pub(crate) fn animated_materials(&self) -> bool {
         self.materials_main.material_time().is_some()
+    }
+
+    /// Only the viewport is invalidated. A selection never rebuilds the
+    /// scene or changes the saved document, camera view or animation clock.
+    pub(crate) fn set_hair_highlight(
+        &mut self,
+        request: Option<(u64, &astrae_hair_ui::Highlight)>,
+    ) {
+        let selected = request.and_then(|(id, selection)| {
+            let instance = self.nodes.iter().position(|n| n.id == id)?;
+            let model = self.assets.scene_model(self.nodes[instance].mesh)?;
+            Some((instance, model, selection))
+        });
+        let changed = if let Some((instance, model, h)) = selected {
+            let switched = self.highlighted_instance != instance;
+            self.highlighted_instance = instance;
+            self.highlight
+                .select(&self.assets, model, &h.joints, h.selection.through)
+                || switched
+        } else {
+            self.highlight.clear()
+        };
+        if changed {
+            self.highlight_revision = self.highlight_revision.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn hair_layout(
+        &self,
+        node: &astrae_assets::authoring::Node,
+    ) -> Option<astrae_assets::authoring::hair::Layout> {
+        let profile = &node.character.as_ref()?.hair;
+        if profile.is_empty() {
+            return None;
+        }
+        let id = self.assets.scene_model(*self.node_meshes.get(&node.id)?)?;
+        let roots = profile
+            .groups
+            .iter()
+            .flat_map(|g| g.roots.iter().map(String::as_str));
+        Some(astrae_assets::authoring::hair::Layout::measure(
+            self.assets.model(id),
+            roots,
+        ))
     }
 
     pub fn material_sources(

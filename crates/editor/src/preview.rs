@@ -108,6 +108,7 @@ impl Preview {
         let camera = view.camera();
         let frame = ViewportFrame {
             revision: scene.revision,
+            highlight_revision: scene.highlight_revision,
             light_direction: scene.frame.light_direction,
             light_color: scene.frame.light_color,
             settings: ViewSettings {
@@ -131,6 +132,28 @@ impl Preview {
                 &self.viewport.target.clone(),
                 frame.settings,
             )?;
+            if scene.highlight.active() {
+                let depth = match view.shading {
+                    EditorShading::Lit | EditorShading::Material
+                        if scene.materials_main.active() =>
+                    {
+                        scene.materials_main.scene_depth()
+                    }
+                    _ => Some(self.viewport.renderer.editor_depth()),
+                };
+                if let Some(depth) = depth {
+                    scene.highlight.draw(
+                        gpu,
+                        &scene.assets,
+                        encoder,
+                        &self.viewport.target,
+                        FORMAT,
+                        depth,
+                        frame.settings.camera.matrix(frame.settings.aspect),
+                        scene.materials_main.posed_parts(scene.highlighted_instance),
+                    );
+                }
+            }
             self.last_viewport = Some(frame);
         }
         if let (Some(image), Some(placement)) = (&self.placement, &mut view.placement_preview)
@@ -226,6 +249,7 @@ struct PlacementImage {
 #[derive(Clone, Copy, PartialEq)]
 struct ViewportFrame {
     revision: u64,
+    highlight_revision: u64,
     light_direction: glam::Vec3,
     light_color: glam::Vec3,
     settings: ViewSettings,

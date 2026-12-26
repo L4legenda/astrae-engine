@@ -286,6 +286,30 @@ impl SceneMaterials {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    pub fn scene_depth(&self) -> Option<&wgpu::TextureView> {
+        self.renderer.as_ref().map(PbrRenderer::scene_depth)
+    }
+
+    /// One draw per primitive, with the posed mesh and the actual joint
+    /// palette. The first id is the source mesh before morphing or mirroring.
+    pub fn posed_parts(
+        &self,
+        instance: usize,
+    ) -> impl Iterator<Item = (ModelMeshId, PbrObject<'_>)> {
+        self.animated_parts
+            .get(&instance)
+            .into_iter()
+            .flatten()
+            .filter_map(|part| {
+                let draw = part.draws.clone().next()?;
+                let object = PbrObject {
+                    joints: self.geometry.palettes[draw].as_deref(),
+                    ..self.geometry.objects[draw]
+                };
+                Some((part.mesh, object))
+            })
+    }
+
     /// Reuse CPU scene geometry while keeping an independent set of GPU targets and uniforms.
     pub fn share_geometry(&mut self, prepared: &Self) {
         self.background_requested = prepared.background_requested;

@@ -139,6 +139,10 @@ pub(super) fn shortcuts(
         view.cancel_gesture(editor);
         let result = editor.toggle_play();
         editor.report(result);
+    } else if (has_scene || editor.playing()) && clicked(Key::F6) {
+        view.cancel_gesture(editor);
+        let result = editor.toggle_active_scene();
+        editor.report(result);
     }
     if egui::Popup::is_any_open(ctx) {
         return;

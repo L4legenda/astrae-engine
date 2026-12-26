@@ -83,6 +83,34 @@ fn drain_build(editor: &mut Editor) {
 }
 
 #[test]
+fn pending_play_active_scene_bypasses_menu_without_changing_f5() {
+    let (_project, mut editor) = preview_editor();
+    editor.player = None;
+    let mut manifest = Manifest::read(&editor.manifest_path).unwrap();
+    manifest.game = Some("demo".into());
+    manifest.settings.play_from_menu = true;
+    std::fs::write(
+        &editor.manifest_path,
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    editor.toggle_active_scene().unwrap();
+    let tab = editor.active_scene().unwrap();
+    assert_eq!(
+        editor.playing_scene(),
+        Some((tab.id, tab.draft_revision(), true))
+    );
+    editor.toggle_play().unwrap();
+    drain_build(&mut editor);
+
+    editor.toggle_play().unwrap();
+    assert!(!editor.playing_scene().unwrap().2);
+    editor.toggle_play().unwrap();
+    drain_build(&mut editor);
+}
+
+#[test]
 fn pending_play_tracks_its_source_and_can_be_cancelled_from_another_tab() {
     let (_project, mut editor) = preview_editor();
     let source = (editor.tabs[0].id, editor.tabs[0].draft_revision(), true);
@@ -211,6 +239,7 @@ fn character_scene_selects_rig_and_preserves_outfit_history() {
         model_scene: 0,
         cloth_physics: true,
         body_inertia: Default::default(),
+        hair: Default::default(),
         wardrobe: vec![Garment {
             node: "Jacket".into(),
             label: "Jacket".into(),

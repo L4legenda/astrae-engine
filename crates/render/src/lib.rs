@@ -8,6 +8,7 @@ mod post;
 mod prepare;
 mod renderer;
 mod scene_materials;
+mod skin_highlight;
 mod smaa;
 mod taa;
 
@@ -36,3 +37,4 @@ const INSTANCE_LAYOUT: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
 const INSTANCE_BYTES: u64 = size_of::<[[f32; 4]; 4]>() as u64;
 
 pub use scene_materials::SceneMaterials;
+pub use skin_highlight::SkinHighlight;

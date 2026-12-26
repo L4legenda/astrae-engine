@@ -19,6 +19,7 @@ uuid = { version = "1", features = ["v4"] }
 anyhow.workspace = true
 bytemuck.workspace = true
 astrae-assets.workspace = true
+astrae-hair-ui = { path = "../hair-ui" }
 astrae-render.workspace = true
 astrae-platform.workspace = true
 bevy-scene-format = { path = "../scene-format" }

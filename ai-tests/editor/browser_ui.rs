@@ -14,6 +14,7 @@ struct Rig {
     drawer: Drawer,
     image: Viewer,
     model: View,
+    scene_toolbar: bool,
     editor: Editor,
     view: View,
     _project: tempfile::TempDir,
@@ -48,6 +49,7 @@ impl Rig {
             drawer: Drawer::default(),
             image: Viewer::default(),
             model: View::model_view(),
+            scene_toolbar: false,
             view: View::default(),
             size: vec2(1120., 582.),
             dpi: 1.,
@@ -83,7 +85,7 @@ impl Rig {
                 self.drawer.show(ui, editor, &self.view);
             } else if editor.active_tab().is_some_and(|t| t.is_image()) {
                 self.image.show(ui, editor, None);
-            } else if editor.active_tab().is_some_and(|t| t.is_model) {
+            } else if self.scene_toolbar || editor.active_tab().is_some_and(|t| t.is_model) {
                 super::toolbar::toolbar(ui, 0., editor, &mut self.view, &mut self.model);
             } else if editor.active_scene().is_some() {
                 crate::sidebar::Sidebar::default().show(ui, editor, &mut self.view);
@@ -130,6 +132,34 @@ impl Rig {
                 ..Default::default()
             });
         }
+    }
+}
+
+#[test]
+fn pending_play_scene_button_and_f6_use_active_tab() {
+    for (width, shortcut) in [(1120., false), (480., true)] {
+        let mut rig = Rig::new();
+        rig.scene_toolbar = true;
+        rig.size.x = width;
+        rig.editor.browser.visible = false;
+        rig.editor.images.wake = Some(rig.ctx.clone());
+        rig.editor.create();
+        let tab = rig.editor.active_scene().unwrap();
+        let source = (tab.id, tab.draft_revision(), true);
+        let bar = rig.settle();
+        if shortcut {
+            rig.key(Pos2::ZERO, Key::F6, Modifiers::NONE);
+        } else {
+            let game = label(&bar, "Запустить игру").unwrap();
+            let scene = label(&bar, "Запустить сцену").unwrap();
+            assert!(scene.x > game.x && scene.y == game.y);
+            rig.click(scene, egui::PointerButton::Primary);
+        }
+        assert_eq!(rig.editor.playing_scene(), Some(source));
+        let running = rig.settle();
+        assert!(label(&running, "Запустить сцену").is_none());
+        rig.key(Pos2::ZERO, Key::F5, Modifiers::NONE);
+        assert!(!rig.editor.playing());
     }
 }
 

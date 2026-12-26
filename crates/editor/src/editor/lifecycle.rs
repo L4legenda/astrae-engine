@@ -5,6 +5,7 @@ impl Editor {
         if !crate::mcp::inspect::allow_tab_change() {
             return;
         }
+        self.check_player();
         if self.tabs[index].dirty() {
             self.activate(index);
             self.dialog = Some(Dialog::ConfirmClose {
@@ -38,6 +39,9 @@ impl Editor {
             )
         ) {
             return;
+        }
+        if self.play.as_ref().is_some_and(|p| p.hair.is_some()) {
+            self.stop_player();
         }
         // Save prompts may temporarily select other documents during shutdown.
         self.exit_active = self

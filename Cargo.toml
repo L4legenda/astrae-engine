@@ -5,6 +5,7 @@ members = [
     "crates/clock",
     "crates/physics",
     "crates/assets",
+    "crates/hair-ui",
     "crates/audio",
     "crates/music",
     "crates/render",

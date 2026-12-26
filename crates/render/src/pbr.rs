@@ -548,6 +548,11 @@ impl<'a> JointUpload<'a> {
 }
 
 impl PbrRenderer {
+    /// Depth of the last forward pass, for overlays in the same viewport.
+    pub fn scene_depth(&self) -> &wgpu::TextureView {
+        &self.depth.sampled
+    }
+
     pub fn resize(&mut self, gpu: &Gpu, width: u32, height: u32) {
         if self.size == [width, height] {
             return;

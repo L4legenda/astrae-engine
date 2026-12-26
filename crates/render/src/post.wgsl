@@ -149,8 +149,9 @@ fn world_from_uv(uv: vec2<f32>, depth: f32) -> vec3<f32> {
 // tangent frame around the geometric normal and samples a hemisphere.
 @fragment
 fn fs_ssao(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    let half_size = max(post.size.xy * 0.5, vec2<f32>(1.0));
-    let uv = position.xy / half_size;
+    // Anchor the normal stencil at the first texel centre of each 2x2 block.
+    // At texel boundaries, rounding can repeat or skip a depth row or column.
+    let uv = (position.xy * 2.0 - 0.5) * post.size.zw;
     let depth = load_depth(uv);
     if (depth >= 0.9999) {
         return vec4<f32>(1.0, 1.0, 1.0, 1.0);

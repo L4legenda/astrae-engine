@@ -322,6 +322,8 @@ impl Display {
                 |s| &mut s.scene_sync,
                 || {
                     self.sync_preview(editor)?;
+                    let hair = editor.active_scene().and_then(|tab| tab.hair_highlight());
+                    self.scene.set_hair_highlight(hair);
                     self.scene.set_animation(animation, view.shading);
                     Ok(())
                 },

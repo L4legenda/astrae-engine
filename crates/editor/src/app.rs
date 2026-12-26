@@ -391,10 +391,11 @@ impl ApplicationHandler<Wake> for App {
                 && workspace.editor.playing()
             {
                 if self.next_player_poll.is_none_or(|at| at <= now) {
-                    workspace.editor.check_player();
+                    if workspace.editor.check_player() {
+                        display.repaint.request(now);
+                    }
                     self.next_player_poll = Some(now + Duration::from_millis(250));
                     if !workspace.editor.playing() {
-                        display.repaint.request(now);
                         self.next_player_poll = None;
                     }
                 }
