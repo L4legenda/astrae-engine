@@ -305,6 +305,52 @@ fn browser_double_click_previews_models_and_folder_menu_targets_its_folder() {
 }
 
 #[test]
+fn browser_creates_a_dataset_in_the_clicked_folder_and_reopens_its_tab() {
+    use crate::editor::narrative::dataset::Edit;
+    let mut rig = Rig::new();
+    rig.editor.browser.enter("models".into());
+    let folder = label(&rig.settle(), "Декор").unwrap();
+    rig.click(folder, egui::PointerButton::Secondary);
+    let item = label(&rig.settle(), "Создать набор данных").unwrap();
+    rig.click(item, egui::PointerButton::Primary);
+    let tab = rig.editor.stories.current_mut().unwrap();
+    let path = tab.path.clone();
+    assert_eq!(path.parent(), Some(Path::new("models/Декор")));
+    assert_eq!(path.extension().unwrap(), "dataset");
+    tab.data_edit(Edit::Abilities);
+    rig.key(folder, Key::S, Modifiers::MAC_CMD | Modifiers::COMMAND);
+    assert!(!rig.editor.stories.current().unwrap().dirty());
+    rig.key(folder, Key::W, Modifiers::MAC_CMD | Modifiers::COMMAND);
+    assert!(rig.editor.stories.current().is_none());
+    rig.editor.browser.visible = true;
+    rig.editor.browser.enter(path.parent().unwrap().into());
+    rig.time += 1.;
+    rig.frame(RawInput {
+        events: vec![Event::ModifiersChanged(Modifiers::NONE)],
+        ..Default::default()
+    });
+    let file = label(&rig.settle(), path.file_name().unwrap().to_str().unwrap()).unwrap();
+    rig.click(file, egui::PointerButton::Primary);
+    assert_eq!(
+        rig.editor.browser.selected.as_ref(),
+        Some(&path),
+        "click at {file:?}"
+    );
+    rig.click(file, egui::PointerButton::Primary);
+    let tab = rig
+        .editor
+        .stories
+        .current()
+        .unwrap_or_else(|| panic!("{:?}", rig.editor.status));
+    assert_eq!(tab.path, path);
+    let crate::documents::Content::Dataset(doc) = &tab.content else {
+        panic!()
+    };
+    assert_eq!(doc.records.len(), 1);
+    assert_eq!(doc.fields[3].key, "damage");
+}
+
+#[test]
 fn browser_dialogue_submenu_creates_both_document_types_in_the_clicked_folder() {
     for (choice, ext) in [
         ("Диалог · .dialog", "dialog"),

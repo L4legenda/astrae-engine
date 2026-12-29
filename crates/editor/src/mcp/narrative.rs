@@ -1,9 +1,10 @@
 //! Draft operations share the graph model, history, compiler and catalogue with the UI.
 use super::*;
+use crate::documents::Content;
 use crate::editor::narrative::{StoryTab, catalog};
 use astrae_assets::files;
 use astrae_dialogue::{
-    Character, Content, Dialogue, NodeKind, Portrait,
+    Character, Dialogue, NodeKind, Portrait,
     conditions::{Catalog, Value as Var, Variable},
 };
 use bevy_scene_format::Revision;
@@ -23,7 +24,11 @@ fn draft(ed: &Editor, id: u64, expected: u64, count: usize) -> Result<&StoryTab>
     let t = tab(ed, id)?;
     check(t.draft_revision, expected)?;
     ensure!((1..=128).contains(&count), "Нужно от 1 до 128 операций");
-    if t.preview.is_some() || t.text_edit.is_some() || t.popup.is_some() || t.link.is_some() {
+    if t.graph.preview.is_some()
+        || t.graph.text_edit.is_some()
+        || t.popup.is_some()
+        || t.graph.link.is_some()
+    {
         return Err(reject("busy", "Завершите ввод или предпросмотр вкладки"));
     }
     Ok(t)
@@ -39,7 +44,7 @@ fn commit(ed: &mut Editor, id: u64, content: Content) -> Result<Value> {
     if content != t.content {
         t.checkpoint();
         t.content = content;
-        t.focus_node = None;
+        t.graph.focus_node = None;
         match &t.content {
             Content::Dialogue(d) if d.node(t.selected).is_none() => {
                 t.selected = d
@@ -244,7 +249,7 @@ pub(super) fn run(ed: &mut Editor, cmd: &Command) -> Result<Reply> {
                 a.limit,
             )?;
             data["next_cursor"] = json!(next);
-            data["zoom"] = json!(t.zoom);
+            data["zoom"] = json!(t.graph.zoom);
             data["nodes"] = Value::Array(
                 items
                     .iter()

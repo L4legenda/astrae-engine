@@ -32,7 +32,7 @@ struct Scan {
 
 fn description(root: &Path, path: &Path) -> Option<Description> {
     if !kinds::is_scene_path(path)
-        && !kinds::is_narrative(path)
+        && !kinds::is_data_document(path)
         && !super::environment::is_preset(path)
     {
         return None;

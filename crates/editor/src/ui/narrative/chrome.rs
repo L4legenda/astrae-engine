@@ -81,6 +81,7 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
         return;
     };
     let graph = matches!(tab.content, Content::Dialogue(_));
+    let data = matches!(tab.content, Content::Dataset(_));
     let mut row = ui.new_child(
         UiBuilder::new()
             .id_salt(("story-tools", tab.id))
@@ -91,8 +92,8 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
     if editor.dialog.is_some()
         || blocked
         || tab.popup.is_some()
-        || tab.preview.is_some()
-        || tab.text_edit.is_some()
+        || tab.graph.preview.is_some()
+        || tab.graph.text_edit.is_some()
     {
         row.disable();
         row.set_opacity(1.);
@@ -100,12 +101,18 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
     let gap = if w < 900. { 2. } else { 4. };
     row.spacing_mut().item_spacing.x = gap;
     let mut variables = false;
-    if !graph || w >= 1100. {
+    if (data && w >= 640.) || (!data && (!graph || w >= 1100.)) {
         let (r, _) =
             row.allocate_exact_size(vec2(if graph { 134. } else { 168. }, 32.), Sense::hover());
         icon::paint(
             &row,
-            if graph { Icon::Branch } else { Icon::Person },
+            if graph {
+                Icon::Branch
+            } else if data {
+                Icon::Dataset
+            } else {
+                Icon::Person
+            },
             FOCUS,
             r.left_center() + vec2(12., 0.),
             18.,
@@ -115,6 +122,8 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
             r.with_min_x(r.left() + 30.),
             if graph {
                 "Граф диалога"
+            } else if data {
+                "Набор данных"
             } else {
                 "Персонаж"
             },
@@ -150,7 +159,7 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
         );
         crate::mcp::inspect::response(&row, "graph.find", "button", &search);
         if search.clicked() {
-            tab.popup = Some(if tab.link.is_some() {
+            tab.popup = Some(if tab.graph.link.is_some() {
                 Popup::Targets
             } else {
                 Popup::Find
@@ -175,6 +184,21 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
         } else {
             0.
         };
+    if let Content::Dataset(doc) = &tab.content {
+        let mut title = doc.title.clone();
+        let width = (row.available_width() - actions - gap * 2.).clamp(70., 480.);
+        let rect = row.allocate_exact_size(vec2(width, 34.), Sense::hover()).0;
+        let id = row.scope_id().with("dataset-title");
+        if widgets::field(&mut row, id, rect, &mut title, "Название набора", 1., false)
+            .on_hover_text("Название набора данных")
+            .changed()
+        {
+            tab.edit(row.ctx());
+            if let Content::Dataset(doc) = &mut tab.content {
+                doc.title = title;
+            }
+        }
+    }
     row.add_space((row.available_width() - actions).max(0.));
     history(&mut row, tab);
     split(&mut row);
@@ -217,6 +241,63 @@ pub(super) fn footer(
     ui.painter()
         .hline(area.x_range(), area.top(), Stroke::new(1.0_f32, EDGE));
     let bar = area.shrink2(vec2(10., 0.));
+    if let Content::Dataset(data) = &tab.content {
+        let state = &mut tab.data;
+        if state.validation.as_ref().map(|v| v.0) != Some(tab.draft_revision) {
+            state.validation = Some((
+                tab.draft_revision,
+                data.validate().err().map(|e| e.to_string()),
+            ));
+        }
+        if let Some((_, Some(message))) = &state.validation {
+            icon::paint(
+                ui,
+                Icon::Alert,
+                AMBER,
+                bar.left_center() + vec2(8., 0.),
+                15.,
+            );
+            widgets::clipped(ui, bar.with_min_x(bar.left() + 24.), message, 13., AMBER);
+            ui.interact(bar, ui.scope_id().with("validation"), Sense::hover())
+                .on_hover_text(message);
+            return;
+        }
+        // The main window already shows the document's save state.
+        let mut path = bar;
+        if !data.records.is_empty() {
+            let preview = state.mode == crate::editor::narrative::dataset::Mode::Preview;
+            let toggle = if preview {
+                "F5  Редактировать"
+            } else {
+                "F5  Просмотр"
+            };
+            let find = if cfg!(target_os = "macos") {
+                "Cmd+F"
+            } else {
+                "Ctrl+F"
+            };
+            let full = format!("↑ ↓  Выбрать запись     ·     {find}  Поиск     ·     {toggle}");
+            let hint = if bar.width() > widgets::width(ui, &full, 12.) + 200. {
+                &full
+            } else {
+                toggle
+            };
+            let width = widgets::width(ui, hint, 12.);
+            if bar.width() > width + 110. {
+                path = bar.with_max_x(bar.right() - width);
+                widgets::label(
+                    ui,
+                    bar.right_center(),
+                    Align2::RIGHT_CENTER,
+                    hint,
+                    12.,
+                    MUTED,
+                );
+            }
+        }
+        widgets::clipped(ui, path, &tab.path.display().to_string(), 12., MUTED);
+        return;
+    }
     let Content::Dialogue(doc) = &tab.content else {
         let saved = !tab.dirty();
         let status = if saved {
@@ -266,7 +347,11 @@ pub(super) fn footer(
             .max_rect(bar)
             .layout(Layout::left_to_right(Align::Center)),
     );
-    if blocked || tab.preview.is_some() || tab.popup.is_some() || tab.text_edit.is_some() {
+    if blocked
+        || tab.graph.preview.is_some()
+        || tab.popup.is_some()
+        || tab.graph.text_edit.is_some()
+    {
         row.disable();
         row.set_opacity(1.);
     }
@@ -292,7 +377,7 @@ pub(super) fn footer(
         format!("{note}\nПоказать замечания и перейти к ноде")
     };
     if status.on_hover_text(tooltip).clicked() {
-        tab.link = None;
+        tab.graph.link = None;
         tab.popup = Some(if issues.is_empty() {
             Popup::Find
         } else {
@@ -300,7 +385,7 @@ pub(super) fn footer(
         });
     }
     let free = row.available_width() - zoom_width;
-    if tab.link.is_some() && free >= 270. {
+    if tab.graph.link.is_some() && free >= 270. {
         let hint = "Выберите вход ноды  ·  Esc отменяет связь";
         let rect = row
             .available_rect_before_wrap()
@@ -315,14 +400,14 @@ pub(super) fn footer(
     let minus = widgets::icon_button(&mut row, Icon::Minimize, "Уменьшить масштаб");
     crate::mcp::inspect::response(&row, "graph.zoom.out", "button", &minus);
     if minus.clicked() {
-        tab.zoom_at(center, tab.zoom - 0.1);
+        tab.zoom_at(center, tab.graph.zoom - 0.1);
     }
     let (_, zoom) = row.allocate_exact_size(vec2(50., 27.), Sense::click());
     crate::mcp::inspect::response(&row, "graph.zoom.reset", "button", &zoom);
-    let scale = if tab.zoom < 0.01 {
+    let scale = if tab.graph.zoom < 0.01 {
         "<1%".to_owned()
     } else {
-        format!("{:.0}%", tab.zoom * 100.)
+        format!("{:.0}%", tab.graph.zoom * 100.)
     };
     widgets::caption(&row, &zoom, &scale, false, 1.);
     if zoom.on_hover_text("Вернуть масштаб 100%").clicked() {
@@ -331,7 +416,7 @@ pub(super) fn footer(
     let plus = widgets::icon_button(&mut row, Icon::Plus, "Увеличить масштаб");
     crate::mcp::inspect::response(&row, "graph.zoom.in", "button", &plus);
     if plus.clicked() {
-        tab.zoom_at(center, tab.zoom + 0.1);
+        tab.zoom_at(center, tab.graph.zoom + 0.1);
     }
     split(&mut row);
     let fit = widgets::command(
@@ -343,6 +428,6 @@ pub(super) fn footer(
     );
     crate::mcp::inspect::response(&row, "graph.fit", "button", &fit);
     if fit.clicked() {
-        tab.fitted_size = Some(egui::Vec2::ZERO);
+        tab.graph.fitted_size = Some(egui::Vec2::ZERO);
     }
 }

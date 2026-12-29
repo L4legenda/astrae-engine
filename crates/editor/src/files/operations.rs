@@ -239,8 +239,8 @@ pub(crate) fn references_many(
                         .is_some())
                     })?;
                 }
-                SceneFormat::Flat if project_files::is_narrative(&entry.path) => {
-                    let mut doc = astrae_dialogue::Content::read(root, &entry.path)
+                SceneFormat::Flat if project_files::is_data_document(&entry.path) => {
+                    let mut doc = crate::documents::Content::read(root, &entry.path)
                         .map_err(anyhow::Error::msg)?;
                     collect(&mut |target| Ok(doc.remap(target, target)))?;
                 }

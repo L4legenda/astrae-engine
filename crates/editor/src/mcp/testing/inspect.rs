@@ -149,16 +149,15 @@ impl Frame {
         let mut pass = CURRENT.with_borrow_mut(Option::take).unwrap_or_default();
         let tab = tabs::active(ed).unwrap_or(u64::MAX);
         let rev = tabs::revision(ed, tab).unwrap_or(0);
-        let zoom = ed.stories.current().map(|t| t.zoom);
+        let zoom = ed.stories.current().map(|t| t.graph.zoom);
         let drawer = [("browser.panel", "browser."), ("music.panel", "music.")]
             .into_iter()
             .find_map(|(id, prefix)| pass.entries.get(id).map(|e| (e.visible, prefix)));
         let modal = ed.dialog.is_some()
             || egui::Popup::is_any_open(ctx)
-            || ed
-                .stories
-                .current()
-                .is_some_and(|t| t.preview.is_some() || t.text_edit.is_some() || t.popup.is_some())
+            || ed.stories.current().is_some_and(|t| {
+                t.graph.preview.is_some() || t.graph.text_edit.is_some() || t.popup.is_some()
+            })
             || ed.stories.show_variables;
         for (id, e) in &mut pass.entries {
             let center = e.visible.center();

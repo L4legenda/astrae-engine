@@ -156,8 +156,16 @@ pub fn is_character(path: &Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("dcharacter"))
 }
+pub fn is_dataset(path: &Path) -> bool {
+    has_extension(path, "dataset")
+}
 pub fn is_narrative(path: &Path) -> bool {
     is_dialogue(path) || is_character(path)
+}
+
+/// File types sharing the editor's document tabs and asset reference journal.
+pub fn is_data_document(path: &Path) -> bool {
+    is_narrative(path) || is_dataset(path)
 }
 
 /// Portable editor-only image planes. Separate from the disposable editor cache.

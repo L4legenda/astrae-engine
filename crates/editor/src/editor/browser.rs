@@ -86,7 +86,7 @@ impl Browser {
         }
         for tab in stories {
             let portraits = match &tab.content {
-                astrae_dialogue::Content::Character(c) => {
+                crate::documents::Content::Character(c) => {
                     c.portraits.first().cloned().into_iter().collect()
                 }
                 _ => vec![],

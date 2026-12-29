@@ -32,7 +32,8 @@ pub struct BodyInertia {
 }
 
 impl BodyInertia {
-    pub const MAX_PERCENT: u16 = 500;
+    pub const MAX_CHEST_PERCENT: u16 = 2000;
+    pub const MAX_HIPS_PERCENT: u16 = 500;
 }
 
 impl Default for BodyInertia {
@@ -352,10 +353,16 @@ impl Document {
                     .with_context(|| format!("hair on {}", node.name))?;
                 let strength = character.body_inertia;
                 ensure!(
-                    strength.chest.max(strength.hips) <= BodyInertia::MAX_PERCENT,
-                    "body inertia on {} exceeds {}%",
+                    strength.chest <= BodyInertia::MAX_CHEST_PERCENT,
+                    "chest inertia on {} exceeds {}%",
                     node.name,
-                    BodyInertia::MAX_PERCENT
+                    BodyInertia::MAX_CHEST_PERCENT
+                );
+                ensure!(
+                    strength.hips <= BodyInertia::MAX_HIPS_PERCENT,
+                    "hip inertia on {} exceeds {}%",
+                    node.name,
+                    BodyInertia::MAX_HIPS_PERCENT
                 );
                 let mut names = HashSet::new();
                 ensure!(

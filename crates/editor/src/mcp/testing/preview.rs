@@ -1,8 +1,8 @@
 //! Test values belong to one preview. They never go through the catalogue writer.
 use super::*;
+use crate::documents::Content;
 use api::PreviewAction;
 use astrae_dialogue::{
-    Content,
     conditions::Value as Var,
     runtime::{DialogueAction, DialoguePhase},
 };
@@ -23,7 +23,7 @@ impl Playback {
         if let Some(id) = self.tab.take()
             && let Some(t) = ed.stories.tabs.iter_mut().find(|t| t.id == id)
         {
-            t.preview = None;
+            t.graph.preview = None;
         }
         if let Some(previous) = self.prior.take() {
             ed.stories.tests = previous
@@ -59,10 +59,10 @@ impl Playback {
             t.id == id && matches!(t.content, Content::Dialogue(_)),
             "Ожидалась вкладка диалога"
         );
-        if t.preview.is_some() && self.tab != Some(id) {
+        if t.graph.preview.is_some() && self.tab != Some(id) {
             return Err(reject("busy", "Уже открыт другой предпросмотр"));
         }
-        if a.action == PreviewAction::Start && t.preview.is_some() {
+        if a.action == PreviewAction::Start && t.graph.preview.is_some() {
             return Err(reject("busy", "Предпросмотр уже запущен"));
         }
         if a.action == PreviewAction::Restart && a.values.is_none() && self.tab.is_some() {
@@ -81,7 +81,7 @@ impl Playback {
         if let Some(issue) = ed
             .stories
             .current()
-            .and_then(|t| t.preview.as_ref())
+            .and_then(|t| t.graph.preview.as_ref())
             .and_then(|p| p.issue.clone())
         {
             self.stop(ed);
@@ -108,7 +108,7 @@ impl Playback {
         }
         ensure!(self.tab == Some(id), "Запустите предпросмотр");
         let t = ed.stories.current_mut().context("Нет активного диалога")?;
-        let preview = t.preview.as_mut().context("Предпросмотр закрыт")?;
+        let preview = t.graph.preview.as_mut().context("Предпросмотр закрыт")?;
         let player = &mut preview.player;
         let token =
             |revision: u64, i: usize| format!("{}-{}-{revision}-{i}", a.test_id, self.serial);

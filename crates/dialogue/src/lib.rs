@@ -506,6 +506,45 @@ pub fn safe_relative(path: &str) -> bool {
             .all(|s| !s.is_empty() && s != ".." && s != ".")
 }
 
+impl Character {
+    /// Visit typed project references without traversing arbitrary extensions.
+    pub fn visit_asset_paths_mut(&mut self, mut visit: impl FnMut(&mut String)) {
+        for p in &mut self.portraits {
+            visit(&mut p.path);
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != VERSION {
+            return Err("Неподдерживаемая версия .dcharacter".into());
+        }
+        if self.portraits.iter().any(|p| !safe_relative(&p.path)) {
+            return Err("Портрет должен находиться внутри ассетов проекта".into());
+        }
+        Ok(())
+    }
+}
+
+impl Dialogue {
+    /// Visit typed project references without traversing arbitrary extensions.
+    pub fn visit_asset_paths_mut(&mut self, mut visit: impl FnMut(&mut String)) {
+        for node in &mut self.nodes {
+            for path in node
+                .speaker
+                .iter_mut()
+                .chain(node.dialogue.iter_mut())
+                .chain(
+                    node.choices
+                        .iter_mut()
+                        .filter_map(|choice| choice.dialogue.as_mut()),
+                )
+            {
+                visit(path);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
     Dialogue(Dialogue),
@@ -534,22 +573,8 @@ impl Content {
             }
         };
         match self {
-            Self::Character(c) => {
-                for p in &mut c.portraits {
-                    update(&mut p.path);
-                }
-            }
-            Self::Dialogue(d) => {
-                for n in &mut d.nodes {
-                    for path in n.speaker.iter_mut().chain(n.dialogue.iter_mut()).chain(
-                        n.choices
-                            .iter_mut()
-                            .filter_map(|choice| choice.dialogue.as_mut()),
-                    ) {
-                        update(path);
-                    }
-                }
-            }
+            Self::Character(c) => c.visit_asset_paths_mut(&mut update),
+            Self::Dialogue(d) => d.visit_asset_paths_mut(&mut update),
         }
         changed
     }
@@ -587,15 +612,7 @@ impl Content {
     pub fn validate(&self) -> Result<(), String> {
         match self {
             Self::Dialogue(d) => d.validate(),
-            Self::Character(c) => {
-                if c.version != VERSION {
-                    return Err("Неподдерживаемая версия .dcharacter".into());
-                }
-                if c.portraits.iter().any(|p| !safe_relative(&p.path)) {
-                    return Err("Портрет должен находиться внутри ассетов проекта".into());
-                }
-                Ok(())
-            }
+            Self::Character(c) => c.validate(),
         }
     }
     pub fn save(&self, root: &Path, relative: &Path) -> Result<(), String> {

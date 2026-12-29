@@ -3,6 +3,7 @@
 mod app;
 mod browser_ui;
 mod components;
+mod documents;
 mod editor;
 mod effects;
 mod files;

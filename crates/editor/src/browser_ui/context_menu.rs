@@ -71,7 +71,7 @@ pub(super) fn menu(
                     };
                     if (directory
                         || preset
-                        || astrae_assets::files::is_narrative(path)
+                        || astrae_assets::files::is_data_document(path)
                         || astrae_assets::files::is_scene_path(path)
                         || astrae_assets::files::is_image(path)
                         || astrae_assets::files::is_model(path))
@@ -148,13 +148,28 @@ pub(super) fn menu(
                 if asset_menu_item(ui, "scene", Icon::Layer, "Создать сцену", "") {
                     *action = Some(Action::Create(folder.to_owned(), Kind::Scene));
                 }
+                use crate::documents::DocumentKind;
+                if asset_menu_item(ui, "dataset", Icon::Dataset, "Создать набор данных", "")
+                {
+                    *action = Some(Action::NewStory(folder.to_owned(), DocumentKind::Dataset));
+                }
                 submenu(ui, "dialogues", Icon::Dialogue, "Диалоги", |ui| {
-                    for (id, icon, label, character) in [
-                        ("dialogue", Icon::Dialogue, "Диалог · .dialog", false),
-                        ("character", Icon::Character, "Персонаж · .dcharacter", true),
+                    for (id, icon, label, kind) in [
+                        (
+                            "dialogue",
+                            Icon::Dialogue,
+                            "Диалог · .dialog",
+                            DocumentKind::Dialogue,
+                        ),
+                        (
+                            "character",
+                            Icon::Character,
+                            "Персонаж · .dcharacter",
+                            DocumentKind::Character,
+                        ),
                     ] {
                         if asset_menu_item(ui, id, icon, label, "") {
-                            *action = Some(Action::NewStory(folder.to_owned(), character));
+                            *action = Some(Action::NewStory(folder.to_owned(), kind));
                         }
                     }
                 });

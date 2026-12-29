@@ -136,7 +136,10 @@ fn busy(work: &Workspace, ctx: &egui::Context) -> bool {
         || ed.dragged_model.is_some()
         || ed.stories.show_variables
         || ed.stories.current().is_some_and(|s| {
-            s.text_edit.is_some() || s.link.is_some() || s.popup.is_some() || s.preview.is_some()
+            s.graph.text_edit.is_some()
+                || s.graph.link.is_some()
+                || s.popup.is_some()
+                || s.graph.preview.is_some()
         })
         || work.view.gesture_active()
         || ctx.input(|i| i.pointer.any_down())

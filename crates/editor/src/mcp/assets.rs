@@ -1,11 +1,12 @@
 use super::*;
+use crate::documents::Content;
 use crate::files::{self, operations, transfer};
 use astrae_assets::{
     asset_paths::Redirects,
     authoring::{Document, native},
     files as kinds, registry,
 };
-use astrae_dialogue::{Character, Content, Dialogue};
+use astrae_dialogue::{Character, Dialogue};
 use bevy_scene_format::Revision;
 use std::{collections::HashMap, fs, io::Read};
 mod scan;
@@ -131,9 +132,11 @@ fn kind(path: &Path, dir: bool) -> &'static str {
         "folder"
     } else if kinds::is_native_scene(path) {
         "scene"
-    } else if kinds::is_narrative(path) {
+    } else if kinds::is_data_document(path) {
         if kinds::is_dialogue(path) {
             "dialogue"
+        } else if kinds::is_dataset(path) {
+            "dataset"
         } else {
             "character"
         }
@@ -248,7 +251,7 @@ fn create(ed: &mut Editor, a: &api::AssetCreate) -> Result<Reply> {
                 Revision::Missing,
             )?;
         }
-        api::AssetKind::Character | api::AssetKind::Dialogue => {
+        api::AssetKind::Character | api::AssetKind::Dialogue | api::AssetKind::Dataset => {
             let doc = if a.kind == api::AssetKind::Character {
                 ensure!(kinds::is_character(&path), "Нужно расширение .dcharacter");
                 Content::Character(Character {
@@ -257,6 +260,9 @@ fn create(ed: &mut Editor, a: &api::AssetCreate) -> Result<Reply> {
                     description: String::new(),
                     portraits: vec![],
                 })
+            } else if a.kind == api::AssetKind::Dataset {
+                ensure!(kinds::is_dataset(&path), "Нужно расширение .dataset");
+                Content::Dataset(astrae_assets::dataset::Dataset::new(title))
             } else {
                 ensure!(kinds::is_dialogue(&path), "Нужно расширение .dialog");
                 Content::Dialogue(Dialogue::new(title))

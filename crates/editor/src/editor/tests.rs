@@ -253,7 +253,7 @@ fn character_scene_selects_rig_and_preserves_outfit_history() {
     let before = tab.document.clone();
     let actor = tab.document.nodes[0].character.as_mut().unwrap();
     actor.wardrobe[0].worn = false;
-    actor.body_inertia.chest = 135;
+    actor.body_inertia.chest = 2000;
     actor.body_inertia.hips = 0;
     tab.checkpoint(before);
     let settings = |tab: &Tab| {
@@ -264,11 +264,12 @@ fn character_scene_selects_rig_and_preserves_outfit_history() {
             actor.body_inertia.hips,
         )
     };
-    assert_eq!(settings(&tab), (false, 135, 0));
+    assert_eq!(settings(&tab), (false, 2000, 0));
+    assert!(tab.document.bytes().is_ok());
     tab.undo();
     assert_eq!(settings(&tab), (true, 100, 100));
     tab.redo();
-    assert_eq!(settings(&tab), (false, 135, 0));
+    assert_eq!(settings(&tab), (false, 2000, 0));
     tab.insert("Room".into(), None, Vec3::ZERO);
     assert!(!tab.document.is_character_scene());
 }

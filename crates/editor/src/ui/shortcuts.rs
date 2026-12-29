@@ -16,18 +16,23 @@ pub(super) fn shortcuts(
 ) {
     use egui::{Key, Modifiers};
     if editor.stories.current().is_some_and(|tab| {
-        tab.text_edit.is_some() || tab.popup.is_some() || editor.stories.show_variables
+        tab.graph.text_edit.is_some() || tab.popup.is_some() || editor.stories.show_variables
     }) {
         return;
     }
     let clicked = |key| ctx.input_mut(|input| input.consume_key(Modifiers::NONE, key));
     let ctrl = |key| ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, key));
+    let command = |key| {
+        ctx.input_mut(|i| {
+            i.consume_key(Modifiers::COMMAND, key) || i.consume_key(Modifiers::CTRL, key)
+        })
+    };
     let mods = ctx.input(|input| input.modifiers);
     if let Some(tab) = editor.stories.current_mut()
-        && tab.preview.is_some()
+        && tab.graph.preview.is_some()
     {
         if clicked(Key::F5) || clicked(Key::Escape) {
-            tab.preview = None;
+            tab.graph.preview = None;
         }
         return;
     }
@@ -53,11 +58,6 @@ pub(super) fn shortcuts(
         editor.browser.visible = false;
     }
     if let Some(id) = editor.images.active {
-        let command = |key| {
-            ctx.input_mut(|i| {
-                i.consume_key(Modifiers::COMMAND, key) || i.consume_key(Modifiers::CTRL, key)
-            })
-        };
         if !egui::Popup::is_any_open(ctx) && !ctx.text_edit_focused() {
             if clicked(Key::F5) {
                 let result = editor.toggle_play();
@@ -94,12 +94,12 @@ pub(super) fn shortcuts(
         }
     }
     if let Some(id) = editor.stories.active {
-        if ctrl(Key::S) {
+        if command(Key::S) {
             let result = editor.save_story(id);
             editor.report(result);
             return;
         }
-        if ctrl(Key::W) {
+        if command(Key::W) {
             editor.close_story(id);
             return;
         }
@@ -112,20 +112,23 @@ pub(super) fn shortcuts(
             if !ctx.text_edit_focused() && !egui::Popup::is_any_open(ctx) {
                 let tab = editor.stories.current_mut().unwrap();
                 if clicked(Key::Escape) {
-                    tab.preview = None;
-                    tab.link = None;
+                    tab.graph.preview = None;
+                    tab.graph.link = None;
                     editor.stories.show_variables = false;
-                } else if ctrl(Key::Y)
-                    || ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z))
+                } else if command(Key::Y)
+                    || ctx.input_mut(|i| {
+                        i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                            || i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z)
+                    })
                 {
                     tab.history(true);
-                } else if ctrl(Key::Z) {
+                } else if command(Key::Z) {
                     tab.history(false);
                 } else if clicked(Key::Delete) {
                     tab.delete_node();
                 } else if clicked(Key::F) {
-                    tab.fitted_size = Some(egui::Vec2::ZERO);
-                } else if ctrl(Key::O) {
+                    tab.graph.fitted_size = Some(egui::Vec2::ZERO);
+                } else if command(Key::O) {
                     editor.browser.visible = true;
                 } else if ctrl(Key::N) {
                     editor.create();

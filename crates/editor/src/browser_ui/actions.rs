@@ -24,7 +24,7 @@ pub(super) enum Action {
     Delete(PathBuf),
     NewFolder(PathBuf),
     Create(PathBuf, crate::editor::creation::Kind),
-    NewStory(PathBuf, bool),
+    NewStory(PathBuf, crate::documents::DocumentKind),
 }
 
 impl Action {
@@ -69,7 +69,7 @@ impl Action {
             Self::Open(path) => {
                 if astrae_assets::files::is_scene_path(&path)
                     || astrae_assets::files::is_image(&path)
-                    || astrae_assets::files::is_narrative(&path)
+                    || astrae_assets::files::is_data_document(&path)
                 {
                     let result = editor.open(path);
                     editor.report(result);
@@ -105,8 +105,8 @@ impl Action {
                 editor.report(result);
             }
             Self::NewFolder(folder) => editor.request_new_folder_in(folder),
-            Self::NewStory(folder, character) => {
-                let result = editor.create_story_in(folder, character);
+            Self::NewStory(folder, kind) => {
+                let result = editor.create_story_in(folder, kind);
                 editor.report(result);
             }
             Self::Create(folder, kind) => editor.request_creation(folder, kind),

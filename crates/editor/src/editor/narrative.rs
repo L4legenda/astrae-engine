@@ -1,8 +1,9 @@
 //! Narrative documents share the editor's tab ids, close queue and project file journal.
 use super::{CloseRequest, Dialog, Editor, Manifest, files, transfer};
+use crate::documents::{Content, DocumentKind};
 use anyhow::{Context, Result, ensure};
 use astrae_dialogue::{
-    Content, NodeKind,
+    NodeKind,
     conditions::{Catalog, Value},
     runtime::{DialogueAction, DialogueState},
 };
@@ -13,6 +14,7 @@ use std::{
 };
 
 pub(crate) mod catalog;
+pub(crate) mod dataset;
 pub(crate) mod text;
 
 pub fn card_height(n: &astrae_dialogue::DialogueNode) -> f32 {
@@ -35,6 +37,8 @@ pub(crate) enum Popup {
     Find,
     Issues,
     Image(Option<usize>),
+    DataField(Option<usize>),
+    DataAsset(usize),
 }
 
 // A playable line and an End node can both lack an outgoing edge. Keep a
@@ -74,7 +78,35 @@ impl Preview {
     }
 }
 
+/// Graph-only presentation and interaction state. Never saved in document history.
+pub struct GraphState {
+    /// Recenter at a readable zoom on the next layout.
+    pub focus_node: Option<(u32, Option<usize>)>,
+    pub zoom: f32,
+    pub pan: egui::Vec2,
+    /// None for manual zoom/pan, Some(ZERO) to request a new fit.
+    pub fitted_size: Option<egui::Vec2>,
+    pub link: Option<(u32, usize)>,
+    pub preview: Option<Preview>,
+    pub(crate) text_edit: Option<text::Session>,
+}
+
+impl Default for GraphState {
+    fn default() -> Self {
+        Self {
+            focus_node: None,
+            zoom: 1.,
+            pan: egui::vec2(24., 24.),
+            fitted_size: Some(egui::Vec2::ZERO),
+            link: None,
+            preview: None,
+            text_edit: None,
+        }
+    }
+}
+
 pub struct StoryTab {
+    pub(crate) data: dataset::State,
     pub id: u64,
     pub draft_revision: u64,
     pub path: PathBuf,
@@ -85,17 +117,8 @@ pub struct StoryTab {
     redo: Vec<Content>,
     last_edit: Option<(egui::Id, f64)>,
     pub selected: u32,
-    /// Recenter at a readable zoom on the next layout, with the graph's actual column pitch.
-    pub focus_node: Option<(u32, Option<usize>)>,
-    pub zoom: f32,
-    pub pan: egui::Vec2,
-    /// Last canvas size fitted to the graph. None for manual zoom/pan,
-    /// Some(ZERO) to request a new fit on the next layout.
-    pub fitted_size: Option<egui::Vec2>,
-    pub link: Option<(u32, usize)>,
-    pub preview: Option<Preview>,
+    pub graph: GraphState,
     pub(crate) popup: Option<Popup>,
-    pub(crate) text_edit: Option<text::Session>,
 }
 
 impl StoryTab {
@@ -103,11 +126,11 @@ impl StoryTab {
         self.content.title().trim() != self.saved.title().trim()
     }
     pub fn zoom_at(&mut self, pivot: egui::Vec2, zoom: f32) {
-        let next = zoom.clamp(self.zoom.min(0.05), 1.5);
-        if next != self.zoom {
-            self.fitted_size = None;
-            self.pan += (pivot - self.pan) * (1. - next / self.zoom);
-            self.zoom = next;
+        let next = zoom.clamp(self.graph.zoom.min(0.05), 1.5);
+        if next != self.graph.zoom {
+            self.graph.fitted_size = None;
+            self.graph.pan += (pivot - self.graph.pan) * (1. - next / self.graph.zoom);
+            self.graph.zoom = next;
         }
     }
 
@@ -136,7 +159,7 @@ impl StoryTab {
             self.undo.remove(0);
         }
         self.redo.clear();
-        self.preview = None;
+        self.graph.preview = None;
     }
     pub fn edit(&mut self, ctx: &egui::Context) {
         let focused = ctx.memory(|m| m.focused()).or_else(|| ctx.dragged_id());
@@ -150,7 +173,7 @@ impl StoryTab {
         // Coalescing Ctrl+Z entries must not hide changes from a concurrent editor client.
         self.draft_revision = self.draft_revision.wrapping_add(1);
         self.last_edit = focused.map(|id| (id, now));
-        self.preview = None;
+        self.graph.preview = None;
     }
     pub fn has_history(&self, redo: bool) -> bool {
         if redo {
@@ -169,6 +192,12 @@ impl StoryTab {
         if let Some(doc) = from.pop() {
             self.draft_revision = self.draft_revision.wrapping_add(1);
             to.push(std::mem::replace(&mut self.content, doc));
+            if let Content::Dataset(data) = &self.content {
+                self.selected = self
+                    .selected
+                    .min(data.records.len().saturating_sub(1) as u32);
+                self.data.reveal = true;
+            }
             if let Content::Dialogue(d) = &self.content
                 && d.node(self.selected).is_none()
             {
@@ -179,9 +208,9 @@ impl StoryTab {
                     .unwrap()
                     .id;
             }
-            self.link = None;
+            self.graph.link = None;
             self.popup = None;
-            self.preview = None;
+            self.graph.preview = None;
             self.last_edit = None;
         }
     }
@@ -194,6 +223,7 @@ impl StoryTab {
             return;
         };
         let (from, mut port) = self
+            .graph
             .link
             .take()
             .map_or((self.selected, None), |(id, p)| (id, Some(p)));
@@ -245,7 +275,7 @@ impl StoryTab {
                     .find(|n| n.kind == NodeKind::Start)
                     .unwrap()
                     .id;
-                self.link = None;
+                self.graph.link = None;
             }
         }
     }
@@ -309,7 +339,7 @@ impl Workspace {
             }
             if changed {
                 tab.draft_revision = tab.draft_revision.wrapping_add(1);
-                tab.preview = None;
+                tab.graph.preview = None;
             }
         }
     }
@@ -317,14 +347,21 @@ impl Workspace {
 impl Editor {
     #[cfg(test)]
     pub fn create_story(&mut self, character: bool) -> Result<()> {
-        self.create_story_in(self.browser.folder.clone(), character)
+        self.create_story_in(
+            self.browser.folder.clone(),
+            if character {
+                DocumentKind::Character
+            } else {
+                DocumentKind::Dialogue
+            },
+        )
     }
-    pub(crate) fn create_story_in(&mut self, folder: PathBuf, character: bool) -> Result<()> {
+    pub(crate) fn create_story_in(&mut self, folder: PathBuf, kind: DocumentKind) -> Result<()> {
         crate::mcp::inspect::allow_write()?;
         let path = {
             let _lock = transfer::Lock::idle(&self.root)?;
             crate::files::paths::checked(&self.root, &folder.join("new.dialog").to_string_lossy())?;
-            astrae_dialogue::create(&self.root, &folder, character).map_err(anyhow::Error::msg)?
+            crate::documents::create(&self.root, &folder, kind).map_err(anyhow::Error::msg)?
         };
         self.refresh_after_change("Документ создан");
         self.browser.enter(folder);
@@ -349,30 +386,27 @@ impl Editor {
                 }
                 _ => 0,
             };
-            self.stories.catalog_revision =
-                Some(Revision::read(&self.root.join(".dialogue-variables.json"))?);
-            self.stories.catalog = Catalog::read(&self.root).map_err(anyhow::Error::msg)?;
+            if !matches!(content, Content::Dataset(_)) {
+                self.stories.catalog_revision =
+                    Some(Revision::read(&self.root.join(".dialogue-variables.json"))?);
+                self.stories.catalog = Catalog::read(&self.root).map_err(anyhow::Error::msg)?;
+            }
             let id = self.next_tab;
             self.next_tab += 1;
             self.stories.tabs.push(StoryTab {
+                data: Default::default(),
                 id,
                 draft_revision: 1,
                 path,
                 revision,
                 selected,
-                focus_node: None,
                 saved: content.clone(),
                 content,
                 undo: vec![],
                 redo: vec![],
                 last_edit: None,
-                zoom: 1.,
-                pan: egui::vec2(24., 24.),
-                fitted_size: Some(egui::Vec2::ZERO),
-                link: None,
-                preview: None,
+                graph: GraphState::default(),
                 popup: None,
-                text_edit: None,
             });
             self.stories.active = Some(id);
         }
@@ -384,7 +418,8 @@ impl Editor {
     pub(crate) fn story_destination(&self, id: u64) -> Result<Option<(PathBuf, PathBuf)>> {
         let tab = self.stories.get(id).context("Вкладка закрыта")?;
         let title = tab.content.title().trim();
-        if !tab.title_changed() {
+        // A dataset title is a display label. Its path may be referenced by game code.
+        if matches!(tab.content, Content::Dataset(_)) || !tab.title_changed() {
             return Ok(None);
         }
         let ext = tab
@@ -490,19 +525,29 @@ impl Editor {
         }
     }
     pub fn preview_story(&mut self) -> Result<()> {
+        if let Some(tab) = self.stories.current_mut()
+            && matches!(tab.content, Content::Dataset(_))
+        {
+            tab.data.mode = if tab.data.mode == dataset::Mode::Preview {
+                dataset::Mode::Record
+            } else {
+                dataset::Mode::Preview
+            };
+            return Ok(());
+        }
         let tab = self.stories.current().context("Откройте диалог")?;
         let Content::Dialogue(doc) = &tab.content else {
             return Ok(());
         };
-        if tab.preview.is_some() {
-            self.stories.current_mut().unwrap().preview = None;
+        if tab.graph.preview.is_some() {
+            self.stories.current_mut().unwrap().graph.preview = None;
             return Ok(());
         }
         let preview = self.compile_preview(tab, doc);
         let tab = self.stories.current_mut().unwrap();
         tab.popup = None;
-        tab.link = None;
-        tab.preview = Some(match preview {
+        tab.graph.link = None;
+        tab.graph.preview = Some(match preview {
             Ok(preview) => preview,
             Err(error) => Preview {
                 issue: Some(format!("Не удалось открыть предпросмотр. {error:#}")),
@@ -554,7 +599,7 @@ pub(crate) fn compile_graph(
         astrae_dialogue::graph::compile_with(root, &id, doc.clone(), extension, |path| {
             let draft = draft_at(Path::new(path));
             if !astrae_assets::files::is_dialogue(Path::new(path)) {
-                return draft;
+                return draft.and_then(Content::into_narrative);
             }
             // Resolve each dependency only once, including unsaved tabs.
             // The compiler reports missing or invalid documents itself.
@@ -567,7 +612,7 @@ pub(crate) fn compile_graph(
                     .borrow_mut()
                     .insert(path.to_owned(), PreviewSource::from(d));
             }
-            Some(content)
+            content.into_narrative()
         })?;
     for (key, value) in tests {
         if let Some(v) = catalog.variables.get(key) {

@@ -116,6 +116,8 @@ pub(super) fn card(
         )
     } else if astrae_assets::files::is_dialogue(&entry.path) {
         (Icon::Dialogue, BLUE, "Диалог".to_owned(), None)
+    } else if astrae_assets::files::is_dataset(&entry.path) {
+        (Icon::Dataset, GREEN, "Набор данных".to_owned(), None)
     } else if astrae_assets::files::is_character(&entry.path) {
         (
             Icon::Character,

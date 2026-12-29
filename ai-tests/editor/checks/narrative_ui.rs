@@ -148,6 +148,97 @@ fn label(out: &FullOutput, title: &str) -> Pos2 {
 }
 
 #[test]
+fn dataset_ui_edits_abilities_picks_an_icon_and_adds_a_numeric_field() {
+    use astrae_assets::dataset::{Dataset, Kind};
+    let mut ui = Canvas::new();
+    ui.toolbar = true;
+    image::RgbaImage::new(6, 6)
+        .save(ui.editor.root.join("models/shield.png"))
+        .unwrap();
+    ui.editor.refresh().unwrap();
+    ui.editor
+        .create_story_in("".into(), crate::documents::DocumentKind::Dataset)
+        .unwrap();
+    let path = ui.editor.stories.current().unwrap().path.clone();
+    ui.click("Шаблон «Способности»");
+    // Pick the input rather than the matching entry in the sidebar.
+    let id = label(&ui.settle(), "ID");
+    ui.click_at(id + vec2(34., 34.));
+    ui.key(Key::A, Modifiers::CTRL);
+    ui.type_text("shield");
+    ui.click("Название");
+    ui.type_text("Ледяной щит");
+    ui.click("Выбрать");
+    label(&ui.settle(), "Выбрать изображение");
+    ui.type_text("shield");
+    ui.key(Key::Enter, Modifiers::NONE);
+    ui.click("Поля");
+    ui.size.y = 625.;
+    ui.click("Добавить поле");
+    label(&ui.settle(), "Новое поле");
+    ui.type_text("Длительность");
+    ui.click("damage");
+    ui.type_text("duration");
+    ui.click("Дробное число");
+    ui.click("Добавить");
+    label(&ui.settle(), "Длительность");
+    ui.size.y = 814.;
+    ui.click("Просмотр");
+    label(&ui.settle(), "Ледяной щит");
+    label(&ui.settle(), "Длительность");
+    ui.click("Сохранить");
+    let data = Dataset::read(&ui.editor.root, &path).unwrap();
+    let row = data.record("shield").unwrap();
+    assert_eq!(row.text("name"), Some("Ледяной щит"));
+    assert_eq!(row.text("icon"), Some("models/shield.png"));
+    assert_eq!(row.values["duration"], serde_json::json!(0));
+    assert_eq!(data.fields.last().unwrap().kind, Kind::Number);
+    ui.key(Key::F, Modifiers::CTRL);
+    ui.type_text("огонь");
+    label(&ui.settle(), "Записей не найдено");
+    assert!(!ui.editor.stories.current().unwrap().dirty());
+}
+
+#[test]
+fn dataset_search_arrows_and_preview_stay_in_their_own_tab() {
+    use crate::documents::DocumentKind::Dataset;
+    use crate::editor::narrative::dataset::{Edit, Mode};
+    let mut ui = Canvas::new();
+    ui.toolbar = true;
+    ui.editor.create_story_in("".into(), Dataset).unwrap();
+    let tab = ui.editor.stories.current_mut().unwrap();
+    let (id, path) = (tab.id, tab.path.clone());
+    for title in ["Лёд", "Молния", "Ледяная стена"] {
+        tab.data_edit(Edit::Add);
+        let Content::Dataset(data) = &mut tab.content else {
+            panic!()
+        };
+        data.records
+            .last_mut()
+            .unwrap()
+            .set("name", serde_json::json!(title));
+    }
+    ui.editor.save_story(id).unwrap();
+    ui.settle();
+    ui.key(Key::F, Modifiers::CTRL);
+    ui.type_text("лед");
+    ui.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(ui.editor.stories.current().unwrap().selected, 0);
+    ui.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(ui.editor.stories.current().unwrap().selected, 2);
+    ui.editor.preview_story().unwrap();
+    ui.editor.create_story_in("".into(), Dataset).unwrap();
+    ui.settle();
+    let second = ui.editor.stories.current().unwrap();
+    assert!(second.data.query.is_empty() && second.data.mode == Mode::Record);
+    ui.editor.open(path).unwrap();
+    let first = ui.editor.stories.current().unwrap();
+    assert_eq!(first.selected, 2);
+    assert_eq!(first.data.query, "лед");
+    assert!(first.data.mode == Mode::Preview && !first.dirty());
+}
+
+#[test]
 fn graph_search_matches_russian_answers_and_only_moves_the_view() {
     let mut ui = Canvas::new();
     ui.toolbar = true;
@@ -156,8 +247,8 @@ fn graph_search_matches_russian_answers_and_only_moves_the_view() {
     let tab = ui.editor.stories.current_mut().unwrap();
     tab.selected = 0;
     let before = tab.content.clone();
-    tab.zoom = 0.48;
-    tab.fitted_size = None;
+    tab.graph.zoom = 0.48;
+    tab.graph.fitted_size = None;
     ui.settle();
     ui.key(Key::F, Modifiers::CTRL);
     label(&ui.settle(), "Поиск по графу");
@@ -167,7 +258,7 @@ fn graph_search_matches_russian_answers_and_only_moves_the_view() {
     let graph = ui.settle();
     let tab = ui.editor.stories.current().unwrap();
     assert_eq!(tab.content, before);
-    assert!(tab.popup.is_none() && tab.zoom >= 1.);
+    assert!(tab.popup.is_none() && tab.graph.zoom >= 1.);
     assert_eq!(tab.selected, 1);
     label(&graph, "РЕПЛИКА #1");
     ui.click("Поиск");
@@ -203,7 +294,7 @@ fn issues_and_target_picker_share_navigation_and_only_linking_changes_content() 
     let tab = ui.editor.stories.current_mut().unwrap();
     assert_eq!(tab.content, before);
     assert_eq!(tab.selected, 2);
-    tab.link = Some((1, 0));
+    tab.graph.link = Some((1, 0));
     ui.size = vec2(493., 310.);
     let hint = ui.settle();
     for title in ["+ Реплика", "+ Конец", "Список нод", "Другой диалог"]
@@ -217,7 +308,7 @@ fn issues_and_target_picker_share_navigation_and_only_linking_changes_content() 
     ui.settle();
     assert_eq!(ui.line().output_target(0), Some(2));
     let tab = ui.editor.stories.current_mut().unwrap();
-    assert!(tab.link.is_none() && tab.popup.is_none());
+    assert!(tab.graph.link.is_none() && tab.popup.is_none());
     tab.history(false);
     assert_eq!(tab.content, before);
 }
@@ -259,7 +350,7 @@ fn compact_toolbar_and_full_cards_work_without_horizontal_scrolling() {
     ui.click_at(end);
     // Fitting the graph preserves the controls of a newly created card.
     label(&ui.settle(), "ЗАВЕРШЕНИЕ #2");
-    ui.editor.stories.current_mut().unwrap().fitted_size = Some(egui::Vec2::ZERO);
+    ui.editor.stories.current_mut().unwrap().graph.fitted_size = Some(egui::Vec2::ZERO);
     let graph = ui.settle();
     label(&graph, "Подпись завершения");
     let card = label(&graph, "ЗАВЕРШЕНИЕ #2");
@@ -268,7 +359,7 @@ fn compact_toolbar_and_full_cards_work_without_horizontal_scrolling() {
     label(&ui.settle(), "ЗАВЕРШЕНИЕ #2");
     let tab = ui.editor.stories.current().unwrap();
     assert_eq!(tab.selected, 2);
-    assert!(tab.zoom >= 1.);
+    assert!(tab.graph.zoom >= 1.);
 }
 
 #[test]
@@ -307,7 +398,7 @@ fn zooming_out_keeps_inline_editing_and_answer_buttons_live() {
     let graph = ui.settle();
     label(&graph, "01");
     assert_eq!(ui.line().answers().len(), 1);
-    assert_eq!(ui.editor.stories.current().unwrap().zoom, 0.25);
+    assert_eq!(ui.editor.stories.current().unwrap().graph.zoom, 0.25);
 }
 
 #[test]
@@ -342,7 +433,7 @@ fn answer_reorder_menu_moves_the_entire_choice_and_has_one_undo() {
     n.set_output(0, Some(1));
     let before = n.clone();
     let graph = ui.settle();
-    let zoom = ui.editor.stories.current().unwrap().zoom;
+    let zoom = ui.editor.stories.current().unwrap().graph.zoom;
     ui.click_at(label(&graph, "01") - vec2(20. * zoom, 0.));
     ui.click("Переместить ниже");
     ui.settle();
@@ -410,6 +501,7 @@ fn preview_shortcuts_keep_original_choice_numbers_and_reveal_the_source() {
             .stories
             .current()
             .unwrap()
+            .graph
             .preview
             .as_ref()
             .unwrap()
@@ -427,7 +519,7 @@ fn preview_shortcuts_keep_original_choice_numbers_and_reveal_the_source() {
     ui.click("К ноде #3");
     ui.settle();
     let tab = ui.editor.stories.current().unwrap();
-    assert!(tab.preview.is_none());
+    assert!(tab.graph.preview.is_none());
     assert_eq!(tab.selected, 3);
     assert_eq!(tab.content, before);
 }
@@ -472,6 +564,7 @@ fn formatted_line_uses_visible_offsets_in_card_and_editor() {
         .stories
         .current()
         .unwrap()
+        .graph
         .text_edit
         .as_ref()
         .unwrap();
@@ -499,7 +592,7 @@ fn wheel_and_drag_adjust_font_size_without_moving_the_graph() {
     ui.line_mut().text = "Астра".into();
     ui.click("Редактор");
     ui.click("Выделить всё");
-    let zoom = ui.editor.stories.current().unwrap().zoom;
+    let zoom = ui.editor.stories.current().unwrap().graph.zoom;
     let at = label(&ui.settle(), "17");
     ui.frame(vec![Event::PointerMoved(at)]);
     let scroll = |y| Event::MouseWheel {
@@ -522,7 +615,7 @@ fn wheel_and_drag_adjust_font_size_without_moving_the_graph() {
     label(&ui.settle(), "14");
     ui.key(Key::Enter, Modifiers::CTRL);
     assert_eq!(ui.line().text_spans[0].format.font_size, 14.);
-    assert_eq!(ui.editor.stories.current().unwrap().zoom, zoom);
+    assert_eq!(ui.editor.stories.current().unwrap().graph.zoom, zoom);
 }
 
 #[test]
@@ -628,6 +721,7 @@ fn compact_text_draft_survives_cancel_and_has_local_search_and_history() {
             .stories
             .current()
             .unwrap()
+            .graph
             .text_edit
             .as_ref()
             .unwrap()
@@ -647,6 +741,7 @@ fn compact_text_draft_survives_cancel_and_has_local_search_and_history() {
             .stories
             .current()
             .unwrap()
+            .graph
             .text_edit
             .as_ref()
             .unwrap()
@@ -657,7 +752,15 @@ fn compact_text_draft_survives_cancel_and_has_local_search_and_history() {
     ui.key(Key::Y, Modifiers::CTRL);
     ui.key(Key::Enter, Modifiers::CTRL);
     assert_eq!(ui.line().text, "Маяк. Маяк.");
-    assert!(ui.editor.stories.current().unwrap().text_edit.is_none());
+    assert!(
+        ui.editor
+            .stories
+            .current()
+            .unwrap()
+            .graph
+            .text_edit
+            .is_none()
+    );
     ui.editor.stories.current_mut().unwrap().history(false);
     assert_eq!(ui.line(), &original);
 }
@@ -1012,7 +1115,7 @@ fn navigation_reveals_an_offscreen_answer_in_a_tall_card() {
     ui.key(Key::Enter, Modifiers::NONE);
     label(&ui.settle(), "Запасной выход");
     let tab = ui.editor.stories.current_mut().unwrap();
-    tab.fitted_size = Some(egui::Vec2::ZERO);
+    tab.graph.fitted_size = Some(egui::Vec2::ZERO);
     let graph = ui.settle();
     let problem = label(
         &graph,
@@ -1040,7 +1143,7 @@ fn fit_preserves_full_cards_and_double_click_focuses_the_last_header() {
     let last = label(&graph, "РЕПЛИКА #12");
     label(&graph, "Выбрать персонажа");
     label(&graph, "+ Вариант ответа");
-    assert!(ui.editor.stories.current().unwrap().zoom < 0.30);
+    assert!(ui.editor.stories.current().unwrap().graph.zoom < 0.30);
     assert!(start.x > 10. && last.x < ui.size.x - 10.);
     ui.click_at(last);
     ui.click_at(last);
@@ -1049,7 +1152,7 @@ fn fit_preserves_full_cards_and_double_click_focuses_the_last_header() {
     let tab = ui.editor.stories.current().unwrap();
     assert_eq!(tab.selected, 12);
     assert_eq!(tab.content, before);
-    assert!(tab.zoom >= 1.);
+    assert!(tab.graph.zoom >= 1.);
 }
 
 #[test]
@@ -1064,7 +1167,7 @@ fn preview_opens_the_linked_draft_at_the_actual_line_without_creating_a_tab() {
 
     ui.editor.create_story(false).unwrap();
     let origin = ui.editor.stories.current_mut().unwrap();
-    origin.link = Some((0, 0));
+    origin.graph.link = Some((0, 0));
     origin.add(NodeKind::Jump, None);
     let Content::Dialogue(doc) = &mut origin.content else {
         unreachable!()
@@ -1083,7 +1186,13 @@ fn preview_opens_the_linked_draft_at_the_actual_line_without_creating_a_tab() {
     assert!(current.dirty());
     assert_eq!(ui.editor.stories.tabs.len(), 2);
     assert_eq!(ui.editor.stories.tabs[1].content, before);
-    assert!(ui.editor.stories.tabs.iter().all(|t| t.preview.is_none()));
+    assert!(
+        ui.editor
+            .stories
+            .tabs
+            .iter()
+            .all(|t| t.graph.preview.is_none())
+    );
 }
 
 #[test]
@@ -1110,9 +1219,9 @@ fn header_condition_keeps_the_comparison_visible_and_opens_the_right_node() {
     let before = line.clone();
     for zoom in [0.5, 0.62, 0.65, 1., 1.5] {
         let tab = ui.editor.stories.current_mut().unwrap();
-        tab.zoom = zoom;
-        tab.pan = vec2(40., 15.) - egui::Vec2::from(before.position) * zoom;
-        tab.fitted_size = None;
+        tab.graph.zoom = zoom;
+        tab.graph.pan = vec2(40., 15.) - egui::Vec2::from(before.position) * zoom;
+        tab.graph.fitted_size = None;
         let graph = ui.settle();
         let comparison = label(&graph, "≥ 17");
         let title = label(&graph, "РЕПЛИКА #1");
@@ -1239,6 +1348,7 @@ fn text_styles_and_color_are_cancellable_and_commit_as_one_edit() {
         .stories
         .current()
         .unwrap()
+        .graph
         .text_edit
         .as_ref()
         .unwrap();
@@ -1255,13 +1365,22 @@ fn text_styles_and_color_are_cancellable_and_commit_as_one_edit() {
         .stories
         .current()
         .unwrap()
+        .graph
         .text_edit
         .as_ref()
         .unwrap();
     assert_eq!(session.draft.selected_format().color, Some([127, 183, 255]));
     assert!(session.draft.selected_format().bold);
     ui.click("Применить · Ctrl+Enter");
-    assert!(ui.editor.stories.current().unwrap().text_edit.is_none());
+    assert!(
+        ui.editor
+            .stories
+            .current()
+            .unwrap()
+            .graph
+            .text_edit
+            .is_none()
+    );
     assert_eq!(ui.line().text, before.text);
     assert!(!ui.line().text_spans.is_empty());
     ui.editor.stories.current_mut().unwrap().history(false);
@@ -1284,9 +1403,9 @@ fn answer_drag_previews_moving_rows_and_commits_only_on_valid_release() {
     let before = ui.line().clone();
     for (zoom, commit) in [(0.62, false), (0.65, false), (1.2, true)] {
         let tab = ui.editor.stories.current_mut().unwrap();
-        tab.zoom = zoom;
-        tab.pan = vec2(40., 15.) - egui::Vec2::from(before.position) * zoom;
-        tab.fitted_size = None;
+        tab.graph.zoom = zoom;
+        tab.graph.pan = vec2(40., 15.) - egui::Vec2::from(before.position) * zoom;
+        tab.graph.fitted_size = None;
         let graph = ui.settle();
         let grip = label(&graph, "01") - vec2(20. * zoom, 0.);
         let end = label(&graph, "03") - vec2(20. * zoom, 0.);
@@ -1318,9 +1437,9 @@ fn line_signal_clips_the_deleted_card_and_reverses_on_undo_at_graph_zoom() {
         let origin = vec2(470., 75.);
         ui.line_mut().position = origin.into();
         let tab = ui.editor.stories.current_mut().unwrap();
-        tab.zoom = zoom;
-        tab.pan = egui::Vec2::ZERO;
-        tab.fitted_size = None;
+        tab.graph.zoom = zoom;
+        tab.graph.pan = egui::Vec2::ZERO;
+        tab.graph.fitted_size = None;
         let before = tab.content.clone();
         let steady = ui.settle();
         let text = label(&steady, "Эхо сигнала");
@@ -1382,7 +1501,7 @@ fn preview_distinguishes_unfinished_lines_and_endings() {
     label(&ui.settle(), "Подключите выход к следующей ноде");
     ui.editor.preview_story().unwrap();
     let tab = ui.editor.stories.current_mut().unwrap();
-    tab.link = Some((1, 0));
+    tab.graph.link = Some((1, 0));
     tab.add(NodeKind::End, None);
     let Content::Dialogue(d) = &mut tab.content else {
         unreachable!()

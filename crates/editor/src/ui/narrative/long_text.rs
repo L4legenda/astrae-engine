@@ -93,7 +93,7 @@ pub(super) fn show(
             if action == ResultAction::Close {
                 session.confirm = true;
             }
-            tab.text_edit = Some(session);
+            tab.graph.text_edit = Some(session);
             false
         }
     }

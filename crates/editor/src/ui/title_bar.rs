@@ -143,7 +143,8 @@ pub(super) fn title_contents(
                         let mut story_action = None;
                         for tab in &editor.stories.tabs {
                             let glyph = match &tab.content {
-                                astrae_dialogue::Content::Dialogue(_) => Icon::Dialogue,
+                                crate::documents::Content::Dialogue(_) => Icon::Dialogue,
+                                crate::documents::Content::Dataset(_) => Icon::Dataset,
                                 _ => Icon::Character,
                             };
                             let (open, dismiss) = document_tab(

@@ -252,14 +252,14 @@ pub(in crate::ui::narrative) fn navigate(ui: &Ui, tab: &mut StoryTab, assets: &m
         tab.popup = None;
         if let Some((to, answer)) = choice {
             if mode == Popup::Targets {
-                if let Some((from, index)) = tab.link {
+                if let Some((from, index)) = tab.graph.link {
                     apply(ui, tab, Change::Link(from, index, Some(to)));
                 }
             } else {
-                tab.focus_node = Some((to, answer));
+                tab.graph.focus_node = Some((to, answer));
             }
         }
-        tab.link = None;
+        tab.graph.link = None;
         ui.ctx().request_repaint();
     } else {
         ui.data_mut(|d| d.insert_temp(id, state));

@@ -36,7 +36,11 @@ impl Live {
         cfg: Option<&worker::Config>,
     ) -> Result<Self> {
         let tab = tabs::active(ed).context("Нет активной вкладки")?;
-        if ed.stories.current().is_some_and(|t| t.preview.is_some()) {
+        if ed
+            .stories
+            .current()
+            .is_some_and(|t| t.graph.preview.is_some())
+        {
             return Err(reject(
                 "busy",
                 "Закройте свой предпросмотр перед запуском теста",
@@ -242,7 +246,11 @@ impl Live {
             return None;
         }
         if !script.single {
-            if ed.stories.current().is_some_and(|t| t.preview.is_some()) {
+            if ed
+                .stories
+                .current()
+                .is_some_and(|t| t.graph.preview.is_some())
+            {
                 self.playback.claim(ed, self.tab)
             }
             if self.frame.rev != self.revision {
@@ -283,7 +291,7 @@ impl Live {
         work.view.cancel_gesture(&mut work.editor);
         work.editor.dragged_model = None;
         if let Some(tab) = work.editor.stories.current_mut() {
-            tab.link = None
+            tab.graph.link = None
         }
         ctx.stop_dragging();
         ctx.memory_mut(|m| {
@@ -359,7 +367,7 @@ impl Live {
                 .editor
                 .stories
                 .get(self.tab)
-                .is_some_and(|t| t.preview.is_none())
+                .is_some_and(|t| t.graph.preview.is_none())
         {
             self.playback.stop(&mut work.editor);
         }

@@ -1,9 +1,9 @@
 use super::*;
+use crate::documents::Content;
 use crate::{
     editor::{CloseRequest, Tab, narrative::StoryTab},
     selection::Target,
 };
-use astrae_dialogue::Content;
 use bevy_scene_format::Revision;
 
 pub fn active(ed: &Editor) -> Option<u64> {
@@ -32,10 +32,22 @@ fn scene(t: &Tab) -> Value {
         "selection":t.selection.targets().map(target).collect::<Vec<_>>()})
 }
 pub fn story(t: &StoryTab) -> Value {
-    json!({"tab_id":t.id,"kind":if matches!(t.content,Content::Character(_)){"character"}else{"dialogue"},
+    let kind = match &t.content {
+        Content::Dataset(data) => {
+            return json!({"tab_id":t.id,"kind":"dataset","name":data.title,
+            "path":rel(&t.path),"dirty":t.dirty(),"revision":t.draft_revision,
+            "undo":t.has_history(false),"redo":t.has_history(true),
+            "selected_record":data.records.get(t.selected as usize).map(|row| &row.id),
+            "records":data.records.len(),"fields":data.fields.len(),
+            "preview":t.data.mode == crate::editor::narrative::dataset::Mode::Preview});
+        }
+        Content::Dialogue(_) => "dialogue",
+        Content::Character(_) => "character",
+    };
+    json!({"tab_id":t.id,"kind":kind,
         "name":t.content.title(),"path":rel(&t.path),"dirty":t.dirty(),"revision":t.draft_revision,
         "undo":t.has_history(false),"redo":t.has_history(true),"selected_node":t.selected,
-        "text_edit":t.text_edit.is_some(),"preview":t.preview.is_some()})
+        "text_edit":t.graph.text_edit.is_some(),"preview":t.graph.preview.is_some()})
 }
 pub fn summary(ed: &Editor, id: u64) -> Result<Value> {
     ed.tabs

@@ -1,6 +1,8 @@
-//! Graph authoring, character cards and live playback share the same portable assets.
+//! Document tabs for dialogues, character cards and custom datasets.
+mod asset_picker;
 mod character;
 mod chrome;
+mod dataset;
 pub(crate) use chrome::toolbar;
 mod graph;
 mod long_text;
@@ -9,6 +11,7 @@ mod preview;
 mod variables;
 mod widgets;
 
+use crate::documents::Content;
 use crate::{
     editor::{
         Editor,
@@ -19,7 +22,7 @@ use crate::{
 };
 use astrae_assets::files;
 use astrae_dialogue::{
-    Character, Content, NodeKind, TextAlign, TextFormat,
+    Character, NodeKind, TextAlign, TextFormat,
     runtime::{DialogueAction, DialoguePhase},
     text,
 };
@@ -129,6 +132,7 @@ fn portrait(ui: &mut Ui, images: &mut Thumbnails, root: &Path, path: &str, size:
 
 struct Assets<'a> {
     root: &'a Path,
+    revision: u64,
     entries: &'a [crate::files::Entry],
     images: &'a mut Thumbnails,
     people: &'a mut std::collections::HashMap<PathBuf, Option<Character>>,
@@ -215,6 +219,7 @@ pub(crate) fn show(ui: &mut Ui, editor: &mut Editor) {
     let tab = &mut ws.tabs[index];
     let mut assets = Assets {
         root,
+        revision: editor.browser.revision,
         entries,
         images: &mut ws.images,
         people: &mut ws.people,
@@ -223,15 +228,15 @@ pub(crate) fn show(ui: &mut Ui, editor: &mut Editor) {
     };
     if matches!(tab.content, Content::Dialogue(_))
         && tab.popup.is_none()
-        && tab.text_edit.is_none()
-        && tab.preview.is_none()
+        && tab.graph.text_edit.is_none()
+        && tab.graph.preview.is_none()
         && !ws.show_variables
         && !editor.browser.visible
         && editor.dialog.is_none()
         && !egui::Popup::is_any_open(ui.ctx())
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
     {
-        tab.popup = Some(if tab.link.is_some() {
+        tab.popup = Some(if tab.graph.link.is_some() {
             Popup::Targets
         } else {
             Popup::Find
@@ -250,23 +255,25 @@ pub(crate) fn show(ui: &mut Ui, editor: &mut Editor) {
         }
         let mut stage = ui.new_child(UiBuilder::new().max_rect(canvas));
         stage.set_clip_rect(canvas.intersect(ui.clip_rect()));
-        if tab.text_edit.is_some()
-            || tab.preview.is_some()
+        if tab.graph.text_edit.is_some()
+            || tab.graph.preview.is_some()
             || tab.popup.is_some()
             || ws.show_variables
         {
             stage.disable();
             stage.set_opacity(1.);
         }
-        if matches!(tab.content, Content::Character(_)) {
+        if matches!(tab.content, Content::Dataset(_)) {
+            dataset::show(&mut stage, tab, &mut assets);
+        } else if matches!(tab.content, Content::Character(_)) {
             character::show(&mut stage, tab, &mut assets);
         } else {
             open = graph::show(&mut stage, tab, &mut assets);
         }
         chrome::footer(ui, tab, canvas, ws.show_variables, assets.catalog);
-        if let Some(session) = tab.text_edit.take() {
+        if let Some(session) = tab.graph.text_edit.take() {
             exit = long_text::show(ui.ctx(), tab, session, &mut assets);
-        } else if tab.preview.is_some() {
+        } else if tab.graph.preview.is_some() {
             preview_command = preview::show(ui, tab, &mut assets, &mut ws.tests);
         } else if !ws.show_variables {
             match tab.popup {
@@ -276,12 +283,15 @@ pub(crate) fn show(ui: &mut Ui, editor: &mut Editor) {
                 Some(Popup::Targets | Popup::Find | Popup::Issues) => {
                     graph::navigate(ui, tab, &mut assets)
                 }
-                Some(Popup::Image(index)) => character::picker(ui, tab, &mut assets, index),
+                Some(target @ (Popup::Image(_) | Popup::DataAsset(_))) => {
+                    asset_picker::show(ui, tab, &mut assets, target)
+                }
+                Some(Popup::DataField(index)) => dataset::field_dialog(ui, tab, index),
                 _ => {}
             }
         }
     });
-    if ws.tabs[index].preview.is_none()
+    if ws.tabs[index].graph.preview.is_none()
         && matches!(ws.tabs[index].content, Content::Dialogue(_))
         && (ws.show_variables || matches!(ws.tabs[index].popup, Some(Popup::Condition(..))))
     {
@@ -297,7 +307,7 @@ pub(crate) fn show(ui: &mut Ui, editor: &mut Editor) {
             if result.is_ok()
                 && let Some(tab) = editor.stories.current_mut()
             {
-                tab.focus_node = Some((node, None));
+                tab.graph.focus_node = Some((node, None));
             }
             editor.report(result);
         }

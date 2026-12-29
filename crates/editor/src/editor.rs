@@ -294,7 +294,7 @@ impl Editor {
         {
             return self.open_image(path, false);
         }
-        if project_files::is_narrative(&path) {
+        if project_files::is_data_document(&path) {
             return self.open_story(path);
         }
         if project_files::is_model(&path) {

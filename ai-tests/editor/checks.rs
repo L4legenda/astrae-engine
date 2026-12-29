@@ -4,6 +4,8 @@ use std::{fs, path::PathBuf};
 pub(crate) mod animated;
 #[path = "checks/browser.rs"]
 mod browser;
+#[path = "checks/dataset.rs"]
+mod dataset;
 #[path = "checks/deletion.rs"]
 mod deletion;
 #[path = "checks/external_project.rs"]

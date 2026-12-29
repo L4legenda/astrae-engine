@@ -39,7 +39,7 @@ pub(super) fn toolbar_button(ui: &mut Ui, row: Rect, editor: &mut Editor, story:
     let blocked = editor.dialog.is_some()
         || editor.stories.show_variables
         || editor.stories.current().is_some_and(|tab| {
-            tab.preview.is_some() || tab.text_edit.is_some() || tab.popup.is_some()
+            tab.graph.preview.is_some() || tab.graph.text_edit.is_some() || tab.popup.is_some()
         });
     let mut bar = ui.new_child(
         egui::UiBuilder::new()

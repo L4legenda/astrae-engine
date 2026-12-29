@@ -11,7 +11,7 @@ macro_rules! values {
 }
 values! {
     History { Undo, Redo }
-    AssetKind { Folder, Scene, Dialogue, Character }
+    AssetKind { Folder, Scene, Dialogue, Character, Dataset }
     Shading { Wire, Solid, Material, Rendered }
     Space { Local, World }
     PlayAction { Start, Status, Stop }

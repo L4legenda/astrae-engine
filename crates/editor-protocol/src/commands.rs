@@ -80,7 +80,7 @@ commands! {
     TabHistory "tab_history" Write "Undo or redo one document edit in the editor history." {tab_id:u64,expected_revision:u64,action:History}
     AssetList "asset_list" Read "List project assets with revisions. Use the returned cursor for another page." {folder:Option<String>,kind:Option<String>,query:Option<String>,cursor:Option<String>,limit:Option<u32>}
     AssetRefs "asset_refs" Read "Check dependencies on disk and in open drafts. Returns a version for move/trash." {path:String}
-    AssetCreate "asset_create" Write "Create a named folder, scene, dialogue or character immediately. Never overwrites." {kind:AssetKind,path:String,title:Option<String>}
+    AssetCreate "asset_create" Write "Create a named folder, scene, dialogue, character or dataset immediately. Never overwrites." {kind:AssetKind,path:String,title:Option<String>}
     AssetMove "asset_move" Write "Move or rename an asset or folder and update references on explicit instruction." {from:String,to:String,expected_asset_revision:String}
     AssetTrash "asset_trash" Write "Send one unused file to editor session trash on explicit instruction." {path:String,expected_asset_revision:String}
     AssetRestore "asset_restore" Write "Restore the most recent deletion by its exact ID before editor exit." {deletion_id:String}

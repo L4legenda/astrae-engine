@@ -32,7 +32,7 @@ pub(super) fn call(client: &mut Client, name: &str, mut arguments: Value) -> Res
         }
         match client.sessions() {
             Ok(sessions) => Reply::ok(
-                json!({"sessions":sessions,"capabilities":["scene","dialogue","character","assets","saved","live","ui","capture"],"version":protocol::VERSION}),
+                json!({"sessions":sessions,"capabilities":["scene","dialogue","character","dataset","assets","saved","live","ui","capture"],"version":protocol::VERSION}),
             ),
             Err(e) => Reply::failed("discovery_failed", e),
         }

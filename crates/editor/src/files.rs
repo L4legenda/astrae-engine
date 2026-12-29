@@ -211,7 +211,8 @@ fn validate_move(source: &Path, target: &Path, old: &Path, new: &Path) -> Result
         }
         ensure!(
             project_files::is_character(old) == project_files::is_character(new)
-                && project_files::is_dialogue(old) == project_files::is_dialogue(new),
+                && project_files::is_dialogue(old) == project_files::is_dialogue(new)
+                && project_files::is_dataset(old) == project_files::is_dataset(new),
             "Сохраните расширение документа"
         );
         ensure!(
@@ -286,7 +287,7 @@ fn reference_writes(root: &Path, old: &Path, new: &Path) -> Result<Vec<PendingWr
         let change = if project_files::is_material(&entry.path) {
             previous = bevy_scene_format::read_limited(&path, material::LIMIT)?;
             material::rewrite(&previous, old, new)
-        } else if project_files::is_narrative(&entry.path) {
+        } else if project_files::is_data_document(&entry.path) {
             previous = bevy_scene_format::read_limited(&path, 8 * 1024 * 1024)?;
             rewrite_narrative(&previous, &entry.path, old, new)
         } else if native::is_source(&entry.path) {
@@ -312,9 +313,11 @@ fn reference_writes(root: &Path, old: &Path, new: &Path) -> Result<Vec<PendingWr
 
 // Update only typed references, so game-specific extensions and legacy links survive moves.
 fn rewrite_narrative(bytes: &[u8], path: &Path, old: &Path, new: &Path) -> Result<Option<Vec<u8>>> {
-    use astrae_dialogue::Content;
+    use crate::documents::Content;
     let mut doc = if project_files::is_dialogue(path) {
         Content::Dialogue(serde_json::from_slice(bytes)?)
+    } else if project_files::is_dataset(path) {
+        Content::Dataset(serde_json::from_slice(bytes)?)
     } else {
         Content::Character(serde_json::from_slice(bytes)?)
     };
@@ -324,6 +327,7 @@ fn rewrite_narrative(bytes: &[u8], path: &Path, old: &Path, new: &Path) -> Resul
     Ok(Some(match doc {
         Content::Dialogue(d) => serde_json::to_vec_pretty(&d)?,
         Content::Character(c) => serde_json::to_vec_pretty(&c)?,
+        Content::Dataset(data) => serde_json::to_vec_pretty(&data)?,
     }))
 }
 fn rewrite_native_source(bytes: &[u8], old: &Path, new: &Path) -> Result<Option<Vec<u8>>> {

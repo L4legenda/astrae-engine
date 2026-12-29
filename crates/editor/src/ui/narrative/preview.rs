@@ -28,7 +28,7 @@ pub(super) fn show(
     assets: &mut Assets,
     tests: &mut BTreeMap<u64, Value>,
 ) -> Option<Command> {
-    let preview = tab.preview.as_mut()?;
+    let preview = tab.graph.preview.as_mut()?;
     if preview.player.phase() == DialoguePhase::Typing {
         preview.player.apply(DialogueAction::Advance, &mut vec![]);
     }
@@ -255,7 +255,7 @@ pub(super) fn show(
         ui.ctx().request_repaint();
     }
     if closed || reveal.is_some() || restart {
-        tab.preview = None;
+        tab.graph.preview = None;
         ui.ctx().request_repaint();
     }
     if closed {

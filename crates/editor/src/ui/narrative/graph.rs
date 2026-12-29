@@ -126,23 +126,23 @@ fn apply(ui: &Ui, tab: &mut StoryTab, action: Change) -> Option<PathBuf> {
             }
         }
         Change::Edit(id) => {
-            tab.text_edit = d.node(id).map(Session::new);
+            tab.graph.text_edit = d.node(id).map(Session::new);
             tab.selected = id;
         }
         Change::Focus(id) => {
-            tab.link = None;
-            tab.focus_node = Some((id, None));
+            tab.graph.link = None;
+            tab.graph.focus_node = Some((id, None));
         }
         Change::Follow(id, port) => {
             let node = d.node(id)?;
             if let Some(target) = node.output_target(port) {
-                tab.link = None;
-                tab.focus_node = Some((target, None));
+                tab.graph.link = None;
+                tab.graph.focus_node = Some((target, None));
             } else if node.output_exists(port)
                 && !node.output_connected(port)
                 && d.nodes.len() < 2000
             {
-                tab.link = Some((id, port));
+                tab.graph.link = Some((id, port));
                 tab.add(NodeKind::Line, None);
             }
         }
@@ -173,7 +173,7 @@ fn apply(ui: &Ui, tab: &mut StoryTab, action: Change) -> Option<PathBuf> {
             if let Content::Dialogue(doc) = &mut tab.content {
                 doc.node_mut(from)?.set_output(i, to);
             }
-            tab.link = None;
+            tab.graph.link = None;
             tab.popup = None;
         }
         Change::Title(title) => {
@@ -186,7 +186,7 @@ fn apply(ui: &Ui, tab: &mut StoryTab, action: Change) -> Option<PathBuf> {
             if first {
                 tab.checkpoint();
             }
-            tab.fitted_size = None;
+            tab.graph.fitted_size = None;
             if let Content::Dialogue(doc) = &mut tab.content {
                 let n = doc.node_mut(id)?;
                 n.position = (Vec2::from(n.position) + delta)
@@ -207,7 +207,7 @@ fn apply(ui: &Ui, tab: &mut StoryTab, action: Change) -> Option<PathBuf> {
                 tab.edit(ui.ctx());
             } else {
                 tab.checkpoint();
-                tab.link = None;
+                tab.graph.link = None;
             }
             tab.selected = id;
             let Content::Dialogue(doc) = &mut tab.content else {
@@ -282,12 +282,12 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         && d.node(tab.selected).is_some_and(|node| {
             let at = vec2(node.position[0] * pitch, node.position[1]);
             let card = Rect::from_min_size(
-                rect.min + tab.pan + at * tab.zoom,
-                vec2(WIDTH, card_height(node)) * tab.zoom,
+                rect.min + tab.graph.pan + at * tab.graph.zoom,
+                vec2(WIDTH, card_height(node)) * tab.graph.zoom,
             );
             !rect.shrink(16.).contains_rect(card)
         });
-    let target = tab.focus_node.take().or_else(|| {
+    let target = tab.graph.focus_node.take().or_else(|| {
         // Focus a newly added card if fitting the graph would make it too small to type in.
         (reveal && fit(d, rect.size(), pitch).0 * WIDTH < 230.).then_some((tab.selected, None))
     });
@@ -295,51 +295,53 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         && let Some(node) = d.node(id)
     {
         tab.selected = node.id;
-        tab.fitted_size = None;
-        tab.zoom = tab
+        tab.graph.fitted_size = None;
+        tab.graph.zoom = tab
+            .graph
             .zoom
             .max(1.)
             .min(((rect.width() - 36.) / WIDTH).max(0.35));
         let size = vec2(WIDTH, card_height(node));
         let at = vec2(node.position[0] * pitch, node.position[1]);
-        let offset = (rect.size() - size * tab.zoom) * 0.5;
+        let offset = (rect.size() - size * tab.graph.zoom) * 0.5;
         let mut top = offset.y.max(16.);
         if let Some(i) = answer
             && let Some(card) = motion.cards.get(&id)
         {
-            let y = card.output_y(node, i) * tab.zoom;
+            let y = card.output_y(node, i) * tab.graph.zoom;
             if top + y > rect.height() - 32. {
-                top = (rect.height() * 0.5 - y).max(rect.height() - size.y * tab.zoom - 16.);
+                top = (rect.height() * 0.5 - y).max(rect.height() - size.y * tab.graph.zoom - 16.);
             }
         }
-        tab.pan = vec2(offset.x, top) - at * tab.zoom;
+        tab.graph.pan = vec2(offset.x, top) - at * tab.graph.zoom;
     } else if reveal
         || tab
+            .graph
             .fitted_size
             .is_some_and(|previous| previous != rect.size())
     {
-        (tab.zoom, tab.pan) = fit(d, rect.size(), pitch);
-        tab.fitted_size = Some(rect.size());
+        (tab.graph.zoom, tab.graph.pan) = fit(d, rect.size(), pitch);
+        tab.graph.fitted_size = Some(rect.size());
     }
     let moving = bg.dragged()
         || (pointer.is_some()
             && ui.input(|i| i.pointer.middle_down() || i.pointer.secondary_down())
             && motion.drag.is_none());
     if moving {
-        tab.fitted_size = None;
-        tab.pan += ui.input(|i| i.pointer.delta());
+        tab.graph.fitted_size = None;
+        tab.graph.pan += ui.input(|i| i.pointer.delta());
     }
-    let z = tab.zoom;
-    let origin = rect.min + tab.pan;
+    let z = tab.graph.zoom;
+    let origin = rect.min + tab.graph.pan;
     let position = |p: Pos2| <[f32; 2]>::from((p - origin) / vec2(z * pitch, z));
     widgets::gradient(ui, rect, 0., theme::WELL_STOPS);
     effects::paint_stars(ui.painter(), rect, now as f32, effects::StarPanel::Space);
     let grid_zoom = z * (MIN_GRID_ZOOM / z).log2().ceil().max(0.).exp2();
-    fx::canvas(ui.painter(), rect, tab.pan, grid_zoom, now as f32);
+    fx::canvas(ui.painter(), rect, tab.graph.pan, grid_zoom, now as f32);
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(33));
     if bg.clicked() {
-        tab.link = None;
+        tab.graph.link = None;
     }
     if bg.secondary_clicked() {
         ui.data_mut(|m| m.insert_temp(bg.id, pointer.unwrap_or(rect.center())));
@@ -435,8 +437,8 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         let source = base_id.with(("card", node)).with(("out", index));
         dragged == Some(source)
     };
-    let dragging = tab.link.is_some_and(is_drag);
-    if tab.link.is_some() {
+    let dragging = tab.graph.link.is_some_and(is_drag);
+    if tab.graph.link.is_some() {
         trace.hovered = None;
     } else if let Some(drag) = motion.drag {
         trace.hovered = Some(Port::Output(drag.node, drag.from));
@@ -479,7 +481,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
                 fx::Wire::Normal {
                     selected: n.id == tab.selected,
                     highlighted,
-                    replaced: dragging && tab.link == Some((n.id, i)),
+                    replaced: dragging && tab.graph.link == Some((n.id, i)),
                 }
             };
             let source = &motion.cards[&n.id];
@@ -492,7 +494,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
             );
         }
     }
-    if let Some((from, i)) = tab.link
+    if let Some((from, i)) = tab.graph.link
         && let Some(n) = d.node(from)
         && let Some(p) = pointer
         && dragging
@@ -564,7 +566,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
             let name = format!("Вход ноды #{}", n.id);
             r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, r.enabled(), &name));
             if r.on_hover_text(name).clicked()
-                && let Some((from, i)) = tab.link.take()
+                && let Some((from, i)) = tab.graph.link.take()
             {
                 actions.push(Change::Link(from, i, Some(n.id)));
             }
@@ -577,13 +579,13 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
                 Sense::click_and_drag(),
             );
             if r.clicked() || r.drag_started_by(PointerButton::Primary) {
-                tab.link = Some((n.id, i));
+                tab.graph.link = Some((n.id, i));
                 tab.selected = n.id;
             }
             released |= r.drag_stopped_by(PointerButton::Primary);
             if r.secondary_clicked() {
                 actions.push(Change::Link(n.id, i, None));
-                tab.link = None;
+                tab.graph.link = None;
             }
             let scale = card.row(i).map_or(1., |row| row.amount);
             socket(
@@ -593,7 +595,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
                 p,
                 card.z * scale,
                 n.output_connected(i),
-                tab.link == Some((n.id, i)),
+                tab.graph.link == Some((n.id, i)),
             );
             let description = if n.output_connected(i) {
                 "Нажмите или потяните к входу ноды · ПКМ — разорвать связь"
@@ -620,21 +622,21 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) -> Opti
         }
     }
     if released
-        && let Some((from, i)) = tab.link.take()
+        && let Some((from, i)) = tab.graph.link.take()
         && let Some(target) = trace.drop
     {
         actions.push(Change::Link(from, i, Some(target)));
     }
     if motion.drag.is_some() {
-        tab.link = None;
+        tab.graph.link = None;
     }
     motion.draw_effects(ui, origin, z, now);
     let mut over_hint = false;
-    if let Some((from, i)) = tab.link
+    if let Some((from, i)) = tab.graph.link
         && !is_drag((from, i))
         && let Some(n) = d.node(from)
     {
-        over_hint = hint(ui, rect, n, i, &mut tab.link, &mut actions);
+        over_hint = hint(ui, rect, n, i, &mut tab.graph.link, &mut actions);
     }
     // Nested multiline editors get first use of the wheel.
     if let Some(cursor) = pointer

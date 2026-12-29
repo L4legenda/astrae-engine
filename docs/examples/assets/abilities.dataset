@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "title": "Способности",
+  "fields": [
+    { "key": "name", "label": "Название", "type": "text", "required": true },
+    { "key": "icon", "label": "Иконка", "type": "image" },
+    { "key": "description", "label": "Описание", "type": "multiline" },
+    { "key": "damage", "label": "Урон", "type": "integer" },
+    { "key": "cost", "label": "Расход энергии", "type": "integer" },
+    { "key": "cooldown", "label": "Перезарядка, с", "type": "number" },
+    { "key": "passive", "label": "Пассивная", "type": "bool" }
+  ],
+  "records": [
+    {
+      "id": "dash",
+      "values": {
+        "name": "Грозовой рывок",
+        "icon": "abilities/dash.png",
+        "description": "Герой бросается вперёд и поражает молнией всех противников на пути.",
+        "damage": 32,
+        "cost": 12,
+        "cooldown": 3.5,
+        "passive": false
+      }
+    },
+    {
+      "id": "shield",
+      "values": {
+        "name": "Ледяной щит",
+        "icon": "abilities/shield.png",
+        "description": "Ледяная броня поглощает следующий удар и замедляет нападающего на две секунды.",
+        "damage": 0,
+        "cost": 20,
+        "cooldown": 9.0,
+        "passive": false
+      }
+    },
+    {
+      "id": "sight",
+      "values": {
+        "name": "Острый взгляд",
+        "icon": "abilities/sight.png",
+        "description": "Герой замечает скрытые ловушки в радиусе пяти метров.",
+        "damage": 0,
+        "cost": 0,
+        "cooldown": 0.0,
+        "passive": true
+      }
+    }
+  ]
+}

@@ -34,6 +34,20 @@ fn jobs() -> Jobs {
 }
 
 #[test]
+fn dataset_creation_opens_a_distinct_document_and_refuses_overwrite() {
+    let (_temp, mut work) = context();
+    let cmd = parse(
+        "asset_create",
+        json!({"kind":"dataset","title":"Spells","path":"skills.dataset"}),
+    );
+    let reply = assets::run(&mut work.editor, &cmd).unwrap();
+    assert_eq!(reply.data["kind"], "dataset");
+    assert_eq!(reply.data["name"], "Spells");
+    assert!(assets::run(&mut work.editor, &cmd).is_err());
+    assert_eq!(work.editor.stories.tabs.len(), 1);
+}
+
+#[test]
 fn command_schemas_match_editor_and_reject_ambiguous_or_untyped_input() {
     let mut names = std::collections::BTreeSet::new();
     for item in api::tools() {

@@ -283,14 +283,14 @@ fn node_properties(
                     "Инерция груди, %",
                     &mut actor.body_inertia.chest,
                     defaults.chest,
-                    0..=BodyInertia::MAX_PERCENT,
+                    0..=BodyInertia::MAX_CHEST_PERCENT,
                 );
                 controls::integer(
                     ui,
                     "Инерция таза, %",
                     &mut actor.body_inertia.hips,
                     defaults.hips,
-                    0..=BodyInertia::MAX_PERCENT,
+                    0..=BodyInertia::MAX_HIPS_PERCENT,
                 );
                 if document.is_character_scene() {
                     note(

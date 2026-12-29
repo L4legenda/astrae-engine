@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod asset_paths;
 pub mod authoring;
+pub mod dataset;
 pub mod files;
 pub mod images;
 pub mod lighting;

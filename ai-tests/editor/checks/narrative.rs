@@ -2,8 +2,9 @@
 mod interaction;
 
 use super::project;
+use crate::documents::Content;
 use crate::editor::{CloseRequest, Dialog, Editor};
-use astrae_dialogue::{Content, NodeKind};
+use astrae_dialogue::NodeKind;
 use std::{fs, path::Path};
 
 #[test]
@@ -81,14 +82,21 @@ fn unsaved_character_and_linked_dialogue_are_visible_in_preview_and_protected_on
     let tab = editor.stories.current_mut().unwrap();
     let id = tab.id;
     let path = tab.path.clone();
-    tab.link = Some((0, 0));
+    tab.graph.link = Some((0, 0));
     tab.add(NodeKind::Jump, None);
     let Content::Dialogue(d) = &mut tab.content else {
         panic!()
     };
     d.nodes[1].dialogue = Some(linked_path.to_string_lossy().into_owned());
     editor.preview_story().unwrap();
-    let session = editor.stories.current().unwrap().preview.as_ref().unwrap();
+    let session = editor
+        .stories
+        .current()
+        .unwrap()
+        .graph
+        .preview
+        .as_ref()
+        .unwrap();
     assert_eq!(session.player.plain_text(), "Курс задан.");
     assert_eq!(
         session.current_source(),
@@ -240,7 +248,7 @@ fn graph_opens_fitted_and_wires_are_editable_with_the_pointer() {
         matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("выберите вход ноды"))
     })
     };
-    assert!(editor.stories.current().unwrap().link.is_some());
+    assert!(editor.stories.current().unwrap().graph.link.is_some());
     assert!(!actions_visible(&frame(&mut editor, 980., vec![])));
     frame(
         &mut editor,
@@ -252,12 +260,12 @@ fn graph_opens_fitted_and_wires_are_editable_with_the_pointer() {
             modifiers: Default::default(),
         }],
     );
-    assert!(editor.stories.current().unwrap().link.is_none());
+    assert!(editor.stories.current().unwrap().graph.link.is_none());
     assert_eq!(target(&editor), Some(1));
     click(&mut editor, a, PointerButton::Secondary);
     assert_eq!(target(&editor), None);
     click(&mut editor, a, PointerButton::Primary);
-    assert_eq!(editor.stories.current().unwrap().link, Some((0, 0)));
+    assert_eq!(editor.stories.current().unwrap().graph.link, Some((0, 0)));
     assert!(actions_visible(&frame(&mut editor, 980., vec![])));
     click(&mut editor, b, PointerButton::Primary);
     assert_eq!(target(&editor), Some(1));
@@ -277,13 +285,20 @@ fn graph_opens_fitted_and_wires_are_editable_with_the_pointer() {
     click(&mut editor, a, PointerButton::Primary);
     click(&mut editor, b, PointerButton::Primary);
     assert_eq!(target(&editor), Some(1));
-    assert_eq!(editor.stories.current().unwrap().zoom, 0.25);
+    assert_eq!(editor.stories.current().unwrap().graph.zoom, 0.25);
     assert!(!editor.stories.current().unwrap().dirty());
     editor.preview_story().unwrap();
     // Egui sizes a centered modal on the first frame.
     frame(&mut editor, 980., vec![]);
     let out = frame(&mut editor, 980., vec![]);
-    let preview = editor.stories.current().unwrap().preview.as_ref().unwrap();
+    let preview = editor
+        .stories
+        .current()
+        .unwrap()
+        .graph
+        .preview
+        .as_ref()
+        .unwrap();
     assert!(preview.issue.is_none(), "{:?}", preview.issue);
     let (title, _) = preview.current_source().unwrap();
     for expected in [title, "Начать заново"] {
@@ -334,11 +349,11 @@ fn large_text_editor_protects_a_draft_on_exit_and_applies_one_undo_step() {
     session.draft.text = "Другая реплика".into();
     session.draft.selection = 0..session.draft.text.len();
     session.draft.paint(|f| f.bold = true);
-    tab.text_edit = Some(session);
+    tab.graph.text_edit = Some(session);
     editor.request_exit();
     assert!(!editor.exit && editor.dialog.is_none());
     let tab = editor.stories.current_mut().unwrap();
-    let draft = tab.text_edit.as_mut().unwrap();
+    let draft = tab.graph.text_edit.as_mut().unwrap();
     assert!(draft.confirm && draft.exiting);
     draft.exiting = false;
     draft.confirm = false;
@@ -372,7 +387,7 @@ fn large_text_editor_protects_a_draft_on_exit_and_applies_one_undo_step() {
         }],
     );
     let tab = editor.stories.current_mut().unwrap();
-    assert!(tab.text_edit.is_none());
+    assert!(tab.graph.text_edit.is_none());
     let Content::Dialogue(d) = &tab.content else {
         panic!()
     };
@@ -476,12 +491,23 @@ fn external_project_dialogues_keep_metadata_after_edit_and_preview() {
                 c.description.push_str("Тест");
                 false
             }
+            Content::Dataset(data) => {
+                data.title.push_str("Тест");
+                false
+            }
         };
         if is_dialogue {
             editor
                 .preview_story()
                 .unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
-            let playback = editor.stories.current().unwrap().preview.as_ref().unwrap();
+            let playback = editor
+                .stories
+                .current()
+                .unwrap()
+                .graph
+                .preview
+                .as_ref()
+                .unwrap();
             assert!(playback.player.is_active(), "{:?}", playback.issue);
             crate::checks::ui_frame(&ctx, Default::default(), |ui| {
                 crate::ui::story_canvas(ui, &mut editor)
@@ -506,6 +532,8 @@ fn external_project_dialogues_keep_metadata_after_edit_and_preview() {
                 .load(&path.to_string_lossy().replace('\\', "/"))
                 .unwrap();
             assert!(data.lines.iter().any(|line| line.text.ends_with("[/i]")));
+        } else if let Content::Dataset(data) = file {
+            assert!(data.title.ends_with("Тест"));
         } else {
             let Content::Character(c) = file else {
                 panic!()
@@ -989,13 +1017,14 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     let Content::Dialogue(doc) = &tab.content else {
         panic!()
     };
-    tab.text_edit = Some(Session::new(doc.node(1).unwrap()));
+    tab.graph.text_edit = Some(Session::new(doc.node(1).unwrap()));
     run(&mut editor, &mut renderer, "text", [1280, 800]);
     run(&mut editor, &mut renderer, "text-compact", [493, 254]);
     let session = editor
         .stories
         .current_mut()
         .unwrap()
+        .graph
         .text_edit
         .as_mut()
         .unwrap();
@@ -1019,6 +1048,7 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
         .stories
         .current_mut()
         .unwrap()
+        .graph
         .text_edit
         .as_mut()
         .unwrap()
@@ -1029,6 +1059,7 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
         .stories
         .current_mut()
         .unwrap()
+        .graph
         .text_edit
         .as_mut()
         .unwrap();
@@ -1038,12 +1069,13 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     session.replacement = "Здравствуй".into();
     run(&mut editor, &mut renderer, "search", [760, 900]);
     run(&mut editor, &mut renderer, "search-compact", [493, 254]);
-    editor.stories.current_mut().unwrap().text_edit = None;
+    editor.stories.current_mut().unwrap().graph.text_edit = None;
     editor.preview_story().unwrap();
     editor
         .stories
         .current_mut()
         .unwrap()
+        .graph
         .preview
         .as_mut()
         .unwrap()
@@ -1053,7 +1085,7 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
             &mut vec![],
         );
     run(&mut editor, &mut renderer, "play", [1280, 800]);
-    editor.stories.current_mut().unwrap().preview = None;
+    editor.stories.current_mut().unwrap().graph.preview = None;
     editor.stories.show_variables = true;
     run(&mut editor, &mut renderer, "library", [1280, 815]);
     editor.stories.show_variables = false;
@@ -1251,18 +1283,19 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     let Content::Dialogue(doc) = &tab.content else {
         unreachable!()
     };
-    tab.text_edit = Some(Session::new(doc.node(1).unwrap()));
+    tab.graph.text_edit = Some(Session::new(doc.node(1).unwrap()));
     run(&mut editor, &mut renderer, "composer", [1280, 814]);
     run(&mut editor, &mut renderer, "composer-150", [1470, 924]);
     let tab = editor.stories.current_mut().unwrap();
-    tab.text_edit.as_mut().unwrap().expanded = true;
+    tab.graph.text_edit.as_mut().unwrap().expanded = true;
     run(&mut editor, &mut renderer, "composer-wide", [1280, 814]);
-    editor.stories.current_mut().unwrap().text_edit = None;
+    editor.stories.current_mut().unwrap().graph.text_edit = None;
     editor.preview_story().unwrap();
     let preview = editor
         .stories
         .current_mut()
         .unwrap()
+        .graph
         .preview
         .as_mut()
         .unwrap();
@@ -1309,9 +1342,9 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     // rows visible through the middle of the closing transition.
     editor.create_story(false).unwrap();
     let tab = editor.stories.current_mut().unwrap();
-    tab.zoom = 1.;
-    tab.pan = egui::Vec2::ZERO;
-    tab.fitted_size = None;
+    tab.graph.zoom = 1.;
+    tab.graph.pan = egui::Vec2::ZERO;
+    tab.graph.fitted_size = None;
     let Content::Dialogue(doc) = &mut tab.content else {
         unreachable!()
     };
@@ -1319,7 +1352,7 @@ fn dialogue_canvas_renders_to_gpu_with_unicode_and_rich_text() {
     doc.node_mut(0).unwrap().position = [38., 144.];
     run(&mut editor, &mut renderer, "quiet", [900, 660]);
     let tab = editor.stories.current_mut().unwrap();
-    tab.link = Some((0, 0));
+    tab.graph.link = Some((0, 0));
     tab.add(NodeKind::Line, Some([500., 56.]));
     let Content::Dialogue(doc) = &mut tab.content else {
         unreachable!()

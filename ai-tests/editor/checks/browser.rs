@@ -204,11 +204,14 @@ fn creation_writes_only_inside_the_context_folder_and_preserves_tabs() {
     assert!(pair::read(&dir.join("Куб.glb")).unwrap().is_some());
     editor.create_folder_in(folder, Path::new("Декор")).unwrap();
     assert!(dir.join("Декор").is_dir());
-    for character in [false, true] {
+    use crate::documents::DocumentKind;
+    for kind in [
+        DocumentKind::Dialogue,
+        DocumentKind::Character,
+        DocumentKind::Dataset,
+    ] {
         editor.browser.enter("".into());
-        editor
-            .create_story_in(folder.to_owned(), character)
-            .unwrap();
+        editor.create_story_in(folder.to_owned(), kind).unwrap();
         let tab = editor.stories.current().unwrap();
         assert_eq!(tab.path.parent(), Some(folder));
         assert!(root.join(&tab.path).is_file());

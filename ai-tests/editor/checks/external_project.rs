@@ -5,9 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::documents::Content;
 use crate::project_manifest::{FILE_NAME, Manifest};
 use astrae_assets::authoring::{Document, Node, native, relative_asset};
-use astrae_dialogue::{Content, NodeKind};
+use astrae_dialogue::NodeKind;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]

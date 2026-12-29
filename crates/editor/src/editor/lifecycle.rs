@@ -20,14 +20,14 @@ impl Editor {
 
     pub fn request_exit(&mut self) {
         if let Some(tab) = self.stories.current_mut()
-            && let Some(session) = tab.text_edit.as_mut()
+            && let Some(session) = tab.graph.text_edit.as_mut()
         {
             if session.dirty() {
                 session.exiting = true;
                 session.confirm = true;
                 return;
             }
-            tab.text_edit = None;
+            tab.graph.text_edit = None;
         }
         if matches!(
             self.dialog,

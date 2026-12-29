@@ -208,9 +208,9 @@ impl Music {
         }
         if egui::Popup::is_any_open(ctx)
             || editor.stories.current().is_some_and(|tab| {
-                tab.text_edit.is_some()
+                tab.graph.text_edit.is_some()
                     || tab.popup.is_some()
-                    || tab.preview.is_some()
+                    || tab.graph.preview.is_some()
                     || editor.stories.show_variables
             })
         {

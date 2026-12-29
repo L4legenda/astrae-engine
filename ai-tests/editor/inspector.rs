@@ -858,16 +858,15 @@ fn scene_parameters_scrub_undo_and_survive_save() {
     let ctx = Context::default();
     crate::theme::style(&ctx);
     let frame = |tab: &mut Tab, events| {
-        let mut out = ctx.run_ui(
+        crate::checks::ui_frame(
+            &ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 510.))),
                 events,
                 ..Default::default()
             },
             |ui| edit_properties(ui, tab, "parameters", &[]),
-        );
-        out.textures_delta.clear();
-        out
+        )
     };
     let scrub = |tab: &mut Tab, label: &str| {
         let out = frame(tab, vec![]);
