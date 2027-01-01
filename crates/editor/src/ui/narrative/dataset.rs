@@ -295,9 +295,14 @@ fn empty(ui: &mut Ui, data: &Dataset, change: &mut Option<Edit>) {
 }
 
 pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) {
+    tab.prepare_dataset_preview(assets.root);
     let Content::Dataset(data) = &tab.content else {
         return;
     };
+    // A presentation copy must never be written back into the document, even
+    // on the frame when the user switches from preview to the record editor.
+    let preview = tab.data.preview.take();
+    let display = preview.as_ref().map_or(data, |(_, copy)| copy);
     let mut selected = (tab.selected as usize).min(data.records.len().saturating_sub(1));
     let mut change = None;
     let mut pending = None;
@@ -314,7 +319,7 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) {
     let mut sidebar = group(ui, left.shrink(pad.min(15.)), "index");
     list(
         &mut sidebar,
-        data,
+        display,
         &mut tab.data,
         &mut selected,
         &mut change,
@@ -329,6 +334,11 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) {
         data.records.len(),
         &mut change,
     );
+    let data = if tab.data.mode == Mode::Preview {
+        display
+    } else {
+        data
+    };
     egui::ScrollArea::vertical()
         .id_salt(("body", tab.data.mode as u8, selected))
         .auto_shrink([false, false])
@@ -354,13 +364,14 @@ pub(super) fn show(ui: &mut Ui, tab: &mut StoryTab, assets: &mut Assets) {
                         &mut tab.popup,
                     );
                 });
-                if row != &draft {
+                if row != &draft && tab.data.mode != Mode::Preview {
                     pending = Some(draft);
                 }
             } else {
                 empty(ui, data, &mut change);
             }
         });
+    tab.data.preview = preview;
     if let Some(draft) = pending {
         tab.edit(ui.ctx());
         if let Content::Dataset(data) = &mut tab.content {

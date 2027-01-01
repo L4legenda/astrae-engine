@@ -68,6 +68,7 @@ impl Action {
             }
             Self::Open(path) => {
                 if astrae_assets::files::is_scene_path(&path)
+                    || path == std::path::Path::new(astrae_assets::localization::FILE)
                     || astrae_assets::files::is_image(&path)
                     || astrae_assets::files::is_data_document(&path)
                 {

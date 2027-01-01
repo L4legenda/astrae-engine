@@ -72,6 +72,7 @@ pub(super) fn menu(
                     if (directory
                         || preset
                         || astrae_assets::files::is_data_document(path)
+                        || path == std::path::Path::new(astrae_assets::localization::FILE)
                         || astrae_assets::files::is_scene_path(path)
                         || astrae_assets::files::is_image(path)
                         || astrae_assets::files::is_model(path))

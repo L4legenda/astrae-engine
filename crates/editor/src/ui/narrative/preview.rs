@@ -29,6 +29,38 @@ pub(super) fn show(
     tests: &mut BTreeMap<u64, Value>,
 ) -> Option<Command> {
     let preview = tab.graph.preview.as_mut()?;
+    if let Some(character) = &preview.character {
+        let (_, closed) =
+            widgets::modal(ui, ("character-preview", tab.id), &character.name, |ui| {
+                ui.label(
+                    RichText::new(&preview.locale.current().name)
+                        .color(FOCUS)
+                        .size(13.),
+                );
+                if !character.description.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&character.description).size(16.).color(TEXT),
+                        )
+                        .wrap(),
+                    );
+                }
+                for person in &character.portraits {
+                    ui.horizontal(|ui| {
+                        portrait(ui, assets.images, assets.root, &person.path, 96.);
+                        ui.add(
+                            egui::Label::new(RichText::new(&person.label).size(15.).color(TEXT))
+                                .wrap(),
+                        );
+                    });
+                }
+            });
+        if closed {
+            tab.graph.preview = None;
+        }
+        return None;
+    }
+    let captions = &preview.locale;
     if preview.player.phase() == DialoguePhase::Typing {
         preview.player.apply(DialogueAction::Advance, &mut vec![]);
     }
@@ -96,9 +128,11 @@ pub(super) fn show(
                         ui.spacing_mut().item_spacing.y = 4.;
                         if end {
                             ui.label(
-                                RichText::new("Разговор завершён")
-                                    .font(widgets::strong(15.))
-                                    .color(OK),
+                                RichText::new(
+                                    captions.ui("dialogue.finished", "Разговор завершён"),
+                                )
+                                .font(widgets::strong(15.))
+                                .color(OK),
                             );
                         } else if !line.speaker.is_empty() {
                             ui.label(
@@ -166,7 +200,7 @@ pub(super) fn show(
                         );
                     } else if line.next_id.is_empty() {
                         note(ui, "Подключите выход к следующей ноде");
-                    } else if answer(ui, None, "Продолжить", tight)
+                    } else if answer(ui, None, state.continue_caption(), tight)
                         || ui.memory(|m| m.focused().is_none())
                             && (shortcut(ui, Key::Space) || shortcut(ui, Key::Enter))
                     {
@@ -175,7 +209,7 @@ pub(super) fn show(
                 }
             } else {
                 ui.label(
-                    RichText::new("Разговор завершён")
+                    RichText::new(captions.ui("dialogue.finished", "Разговор завершён"))
                         .font(widgets::strong(16.))
                         .color(OK),
                 );
@@ -227,11 +261,7 @@ pub(super) fn show(
                 test_values(ui, assets.catalog, tests, &mut preview.test_inputs);
             } else if open == 2 {
                 for entry in history {
-                    let speaker = if entry.player {
-                        "Ответ"
-                    } else {
-                        &entry.speaker
-                    };
+                    let speaker = &entry.speaker;
                     if !speaker.is_empty() {
                         ui.label(
                             RichText::new(speaker)

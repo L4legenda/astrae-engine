@@ -636,7 +636,7 @@ impl Editor {
         for request in closes {
             self.continue_close(request);
         }
-        self.poll_build();
+        self.poll_game_build();
     }
 }
 

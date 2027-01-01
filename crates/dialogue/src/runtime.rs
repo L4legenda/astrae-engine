@@ -21,6 +21,8 @@ pub struct DialogueData {
     pub lines: Vec<DialogueLine>,
     #[serde(skip)]
     pub(crate) graph_defaults: Map<String, Value>,
+    #[serde(skip)]
+    pub(crate) locale: astrae_assets::localization::Locale,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -56,6 +58,9 @@ impl Default for DialogueCharacter {
 pub struct DialogueLine {
     pub id: String,
     pub speaker: String,
+    /// Events retain original strings so existing game logic is language-independent.
+    #[serde(skip)]
+    pub(crate) event_speaker: Option<String>,
     pub text: String,
     pub character: String,
     #[serde(skip)]
@@ -80,11 +85,21 @@ pub struct DialogueLine {
 #[serde(default)]
 pub struct DialogueChoice {
     pub text: String,
+    #[serde(skip)]
+    pub(crate) event_text: Option<String>,
     pub next_id: String,
     pub condition: String,
     pub set_variables: Map<String, Value>,
     #[serde(skip)]
     pub(crate) graph_condition: crate::graph::GraphCondition,
+}
+
+impl DialogueChoice {
+    /// For existing game data that links a choice to a record by its original
+    /// label. For new projects prefer an explicit ID over either display value.
+    pub fn source_text(&self) -> &str {
+        self.event_text.as_deref().unwrap_or(&self.text)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -378,19 +393,21 @@ impl DialogueState {
             })
     }
 
-    pub fn continue_caption(&self) -> &'static str {
-        if self.session.as_ref().is_some_and(|session| {
-            let line = session.line();
-            !line.branches.is_empty()
-                || session
-                    .data
-                    .line_index(&line.next_id)
-                    .and_then(|index| session.data.resolve_line(index, &self.variables))
-                    .is_some()
-        }) {
-            "Продолжить"
+    pub fn continue_caption(&self) -> &str {
+        let Some(session) = &self.session else {
+            return "Завершить";
+        };
+        let line = session.line();
+        if !line.branches.is_empty()
+            || session
+                .data
+                .line_index(&line.next_id)
+                .and_then(|index| session.data.resolve_line(index, &self.variables))
+                .is_some()
+        {
+            session.data.locale.ui("dialogue.continue", "Продолжить")
         } else {
-            "Завершить"
+            session.data.locale.ui("dialogue.finish", "Завершить")
         }
     }
 
@@ -483,6 +500,7 @@ impl DialogueState {
             return;
         };
         let choice = session.line().choices[choice_index].clone();
+        let event_text = choice.source_text().to_owned();
         for (name, value) in choice.set_variables {
             if let Value::String(expression) = value {
                 if let Some(value) = evaluate(&expression, &self.variables) {
@@ -495,13 +513,18 @@ impl DialogueState {
         events.push(DialogueEvent::ChoiceSelected {
             id: session.id.clone(),
             line_id: session.line().id.clone(),
-            speaker: session.line().speaker.clone(),
+            speaker: session
+                .line()
+                .event_speaker
+                .as_ref()
+                .unwrap_or(&session.line().speaker)
+                .clone(),
             choice_index,
-            text: choice.text.clone(),
+            text: event_text,
         });
         session.archive();
         session.push_history(DialogueHistoryEntry {
-            speaker: "Вы".into(),
+            speaker: session.data.locale.ui("dialogue.player", "Вы").to_owned(),
             text: plain_text(&choice.text),
             player: true,
         });

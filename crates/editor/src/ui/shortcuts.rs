@@ -1,7 +1,7 @@
 use winit::keyboard::KeyCode;
 
 use crate::{
-    editor::{Dialog, Editor},
+    editor::Editor,
     navigation::SceneInput,
     selection::Target,
     transform,
@@ -203,16 +203,9 @@ pub(super) fn shortcuts(
         editor.tab().delete_selected();
     }
     if clicked(Key::F2)
-        && let Some(tab) = editor.active_scene()
-        && let Some(id) = tab.selected_node()
-        && let Some(node) = tab.document.nodes.iter().find(|node| node.id == id)
+        && let Some(id) = editor.active_scene().and_then(|tab| tab.selected_node())
     {
-        editor.dialog = Some(Dialog::Rename {
-            tab: tab.id,
-            node: id,
-            name: node.name.clone(),
-            focus: true,
-        });
+        editor.request_node_rename(id);
         return;
     }
     if mods.ctrl || mods.command {

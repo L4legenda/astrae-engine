@@ -35,6 +35,249 @@ fn example() -> (tempfile::TempDir, Project, Editor) {
 }
 
 #[test]
+fn translations_follow_moves_preview_drafts_and_never_replace_sources() {
+    use crate::editor::translations::{Filter, Form, Workspace as Translations};
+    use astrae_assets::localization::{FILE, Kind, Locale, Status};
+    use astrae_dialogue::{Content, Dialogue, NodeKind};
+
+    let (_dir, project, mut editor) = example();
+    let original_manifest = fs::read(&project.manifest_path).unwrap();
+    let path = Path::new("opening.dialog");
+    let mut dialogue = Dialogue::new("Начало".into());
+    let id = dialogue.add(NodeKind::Line, 0);
+    dialogue.node_mut(id).unwrap().text = "Привет".into();
+    Content::Dialogue(dialogue)
+        .save(&editor.root, path)
+        .unwrap();
+    editor.refresh().unwrap();
+    let original_bytes = fs::read(editor.root.join(path)).unwrap();
+    let mut ws = Translations::load(&editor, "runtime", false).unwrap();
+    assert!(!editor.root.join(FILE).exists());
+    ws.form = Some(Form::Language {
+        source: false,
+        code: "en".into(),
+        name: "English".into(),
+    });
+    ws.apply_form().unwrap();
+    ws.catalog.default_language = "en".into();
+    ws.form = Some(Form::Interface {
+        edit: false,
+        key: "coins".into(),
+        original: "Монеты · {count}".into(),
+    });
+    ws.apply_form().unwrap();
+    ws.form = Some(Form::Interface {
+        edit: true,
+        key: "coins".into(),
+        original: "Монеты".into(),
+    });
+    assert!(ws.apply_form().is_err());
+    assert_eq!(ws.catalog.ui["coins"], "Монеты · {count}");
+    ws.form = None;
+    ws.set_text(0, "Coins".into());
+    assert!(ws.save(&mut editor).is_err());
+    assert!(!editor.root.join(FILE).exists());
+    ws.set_text(0, "Coins · {count}".into());
+    ws.kind = Some(Kind::Dialogue);
+    ws.query = "пРиВет".into();
+    ws.ensure_visible();
+    let i = ws.selected.unwrap();
+    let key = ws.rows[i].key.clone();
+    ws.set_text(i, "Hello".into());
+    ws.query.clear();
+    ws.filter = Filter::Missing;
+    ws.next();
+    assert_eq!(ws.rows[ws.selected.unwrap()].original, "Начало");
+    ws.set_text(ws.selected.unwrap(), "Opening".into());
+    ws.save(&mut editor).unwrap();
+    assert_eq!(original_manifest, fs::read(&project.manifest_path).unwrap());
+    assert_eq!(original_bytes, fs::read(editor.root.join(path)).unwrap());
+    assert_eq!(
+        Locale::load(&editor.root).ui("coins", ""),
+        "Coins · {count}"
+    );
+    let moved = Path::new("moved.dialog");
+    editor.move_file(path, moved).unwrap();
+    editor.open(moved.into()).unwrap();
+    editor.preview_story().unwrap();
+    let preview = editor
+        .stories
+        .current()
+        .unwrap()
+        .graph
+        .preview
+        .as_ref()
+        .unwrap();
+    assert_eq!(preview.player.plain_text(), "Hello");
+    assert_eq!(preview.current_source().unwrap().0, "Opening");
+    let tab = editor.stories.current_mut().unwrap();
+    let crate::documents::Content::Dialogue(doc) = &mut tab.content else {
+        unreachable!()
+    };
+    doc.node_mut(id).unwrap().text = "Здравствуйте".into();
+    editor.open(FILE.into()).unwrap();
+    let Some(Dialog::Project(project)) = &editor.dialog else {
+        panic!("no translation page")
+    };
+    let ws = project.translations.as_ref().unwrap();
+    assert!(ws.direct);
+    let i = ws.rows.iter().position(|r| r.key == key).unwrap();
+    assert_eq!(ws.rows[i].original, "Здравствуйте");
+    assert_eq!(ws.status(i), Status::Review);
+    assert_eq!(ws.language().unwrap().strings[&key].text, "Hello");
+    assert_eq!(original_bytes, fs::read(editor.root.join(moved)).unwrap());
+}
+
+#[test]
+fn localized_card_and_dataset_previews_leave_the_open_documents_intact() {
+    use crate::{documents::Content, editor::translations::Workspace as Translations};
+    use astrae_assets::{
+        dataset::{Dataset, Record},
+        localization::Language,
+    };
+    use astrae_dialogue::Character;
+
+    let (_dir, _, mut editor) = example();
+    let person = Path::new("host.dcharacter");
+    let table = Path::new("cards.dataset");
+    let character = Content::Character(Character {
+        version: astrae_dialogue::VERSION,
+        name: "Мария".into(),
+        description: "Врач".into(),
+        portraits: vec![],
+    });
+    let mut data = Dataset::new("Карты".into());
+    let mut row = Record {
+        id: "first".into(),
+        ..Default::default()
+    };
+    row.set("name", "Первая".into());
+    data.records.push(row);
+    let source = Content::Dataset(data);
+    character.save(&editor.root, person).unwrap();
+    source.save(&editor.root, table).unwrap();
+    editor.refresh().unwrap();
+    let mut ws = Translations::load(&editor, "runtime", false).unwrap();
+    ws.catalog.add(Language::new("en", "English")).unwrap();
+    ws.catalog.default_language = "en".into();
+    for (original, translated) in [
+        ("Мария", "Maria"),
+        ("Врач", "Doctor"),
+        ("Карты", "Cards"),
+        ("Первая", "First"),
+    ] {
+        let i = ws.rows.iter().position(|r| r.original == original).unwrap();
+        ws.set_text(i, translated.into());
+    }
+    ws.save(&mut editor).unwrap();
+    editor.open(person.into()).unwrap();
+    editor.preview_story().unwrap();
+    let tab = editor.stories.current().unwrap();
+    let card = tab
+        .graph
+        .preview
+        .as_ref()
+        .unwrap()
+        .character
+        .as_ref()
+        .unwrap();
+    assert_eq!(card.name, "Maria");
+    assert_eq!(card.description, "Doctor");
+    assert_eq!(tab.content, character);
+    assert!(!tab.dirty());
+    editor.preview_story().unwrap();
+    editor.open(table.into()).unwrap();
+    editor.open_translation_page(true).unwrap();
+    let Some(Dialog::Project(draft)) = editor.dialog.take() else {
+        panic!("expected translations for the active table")
+    };
+    let ws_for_table = draft.translations.unwrap();
+    assert_eq!(ws_for_table.query, "cards.dataset");
+    assert_eq!(
+        ws_for_table.rows[ws_for_table.selected.unwrap()].original,
+        "Первая"
+    );
+    assert!(
+        ws_for_table
+            .visible()
+            .iter()
+            .all(|&i| ws_for_table.rows[i].path == "cards.dataset")
+    );
+    editor.preview_story().unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    tab.prepare_dataset_preview(&editor.root);
+    let copy = &tab.data.preview.as_ref().unwrap().1;
+    assert_eq!(copy.title, "Cards");
+    assert_eq!(copy.record("first").unwrap().text("name"), Some("First"));
+    ws.catalog.default_language = "ru".into();
+    ws.save(&mut editor).unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    assert!(tab.data.preview.is_none());
+    tab.prepare_dataset_preview(&editor.root);
+    assert_eq!(tab.data.preview.as_ref().unwrap().1.title, "Карты");
+    editor.preview_story().unwrap();
+    let tab = editor.stories.current_mut().unwrap();
+    tab.prepare_dataset_preview(&editor.root);
+    assert!(tab.data.preview.is_none());
+    assert_eq!(tab.content, source);
+    assert!(!tab.dirty());
+    assert_eq!(Content::read(&editor.root, table).unwrap(), source);
+}
+
+#[test]
+fn repeated_strings_and_language_changes_are_explicit_and_reversible() {
+    use crate::editor::translations::{Form, Workspace as Translations};
+    use astrae_assets::localization::{Kind, Source, Status};
+    let (_dir, _, mut editor) = example();
+    let mut ws = Translations::load(&editor, "runtime", false).unwrap();
+    ws.form = Some(Form::Language {
+        source: false,
+        code: "en".into(),
+        name: "English".into(),
+    });
+    ws.apply_form().unwrap();
+    ws.catalog.default_language = "en".into();
+    ws.rows = [
+        "menu.start",
+        "menu.other",
+        "menu.next",
+        "menu.previous",
+        "title",
+    ]
+    .map(|key| Source::interface(key, "Начать"))
+    .to_vec();
+    ws.rows[4].kind = Kind::Dialogue;
+    ws.set_text(0, "Start".into());
+    ws.set_text(1, "Begin".into());
+    ws.rows[3].original = "Раньше".into();
+    ws.set_text(3, "Previously".into());
+    ws.rows[3].original = "Начать".into();
+    assert_eq!(ws.repetitions(0).collect::<Vec<_>>(), vec![2]);
+    ws.fill_repetitions(0);
+    assert_eq!(ws.status(2), Status::Ready);
+    assert_eq!(ws.status(3), Status::Review);
+    assert_eq!(ws.status(4), Status::Missing);
+    assert_eq!(
+        ws.language().unwrap().strings["ui/menu.other"].text,
+        "Begin"
+    );
+    ws.form = Some(Form::EditLanguage {
+        code: "en-GB".into(),
+        name: "British English".into(),
+    });
+    ws.apply_form().unwrap();
+    assert_eq!(ws.catalog.default_language, "en-gb");
+    assert_eq!(ws.language().unwrap().strings["ui/menu.next"].text, "Start");
+    ws.save(&mut editor).unwrap();
+    ws.form = Some(Form::RemoveLanguage);
+    ws.apply_form().unwrap();
+    assert_eq!(ws.catalog.default_language, "ru");
+    assert!(ws.language().is_none());
+    let reopened = Translations::load(&editor, "runtime", false).unwrap();
+    assert_eq!(reopened.language().unwrap().name, "British English");
+}
+
+#[test]
 fn save_reopen_and_move_the_startup_scene_without_saving_the_current_one() {
     let (_dir, project, mut editor) = example();
     let main = project.asset_root.join("main.scene");

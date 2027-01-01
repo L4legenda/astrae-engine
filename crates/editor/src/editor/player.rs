@@ -47,6 +47,7 @@ impl PreviewProcess {
             player.creation_flags(0x08000000); // CREATE_NO_WINDOW for console-based players.
         }
         let child = player
+            .env("ASTRAE_EDITOR_PREVIEW", "1")
             .arg("--asset-root")
             .arg(root)
             .spawn()

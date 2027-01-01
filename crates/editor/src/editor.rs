@@ -16,6 +16,7 @@ mod save;
 mod session;
 pub(crate) mod settings;
 mod tab;
+pub(crate) mod translations;
 
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -127,7 +128,6 @@ pub struct Editor {
     play: Option<PreviewProcess>,
     hair_drafts: Vec<hair::Draft>,
     game_build: Option<game_build::GameBuild>,
-    build: Option<playback::AssetBuild>,
     player: Option<PathBuf>,
     scanner: Arc<Mutex<Scanner>>,
     pub(crate) deletion: BrowserDeletion,
@@ -210,7 +210,6 @@ impl Editor {
             play: None,
             hair_drafts: Vec::new(),
             game_build: None,
-            build: None,
             player,
             scanner: Arc::new(Mutex::new(scanner)),
             deletion: BrowserDeletion::default(),
@@ -226,6 +225,19 @@ impl Editor {
             return None;
         }
         self.tabs.get(self.active)
+    }
+
+    pub(crate) fn request_node_rename(&mut self, id: u64) {
+        if let Some(tab) = self.active_scene()
+            && let Some(node) = tab.document.nodes.iter().find(|node| node.id == id)
+        {
+            self.dialog = Some(Dialog::Rename {
+                tab: tab.id,
+                node: id,
+                name: node.name.clone(),
+                focus: true,
+            });
+        }
     }
 
     pub fn active_scene(&self) -> Option<&Tab> {
@@ -289,6 +301,9 @@ impl Editor {
             crate::mcp::inspect::allow_tab_change(),
             "Используйте tab_open"
         );
+        if path == Path::new(astrae_assets::localization::FILE) {
+            return self.open_translation_page(false);
+        }
         if astrae_assets::images::is_document(&path)
             || (self.images.active.is_some() && project_files::is_image(&path))
         {

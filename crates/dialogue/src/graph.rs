@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::Path;
 
+use crate::localization;
+use astrae_assets::localization::Locale;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -112,6 +114,25 @@ pub fn compile_with(
     extension: &str,
     draft: impl Fn(&str) -> Option<crate::Content>,
 ) -> io::Result<DialogueData> {
+    compile_localized(
+        root,
+        root_path,
+        document,
+        extension,
+        &Locale::load(root),
+        draft,
+    )
+}
+
+/// The player and editor pass the same snapshot to every linked graph.
+pub fn compile_localized(
+    root: &Path,
+    root_path: &str,
+    document: Document,
+    extension: &str,
+    locale: &Locale,
+    draft: impl Fn(&str) -> Option<crate::Content>,
+) -> io::Result<DialogueData> {
     let mut documents = vec![(root_path.to_owned(), document)];
     let mut metadata = Vec::new();
     let mut known = HashSet::from([root_path.to_owned()]);
@@ -216,7 +237,7 @@ pub fn compile_with(
             (path.clone(), line_id(&metadata[index], start, index))
         })
         .collect();
-    let mut people = BTreeMap::<String, Character>::new();
+    let mut people = BTreeMap::<String, (Character, String)>::new();
     let mut characters = Vec::new();
     let mut lines = Vec::new();
     let start_id = starts[root_path].clone();
@@ -242,9 +263,16 @@ pub fn compile_with(
             }
         };
         let mut metadata = extra.lines;
-        for node in doc.nodes {
+        let prefix = localization::prefix(root, &source_path);
+        for mut node in doc.nodes {
             let extra = metadata.remove(&node.id).unwrap_or_default();
             let id = ids[&node.id].clone();
+            let node_key = format!("{prefix}/{}", node.id);
+            let keys = localization::choice_keys(root, &prefix, &node);
+            let translated = locale.text(&format!("{node_key}/text"), &node.text);
+            if translated != node.text {
+                node.set_text(translated.to_owned());
+            }
             let mut line = DialogueLine {
                 id: id.clone(),
                 source: Some((source_path.clone(), node.id)),
@@ -268,10 +296,14 @@ pub fn compile_with(
                     let crate::Content::Character(person) = source else {
                         return Err(invalid("Expected a character"));
                     };
-                    people.insert(speaker.clone(), person);
+                    let name = localization::character_name(root, &path, &person, locale);
+                    people.insert(speaker.clone(), (person, name));
                 }
-                let person = &people[&speaker];
-                line.speaker = person.name.clone();
+                let (person, name) = &people[&speaker];
+                line.speaker = name.clone();
+                if name != &person.name {
+                    line.event_speaker = Some(person.name.clone());
+                }
                 let mut appearance = extra.appearance;
                 appearance.portrait = person
                     .portraits
@@ -280,7 +312,11 @@ pub fn compile_with(
                 if appearance.portrait.is_some() {
                     appearance.character_name = id.clone();
                     if appearance.display_name.is_empty() {
-                        appearance.display_name = person.name.clone();
+                        appearance.display_name = name.clone();
+                    } else {
+                        appearance.display_name = locale
+                            .text(&format!("{node_key}/speaker"), &appearance.display_name)
+                            .to_owned();
                     }
                     line.character = id.clone();
                     characters.push(appearance);
@@ -303,9 +339,11 @@ pub fn compile_with(
                     line.next_id = target(choice.target, choice.dialogue.as_deref())?;
                 }
             } else {
-                for choice in choices {
+                for (choice, key) in choices.zip(keys) {
+                    let text = locale.text(&key, &choice.text).to_owned();
                     line.choices.push(DialogueChoice {
-                        text: choice.text,
+                        event_text: (text != choice.text).then_some(choice.text),
+                        text,
                         next_id: target(choice.target, choice.dialogue.as_deref())?,
                         graph_condition: GraphCondition::bind(choice.condition, &variable_names),
                         set_variables: choice
@@ -325,6 +363,7 @@ pub fn compile_with(
         characters,
         lines,
         graph_defaults,
+        locale: locale.clone(),
     };
     validate_data(&data).map_err(invalid)?;
     Ok(data)

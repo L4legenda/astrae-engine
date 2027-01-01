@@ -18,6 +18,7 @@ pub enum Section {
     Startup,
     Window,
     Viewport,
+    Translations,
 }
 
 pub struct ProjectDialog {
@@ -30,6 +31,7 @@ pub struct ProjectDialog {
     pub section: Section,
     pub error: Option<String>,
     pub scene_filter: String,
+    pub translations: Option<Box<super::translations::Workspace>>,
 }
 
 impl ProjectDialog {
@@ -56,7 +58,17 @@ impl ProjectDialog {
             section: Section::General,
             error: None,
             scene_filter: String::new(),
+            translations: None,
         })
+    }
+
+    pub fn open_translations(&mut self, editor: &Editor, direct: bool) -> Result<()> {
+        let extension = self.original.game.as_deref().unwrap_or("runtime");
+        let workspace = super::translations::Workspace::load(editor, extension, direct)?;
+        self.translations = Some(Box::new(workspace));
+        self.section = Section::Translations;
+        self.error = None;
+        Ok(())
     }
 
     pub fn changed(&self) -> bool {

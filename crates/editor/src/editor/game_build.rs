@@ -1,4 +1,4 @@
-//! Shared build output and progress for packaging and F5.
+//! Explicit game build, including the player used by F5 and F6.
 use super::*;
 use std::process::{Command, Stdio};
 
@@ -64,10 +64,7 @@ fn compile(dir: &Path, percent: &AtomicU8) -> Result<String> {
     run_build(command, dir, destination, percent)
 }
 
-/// Ask Cargo to check the complete dependency graph, including engine crates.
-/// Build only the requested game binary. A failed build must never fall back
-/// to the previously installed player.
-pub(super) fn preview(dir: &Path, player: &Path, id: &str, percent: &AtomicU8) -> Result<()> {
+fn build_player(dir: &Path, player: &Path, id: &str, percent: &AtomicU8) -> Result<()> {
     ensure!(
         astrae_assets::project::valid_game_id(id),
         "Некорректный идентификатор игры"
@@ -77,7 +74,7 @@ pub(super) fn preview(dir: &Path, player: &Path, id: &str, percent: &AtomicU8) -
     let release = profile.ends_with("release");
     ensure!(
         release || profile.ends_with("debug"),
-        "Для сборки F5 нужен плеер в target/release или target/debug"
+        "Для сборки игрового плеера нужен каталог target/release или target/debug"
     );
     let mut command = Command::new("cargo");
     let engine = target.parent().filter(|p| {
@@ -175,9 +172,7 @@ impl Editor {
     }
 
     pub(crate) fn game_progress(&self) -> Option<String> {
-        let Some(build) = self.game_build.as_ref() else {
-            return self.preview_progress();
-        };
+        let build = self.game_build.as_ref()?;
         let seconds = build.started.elapsed().as_secs();
         let percent = build.percent.load(Ordering::Relaxed);
         Some(format!(
@@ -193,10 +188,7 @@ impl Editor {
             anyhow::bail!("Сборка доступна только из редактора");
         }
         ensure!(!self.playing(), "Остановите игру перед сборкой");
-        ensure!(
-            self.build.is_none() && !self.building_game(),
-            "Сборка уже выполняется"
-        );
+        ensure!(!self.building_game(), "Сборка уже выполняется");
         let dir = self
             .manifest_path
             .parent()
@@ -212,12 +204,20 @@ impl Editor {
                 && !self.stories.tabs.iter().any(|tab| tab.dirty()),
             "Сохраните изменённые сцены и диалоги перед сборкой"
         );
+        let game = Manifest::read(&self.manifest_path)?.game;
         let percent = Arc::new(AtomicU8::new(0));
         let progress = percent.clone();
         let task = images::Task::spawn(self.images.wake.as_ref(), move || {
             {
                 let _lock = transfer::Lock::idle(&root)?;
                 astrae_assets::images::cook_assets(&root)?;
+            }
+            let package = dir.join(SCRIPT).is_file();
+            if let Some(id) = game.filter(|_| dir.join("Cargo.toml").is_file()) {
+                build_player(&dir, &crate::launch::default_player()?, &id, &progress)?;
+                if !package {
+                    return Ok("Игровой плеер собран · 100%".into());
+                }
             }
             compile(&dir, &progress)
         });
@@ -257,7 +257,7 @@ fn game_build_parses_real_cargo_counters() {
 
 #[cfg(test)]
 #[test]
-fn f5_rebuilds_changed_sources_and_rejects_a_stale_binary_on_error() {
+fn explicit_build_updates_the_game_player_and_reports_compile_errors() {
     use std::fs;
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
@@ -284,11 +284,11 @@ path = "main.rs"
     let source = dir.join("main.rs");
     for text in ["first", "updated"] {
         fs::write(&source, format!("fn main() {{println!(\"{text}\");}}")).unwrap();
-        preview(dir, &player, "example", &percent).unwrap();
+        build_player(dir, &player, "example", &percent).unwrap();
         let binary = astrae_assets::project::game_player(&player, "example").unwrap();
         let output = Command::new(binary).output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), text);
     }
     fs::write(source, "compile_error!(\"broken game\"); fn main() {}").unwrap();
-    assert!(preview(dir, &player, "example", &percent).is_err());
+    assert!(build_player(dir, &player, "example", &percent).is_err());
 }

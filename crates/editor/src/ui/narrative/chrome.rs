@@ -179,17 +179,23 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
         + 13.
         + gap
         + cmd_width(save_title)
-        + if graph {
+        + if !data {
             cmd_width(play_title) + gap
         } else {
             0.
         };
+    tab.prepare_dataset_preview(&editor.root);
+    let show_translate = row.available_width() >= actions + 40. + if data { 90. } else { 0. };
+    let actions = actions + if show_translate { 30. + gap } else { 0. };
     if let Content::Dataset(doc) = &tab.content {
         let mut title = doc.title.clone();
         let width = (row.available_width() - actions - gap * 2.).clamp(70., 480.);
-        let rect = row.allocate_exact_size(vec2(width, 34.), Sense::hover()).0;
+        let (rect, response) = row.allocate_exact_size(vec2(width, 34.), Sense::hover());
         let id = row.scope_id().with("dataset-title");
-        if widgets::field(&mut row, id, rect, &mut title, "Название набора", 1., false)
+        if let Some((_, preview)) = &tab.data.preview {
+            widgets::clipped_font(&row, rect, &preview.title, widgets::strong(15.), TEXT);
+            response.on_hover_text(&preview.title);
+        } else if widgets::field(&mut row, id, rect, &mut title, "Название набора", 1., false)
             .on_hover_text("Название набора данных")
             .changed()
         {
@@ -200,17 +206,35 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
         }
     }
     row.add_space((row.available_width() - actions).max(0.));
+    let translate = show_translate && {
+        let button = widgets::icon_button(&mut row, Icon::Globe, "Переводы этого документа");
+        crate::mcp::inspect::response(&row, "story.translations", "button", &button);
+        button.clicked()
+    };
     history(&mut row, tab);
     split(&mut row);
-    let play = graph && {
+    let play = !data && {
         let button = widgets::command(
             &mut row,
             Icon::Play,
             play_title,
-            "Предпросмотр диалога · F5",
+            if graph {
+                "Предпросмотр диалога · F5"
+            } else {
+                "Карточка персонажа на языке игры · F5"
+            },
             false,
         );
-        crate::mcp::inspect::response(&row, "graph.play", "button", &button);
+        crate::mcp::inspect::response(
+            &row,
+            if graph {
+                "graph.play"
+            } else {
+                "character.play"
+            },
+            "button",
+            &button,
+        );
         button.clicked()
     };
     let save = widgets::command(&mut row, Icon::Save, save_title, "Сохранить · Ctrl+S", true);
@@ -218,6 +242,10 @@ pub(crate) fn toolbar(ui: &mut Ui, top: f32, editor: &mut Editor) {
     let id = tab.id;
     if variables {
         editor.stories.show_variables = true;
+    }
+    if translate {
+        let result = editor.open_translation_page(true);
+        editor.report(result);
     }
     if save.clicked() {
         let result = editor.save_story(id);

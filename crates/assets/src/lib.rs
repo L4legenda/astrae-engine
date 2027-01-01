@@ -12,6 +12,7 @@ pub mod dataset;
 pub mod files;
 pub mod images;
 pub mod lighting;
+pub mod localization;
 pub mod materials;
 pub mod model;
 pub mod outline;

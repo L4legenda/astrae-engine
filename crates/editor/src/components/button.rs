@@ -219,7 +219,7 @@ impl Widget for Button<'_> {
                 let width = self.text_width(ui, 13.);
                 Vec2::new(width + 18., 29.)
             }),
-            Look::EditorMenu => Vec2::new(242., 34.),
+            Look::EditorMenu => self.size.unwrap_or(Vec2::new(242., 34.)),
             Look::MenuChoice => Vec2::new(160., 27.),
             Look::FlatIcon => self.size.unwrap_or_else(|| Vec2::new(34., 30.)),
             Look::IconOnly => self.size.unwrap_or_else(|| Vec2::new(30., 30.)),

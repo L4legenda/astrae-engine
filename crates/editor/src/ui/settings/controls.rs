@@ -222,11 +222,11 @@ pub(super) fn number<N: egui::emath::Numeric>(
 }
 
 pub(super) fn field_button(
-    ui: &mut Ui,
+    ui: &Ui,
     slot: Rect,
     key: &str,
     label: &str,
-    icon_: Icon,
+    icon_: impl Into<Option<Icon>>,
 ) -> Response {
     let response = ui.interact(slot, ui.scope_id().with(key), Sense::click());
     response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, response.enabled(), label));
@@ -242,7 +242,10 @@ pub(super) fn field_button(
     Surface::new(6.)
         .effect(Effect::Editor { strength: 0.9 })
         .paint(ui, &response);
-    icon::paint(ui, icon_, FOCUS, slot.left_center() + vec2(18., 0.), 16.);
+    let icon = icon_.into();
+    if let Some(icon) = icon {
+        icon::paint(ui, icon, FOCUS, slot.left_center() + vec2(18., 0.), 16.);
+    }
     icon::paint(
         ui,
         Icon::Down,
@@ -250,7 +253,8 @@ pub(super) fn field_button(
         slot.right_center() - vec2(17., 0.),
         15.,
     );
-    let body = Rect::from_min_max(slot.min + vec2(34., 0.), slot.max - vec2(29., 0.));
+    let inset = if icon.is_some() { 34. } else { 10. };
+    let body = Rect::from_min_max(slot.min + vec2(inset, 0.), slot.max - vec2(29., 0.));
     if paint_path(ui, body, label, TEXT) {
         response.on_hover_text(label)
     } else {
@@ -258,16 +262,17 @@ pub(super) fn field_button(
     }
 }
 
-pub(super) fn item(ui: &mut Ui, key: Id, name: &str, selected: bool, idx: usize) -> bool {
+pub(super) fn item(
+    ui: &mut Ui,
+    key: Id,
+    name: &str,
+    selected: bool,
+    inspect_id: impl std::fmt::Display,
+) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
     let resp = ui.interact(r, key, Sense::click());
     resp.widget_info(|| WidgetInfo::selected(Role::Button, resp.enabled(), selected, name));
-    inspect::response(
-        ui,
-        format_args!("modal.settings.scene.{idx}"),
-        "option",
-        &resp,
-    );
+    inspect::response(ui, inspect_id, "option", &resp);
     Surface::new(5.)
         .active(selected)
         .effect(Effect::Editor { strength: 0.8 })

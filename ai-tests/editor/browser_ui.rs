@@ -9,6 +9,9 @@ use crate::{
 use egui::{Context, Event, FullOutput, Key, Modifiers, Pos2, RawInput, Rect, Vec2, pos2, vec2};
 use std::{fs, path::Path, time::Duration};
 
+#[path = "translation_ui.rs"]
+mod translation_ui;
+
 struct Rig {
     ctx: Context,
     drawer: Drawer,
@@ -21,6 +24,36 @@ struct Rig {
     size: Vec2,
     dpi: f32,
     time: f64,
+}
+
+#[test]
+fn outliner_context_menu_renames_the_clicked_row_without_shortcut_labels() {
+    let mut rig = Rig::new();
+    rig.editor.browser.visible = false;
+    rig.editor
+        .tab()
+        .insert("Камера для теста".into(), None, glam::Vec3::ZERO);
+    let target = rig.editor.tab().selected_node().unwrap();
+    rig.editor
+        .tab()
+        .insert("Другой объект".into(), None, glam::Vec3::ZERO);
+    let row = label(&rig.settle(), "Камера для теста").unwrap();
+    rig.click(row, egui::PointerButton::Secondary);
+    let menu = rig.settle();
+    assert!(label(&menu, "Ctrl+D").is_none());
+    assert!(label(&menu, "Delete").is_none());
+    let rename = label(&menu, "Переименовать…").unwrap();
+    rig.click(rename, egui::PointerButton::Primary);
+    let Some(Dialog::Rename { node, name, .. }) = &mut rig.editor.dialog else {
+        panic!("Rename dialog did not open");
+    };
+    assert_eq!(*node, target);
+    assert_eq!(name, "Камера для теста");
+    *name = "Новый ракурс".into();
+    rig.key(rename, Key::Enter, Modifiers::NONE);
+    assert!(label(&rig.settle(), "Новый ракурс").is_some());
+    rig.key(row, Key::Z, Modifiers::CTRL);
+    assert!(label(&rig.settle(), "Камера для теста").is_some());
 }
 
 fn label(output: &FullOutput, name: &str) -> Option<Pos2> {
@@ -136,16 +169,69 @@ impl Rig {
 }
 
 #[test]
-fn pending_play_scene_button_and_f6_use_active_tab() {
+fn translation_exit_prompt_shrinks_after_the_language_form() {
+    use crate::editor::translations::Form;
+
+    for (width, dpi) in [(1120., 1.), (840., 1.5), (340., 2.)] {
+        let mut rig = Rig::new();
+        rig.size = vec2(width, 510.);
+        rig.dpi = dpi;
+        rig.editor.browser.visible = false;
+        rig.editor.open_translation_page(false).unwrap();
+        let Some(Dialog::Project(project)) = &mut rig.editor.dialog else {
+            panic!("Expected translation workspace")
+        };
+        project.translations.as_mut().unwrap().form = Some(Form::Language {
+            source: false,
+            code: "en".into(),
+            name: "English".into(),
+        });
+        let add = label(&rig.settle(), "Добавить").unwrap();
+        rig.click(add, egui::PointerButton::Primary);
+        rig.settle();
+        rig.key(Pos2::ZERO, Key::Escape, Modifiers::NONE);
+        let mut prompt = rig.settle();
+        // The translation workspace underneath has its own Save button.
+        prompt.shapes.reverse();
+        let save = label(&prompt, "Сохранить").unwrap();
+        let cancel = label(&prompt, "Отмена").unwrap();
+        let discard = label(&prompt, "Выйти без сохранения").unwrap();
+        let bounds = rig
+            .ctx
+            .memory(|m| m.area_rect(m.top_modal_layer()?.id))
+            .unwrap();
+        assert!(bounds.height() < 200., "{bounds:?}");
+        assert!(bounds.left() >= 0. && bounds.right() <= width);
+        assert!(
+            [save, cancel, discard]
+                .into_iter()
+                .all(|p| bounds.contains(p))
+        );
+        assert!((save.y - cancel.y).abs() < 1. && cancel.x < save.x);
+        if width >= 480. {
+            assert!((discard.y - cancel.y).abs() < 1. && discard.x < cancel.x);
+        } else {
+            assert!((discard.y - cancel.y).abs() > 32.);
+        }
+        rig.click(cancel, egui::PointerButton::Primary);
+        let Some(Dialog::Project(project)) = &rig.editor.dialog else {
+            panic!("Cancel should keep the workspace open")
+        };
+        let draft = project.translations.as_ref().unwrap();
+        assert!(draft.dirty && draft.form.is_none());
+    }
+}
+
+#[test]
+fn play_scene_button_and_f6_launch_immediately() {
     for (width, shortcut) in [(1120., false), (480., true)] {
         let mut rig = Rig::new();
         rig.scene_toolbar = true;
         rig.size.x = width;
+        let player = rig._project.path().join("missing-preview-player");
+        rig.editor = Editor::new(rig._project.path(), player).unwrap();
         rig.editor.browser.visible = false;
-        rig.editor.images.wake = Some(rig.ctx.clone());
         rig.editor.create();
-        let tab = rig.editor.active_scene().unwrap();
-        let source = (tab.id, tab.draft_revision(), true);
         let bar = rig.settle();
         if shortcut {
             rig.key(Pos2::ZERO, Key::F6, Modifiers::NONE);
@@ -155,11 +241,13 @@ fn pending_play_scene_button_and_f6_use_active_tab() {
             assert!(scene.x > game.x && scene.y == game.y);
             rig.click(scene, egui::PointerButton::Primary);
         }
-        assert_eq!(rig.editor.playing_scene(), Some(source));
-        let running = rig.settle();
-        assert!(label(&running, "Запустить сцену").is_none());
-        rig.key(Pos2::ZERO, Key::F5, Modifiers::NONE);
+        assert!(
+            rig.editor.status.contains("missing-preview-player"),
+            "{}",
+            rig.editor.status
+        );
         assert!(!rig.editor.playing());
+        assert!(!rig.editor.building_game());
     }
 }
 

@@ -114,6 +114,8 @@ pub(super) fn card(
             format!("Сцена · {}", filename(&entry.path)),
             Some(Kind::Scene),
         )
+    } else if entry.path == std::path::Path::new(astrae_assets::localization::FILE) {
+        (Icon::Globe, GREEN, "Переводы игры".to_owned(), None)
     } else if astrae_assets::files::is_dialogue(&entry.path) {
         (Icon::Dialogue, BLUE, "Диалог".to_owned(), None)
     } else if astrae_assets::files::is_dataset(&entry.path) {

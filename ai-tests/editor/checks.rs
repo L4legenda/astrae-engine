@@ -22,6 +22,8 @@ mod preview;
 mod project_settings;
 #[path = "checks/scenes.rs"]
 mod scenes;
+#[path = "checks/translations.rs"]
+mod translations;
 #[path = "checks/viewport.rs"]
 mod viewport;
 

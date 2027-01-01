@@ -91,6 +91,7 @@ pub(super) enum TreeAction {
     OpenModel(PathBuf),
     OpenSource(PathBuf),
     Unpack(u64),
+    Rename(u64),
     Duplicate(u64),
     Delete(u64),
 }
@@ -121,6 +122,7 @@ impl TreeAction {
                 let result = editor.unpack_scene_instance(id);
                 editor.report(result);
             }
+            Self::Rename(id) => editor.request_node_rename(id),
             Self::Duplicate(id) => {
                 if !tab.selection.contains(Target::Node(id)) {
                     tab.selection.replace(Some(Target::Node(id)));
@@ -327,12 +329,18 @@ pub(super) fn node_row(
     }
     if let Some(action) = menu::context(&response)
         .show(|ui| {
-            if menu::item(ui, Icon::Copy, "Дублировать", "Ctrl+D") {
+            let mut item = |icon, label| {
+                ui.add(Button::menu(icon, label, "").size([190., 32.]))
+                    .clicked()
+            };
+            if item(Icon::Pencil, "Переименовать…") {
+                Some(TreeAction::Rename(node.id))
+            } else if item(Icon::Copy, "Дублировать") {
                 Some(TreeAction::Duplicate(node.id))
-            } else if source.is_some() && menu::item(ui, Icon::Layer, "Распаковать экземпляр", "")
+            } else if source.is_some() && item(Icon::Layer, "Распаковать экземпляр")
             {
                 Some(TreeAction::Unpack(node.id))
-            } else if menu::item(ui, Icon::Close, "Удалить из сцены", "Delete") {
+            } else if item(Icon::Close, "Удалить из сцены") {
                 Some(TreeAction::Delete(node.id))
             } else {
                 None

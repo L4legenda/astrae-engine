@@ -1,6 +1,7 @@
 //! One project-wide modal for scene, model and story workspaces.
 mod controls;
 mod pages;
+mod translations;
 
 use egui::{
     Align, Align2, FontId, Id, Key, Layout, Modifiers, Rect, Role, Sense, Stroke, StrokeKind, Ui,
@@ -101,17 +102,23 @@ pub(super) fn toolbar_button(ui: &mut Ui, row: Rect, editor: &mut Editor, story:
     row.with_max_x(r.left() - 10.)
 }
 
-const SECTIONS: [(Section, &str, &str, Icon); 4] = [
+const SECTIONS: [(Section, &str, &str, Icon); 5] = [
     (Section::General, "Общие", "general", Icon::Folder),
     (Section::Startup, "Запуск", "startup", Icon::Play),
     (Section::Window, "Окно игры", "window", Icon::Monitor),
     (Section::Viewport, "3D-вид", "viewport", Icon::Box),
+    (
+        Section::Translations,
+        "Переводы",
+        "translations",
+        Icon::Globe,
+    ),
 ];
 
 fn sections(ui: &mut Ui, r: Rect, draft: &mut ProjectDialog, compact: bool) {
     let inner = r.shrink2(vec2(10., if compact { 6. } else { 16. }));
     let w = if compact {
-        (inner.width() - 12.) / 4.
+        (inner.width() + 4.) / SECTIONS.len() as f32 - 4.
     } else {
         inner.width()
     };
@@ -275,6 +282,18 @@ pub(super) fn show(
     view: &mut View,
     draft: &mut ProjectDialog,
 ) -> bool {
+    if let Some(workspace) = draft.translations.as_mut() {
+        let extension = draft.original.game.as_deref().unwrap_or("runtime");
+        if translations::show(ctx, editor, workspace, extension) {
+            return true;
+        }
+        if workspace.direct {
+            return false;
+        }
+        draft.translations = None;
+        draft.section = Section::General;
+        return true;
+    }
     let space = ctx.content_rect().size() - vec2(24., 24.);
     let size = vec2(space.x.clamp(310., 748.), space.y.clamp(268., 484.));
     let compact = size.x < 622.;
@@ -330,6 +349,13 @@ pub(super) fn show(
             (save, cancel || close)
         });
     let (save, cancel) = modal.inner;
+    if draft.section == Section::Translations {
+        if let Err(e) = draft.open_translations(editor, false) {
+            draft.error = Some(format!("Не удалось открыть переводы. {e:#}"));
+            draft.section = Section::General;
+        }
+        return true;
+    }
     if cancel || modal::key(ctx, &modal, Modifiers::NONE, Key::Escape) {
         return false;
     }

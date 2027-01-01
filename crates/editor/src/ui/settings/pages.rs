@@ -20,6 +20,7 @@ pub(super) fn show(ui: &mut Ui, editor: &Editor, draft: &mut ProjectDialog) {
         Section::Startup => ("Запуск", false),
         Section::Window => ("Окно игры", true),
         Section::Viewport => ("3D-вид", true),
+        Section::Translations => return,
     };
     let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 29.), Sense::hover());
     ui.painter().text(
@@ -48,6 +49,7 @@ pub(super) fn show(ui: &mut Ui, editor: &Editor, draft: &mut ProjectDialog) {
         Section::Startup => startup(ui, editor, draft),
         Section::Window => window(ui, draft, editor.player_override()),
         Section::Viewport => viewport(ui, &mut draft.settings.viewport),
+        Section::Translations => {}
     }
 }
 
@@ -125,7 +127,7 @@ fn startup(ui: &mut Ui, editor: &Editor, draft: &mut ProjectDialog) {
         );
         hint(
             ui,
-            "Перед запуском редактор собирает игру из исходников Cargo. F6 запускает активную сцену в обход меню.",
+            "F5 и F6 запускают готовую игру. После изменения кода нажмите «Собрать игру». F6 открывает активную сцену в обход меню.",
         );
     }
 }
@@ -197,7 +199,7 @@ fn scene_selector(ui: &mut Ui, current: Option<&Path>, draft: &mut ProjectDialog
                             ui.scope_id().with(("scene", i)),
                             &path.to_string_lossy(),
                             draft.startup.as_deref() == Some(path),
-                            i,
+                            format_args!("modal.settings.scene.{i}"),
                         ) {
                             draft.startup = Some(path.to_owned());
                             ui.close();

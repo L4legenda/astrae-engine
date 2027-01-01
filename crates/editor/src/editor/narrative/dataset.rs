@@ -17,12 +17,38 @@ pub(crate) enum Mode {
 
 #[derive(Default)]
 pub(crate) struct State {
+    pub preview: Option<(u64, Dataset)>,
     pub query: String,
     pub mode: Mode,
     pub reveal: bool,
     pub reveal_field: Option<usize>,
     pub picture: Picture,
     pub validation: Option<(u64, Option<String>)>,
+}
+
+impl StoryTab {
+    /// The toolbar and the record view must use the same presentation copy.
+    /// Leaving preview drops it, so reopening also picks up edits made on disk.
+    pub(crate) fn prepare_dataset_preview(&mut self, root: &Path) {
+        let Content::Dataset(data) = &self.content else {
+            return;
+        };
+        if self.data.mode != Mode::Preview {
+            self.data.preview = None;
+        } else if self
+            .data
+            .preview
+            .as_ref()
+            .is_none_or(|(rev, _)| *rev != self.draft_revision)
+        {
+            let locale = astrae_assets::localization::Locale::load(root);
+            let path = astrae_assets::files::portable_asset_path(&self.path).unwrap_or_default();
+            self.data.preview = Some((
+                self.draft_revision,
+                data.clone().localized(root, &path, &locale),
+            ));
+        }
+    }
 }
 
 #[derive(Default)]

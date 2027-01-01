@@ -62,7 +62,7 @@ fn run_format(f: &TextFormat, base: &TextFormat, scale: f32) -> egui::TextFormat
     format
 }
 
-fn formatted(
+pub(super) fn formatted(
     text: &str,
     base: &TextFormat,
     spans: &[text::TextSpan],

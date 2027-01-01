@@ -171,6 +171,77 @@ impl Dataset {
         self.records.iter().find(|r| r.id == id)
     }
 
+    /// Only display strings are translatable. Keys, record IDs, colours and paths
+    /// are consumed by game logic and must stay identical across languages.
+    fn visit_text(
+        &mut self,
+        root: &Path,
+        path: &str,
+        mut visit: impl FnMut(String, String, &mut String),
+    ) {
+        let id = crate::localization::asset_id(root, path);
+        let prefix = format!("data/{id}");
+        visit(
+            format!("{prefix}/title"),
+            "Название таблицы".into(),
+            &mut self.title,
+        );
+        for field in &mut self.fields {
+            let key = &field.key;
+            visit(
+                format!("{prefix}/field/{key}"),
+                format!("Поле · {key}"),
+                &mut field.label,
+            );
+            if !matches!(field.kind, Kind::Text | Kind::Multiline) {
+                continue;
+            }
+            for record in &mut self.records {
+                if let Some(Value::String(value)) = record.values.get_mut(key)
+                    && !value.trim().is_empty()
+                {
+                    visit(
+                        format!("{prefix}/row/{}/{key}", record.id),
+                        format!("{} · {}", record.id, field.label),
+                        value,
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn translation_sources(&self, root: &Path, path: &str) -> Vec<crate::localization::Source> {
+        let mut rows = Vec::new();
+        self.clone().visit_text(root, path, |key, label, value| {
+            rows.push(crate::localization::Source {
+                kind: crate::localization::Kind::Data,
+                key,
+                path: path.into(),
+                label,
+                original: value.clone(),
+            });
+        });
+        rows
+    }
+
+    /// Translate a presentation copy only. Keep the original document for editing and saving.
+    pub fn localized(
+        mut self,
+        root: &Path,
+        path: &str,
+        locale: &crate::localization::Locale,
+    ) -> Self {
+        if !locale.is_source() {
+            self.visit_text(root, path, |key, _, value| {
+                let text = locale.text(&key, value);
+                if text != value {
+                    *value = text.to_owned();
+                }
+            });
+        }
+        self
+    }
+
     pub fn visit_assets_mut(&mut self, mut visit: impl FnMut(&mut String, &mut Option<String>)) {
         for field in self.fields.iter().filter(|f| f.kind.is_asset()) {
             for row in &mut self.records {

@@ -70,96 +70,57 @@ fn preview_editor() -> (tempfile::TempDir, Editor) {
     (project, editor)
 }
 
-fn drain_build(editor: &mut Editor) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while editor.build.is_some() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "asset build timed out"
-        );
-        editor.poll_build();
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-}
-
 #[test]
-fn pending_play_active_scene_bypasses_menu_without_changing_f5() {
-    let (_project, mut editor) = preview_editor();
+fn play_active_scene_bypasses_menu_without_changing_f5() {
+    use playback::LaunchMode;
+    let (project, mut editor) = preview_editor();
     editor.player = None;
     let mut manifest = Manifest::read(&editor.manifest_path).unwrap();
-    manifest.game = Some("demo".into());
+    manifest.game = Some(uuid::Uuid::new_v4().to_string());
     manifest.settings.play_from_menu = true;
     std::fs::write(
         &editor.manifest_path,
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
+    std::fs::write(project.path().join("Cargo.toml"), "invalid manifest").unwrap();
 
-    editor.toggle_active_scene().unwrap();
-    let tab = editor.active_scene().unwrap();
-    assert_eq!(
-        editor.playing_scene(),
-        Some((tab.id, tab.draft_revision(), true))
-    );
-    editor.toggle_play().unwrap();
-    drain_build(&mut editor);
-
-    editor.toggle_play().unwrap();
-    assert!(!editor.playing_scene().unwrap().2);
-    editor.toggle_play().unwrap();
-    drain_build(&mut editor);
+    for (mode, menu) in [
+        (LaunchMode::Project, true),
+        (LaunchMode::ActiveScene, false),
+        (LaunchMode::RemoteScene, false),
+    ] {
+        let (tab, game, from_menu) = editor.launch_target(mode).unwrap();
+        assert_eq!(tab.id, editor.active_scene().unwrap().id);
+        assert_eq!(game, manifest.game);
+        assert_eq!(from_menu, menu);
+    }
+    for result in [editor.toggle_play(), editor.toggle_active_scene()] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("Собрать игру"), "{error}");
+    }
+    assert!(!editor.playing() && !editor.building_game());
 }
 
 #[test]
-fn pending_play_tracks_its_source_and_can_be_cancelled_from_another_tab() {
-    let (_project, mut editor) = preview_editor();
-    let source = (editor.tabs[0].id, editor.tabs[0].draft_revision(), true);
-    editor.toggle_play().unwrap();
-    editor.create();
-    assert_ne!(editor.active_scene().unwrap().id, source.0);
-    assert_eq!(editor.playing_scene(), Some(source));
-    assert!(editor.playing() && editor.preparing_play());
-
-    editor.toggle_play().unwrap();
-    assert!(!editor.playing() && !editor.preparing_play());
-    assert_eq!(editor.playing_scene(), None);
-    drain_build(&mut editor);
-    assert!(
-        !editor.playing() && editor.dialog.is_none(),
-        "{}",
-        editor.status
-    );
-}
-
-#[test]
-fn pending_play_rejects_an_edit_made_while_building() {
-    let (_project, mut editor) = preview_editor();
+fn play_uses_saved_scene_or_draft_without_preparing_assets() {
+    let (project, mut editor) = preview_editor();
     editor.save(0, "saved.scene".into()).unwrap();
-    editor.toggle_play().unwrap();
-    let source = (editor.tabs[0].id, editor.tabs[0].draft_revision(), false);
+    let (tab, _, menu) = editor
+        .launch_target(playback::LaunchMode::ActiveScene)
+        .unwrap();
+    assert!(!menu);
+    assert_eq!(
+        editor.play_scene_path(tab),
+        Some(editor.root.join("saved.scene"))
+    );
     editor.tabs[0].insert("Another box".into(), None, Vec3::Y);
-    assert_eq!(editor.playing_scene(), Some(source));
-    drain_build(&mut editor);
+    assert!(editor.play_scene_path(&editor.tabs[0]).is_none());
+    std::fs::write(editor.root.join("broken.pastrae"), "invalid image").unwrap();
+    let error = editor.toggle_play().unwrap_err();
+    assert!(error.to_string().contains("missing-player"), "{error:#}");
+    assert!(!project.path().join("assets/.astrae-engine/cooked").exists());
     assert!(!editor.playing());
-    assert!(
-        editor.status.contains("Сцена изменилась"),
-        "{}",
-        editor.status
-    );
-}
-
-#[test]
-fn building_assets_alone_does_not_claim_a_playing_tab() {
-    let (_project, mut editor) = preview_editor();
-    editor.build_images().unwrap();
-    assert!(!editor.playing() && !editor.preparing_play());
-    assert!(editor.toggle_play().is_err());
-    drain_build(&mut editor);
-    assert!(
-        !editor.playing() && editor.dialog.is_none(),
-        "{}",
-        editor.status
-    );
 }
 
 #[cfg(unix)]
@@ -181,7 +142,7 @@ fn game_build_runs_project_script_once_and_reports_failures() {
             if editor.game_progress().unwrap().contains("37%") {
                 saw_progress = true;
             }
-            editor.poll_build();
+            editor.poll_game_build();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(editor.game_progress().is_none());

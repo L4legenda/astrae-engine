@@ -11,6 +11,7 @@ use std::{
 pub use text::{TextAlign, TextFormat};
 
 pub mod conditions;
+pub mod localization;
 pub use conditions::{Condition, OTHERWISE};
 
 pub const VERSION: u32 = 1;
@@ -761,13 +762,24 @@ use runtime::DialogueData;
 /// `chapter/intro` or a full asset path ending in `.dialog`.
 pub struct DialogueLibrary {
     extension: String,
+    locale: astrae_assets::localization::Locale,
     root: std::path::PathBuf,
     cache: std::collections::HashMap<String, Arc<DialogueData>>,
 }
 
 impl DialogueLibrary {
     pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
+        let root = root.into();
+        let locale = astrae_assets::localization::Locale::load(&root);
+        Self::localized(root, locale)
+    }
+
+    pub fn localized(
+        root: impl Into<std::path::PathBuf>,
+        locale: astrae_assets::localization::Locale,
+    ) -> Self {
         Self {
+            locale,
             extension: "runtime".into(),
             root: root.into(),
             cache: Default::default(),
@@ -798,11 +810,19 @@ impl DialogueLibrary {
         let bytes = read_bytes(&self.root, Path::new(&resolved))
             .with_context(|| format!("reading dialogue {path}"))?;
         let data = if path.ends_with(".dialog") {
-            graph::load(&self.root, &path, &bytes, &self.extension)
-                .with_context(|| format!("parsing dialogue {path}"))?
+            graph::compile_localized(
+                &self.root,
+                &resolved,
+                serde_json::from_slice(&bytes).with_context(|| format!("reading graph {path}"))?,
+                &self.extension,
+                &self.locale,
+                |_| None,
+            )
+            .with_context(|| format!("parsing dialogue {path}"))?
         } else {
-            let data: DialogueData = serde_json::from_slice(&bytes)
+            let mut data: DialogueData = serde_json::from_slice(&bytes)
                 .with_context(|| format!("parsing dialogue {path}"))?;
+            data.locale = self.locale.clone();
             runtime::validate_data(&data)
                 .map_err(|error| anyhow::anyhow!("{error}"))
                 .with_context(|| format!("validating dialogue {path}"))?;

@@ -158,15 +158,7 @@ def scenes(c, assets):
         c.fails(bad, tab_id=999, **({"action": "start"} if bad == "scene_play" else {}))
     try:
         played = c.call("scene_play", **addr(t), action="start")
-        # F5 prepares assets asynchronously before starting the scene snapshot.
-        deadline = time.monotonic() + 20
-        while not played["playing"] or played.get("preparing"):
-            if played.get("preparing"):
-                assert played["playing"] and played["source"] == "snapshot", played
-                assert played["revision"] == t["revision"] and played["tab_id"] == i, played
-            assert time.monotonic() < deadline, f"F5 asset build timed out: {played}"
-            time.sleep(0.1)
-            played = c.call("scene_play", **addr(t), action="status")
+        assert played["preparing"] is False, played
         assert played["playing"] and played["source"] == "snapshot", played
         assert played["revision"] == t["revision"] and played["tab_id"] == i, played
         time.sleep(0.6)

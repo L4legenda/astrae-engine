@@ -64,6 +64,8 @@ impl From<&astrae_dialogue::Dialogue> for PreviewSource {
 #[derive(Default)]
 pub struct Preview {
     pub player: DialogueState,
+    pub locale: astrae_assets::localization::Locale,
+    pub character: Option<astrae_dialogue::Character>,
     pub issue: Option<String>,
     /// Incomplete numeric input belongs to a single preview run.
     pub test_inputs: BTreeMap<u64, String>,
@@ -535,15 +537,34 @@ impl Editor {
             };
             return Ok(());
         }
-        let tab = self.stories.current().context("Откройте диалог")?;
-        let Content::Dialogue(doc) = &tab.content else {
-            return Ok(());
-        };
+        let tab = self
+            .stories
+            .current()
+            .context("Откройте диалог или персонажа")?;
         if tab.graph.preview.is_some() {
             self.stories.current_mut().unwrap().graph.preview = None;
             return Ok(());
         }
-        let preview = self.compile_preview(tab, doc);
+        let preview = match &tab.content {
+            Content::Dialogue(doc) => self.compile_preview(tab, doc),
+            Content::Character(character) => {
+                let locale = astrae_assets::localization::Locale::load(&self.root);
+                let path = astrae_assets::files::portable_asset_path(&tab.path)
+                    .context("Путь персонажа недоступен")?;
+                let copy = astrae_dialogue::localization::localized_character(
+                    &self.root,
+                    &path,
+                    character.clone(),
+                    &locale,
+                );
+                Ok(Preview {
+                    character: Some(copy),
+                    locale,
+                    ..Default::default()
+                })
+            }
+            Content::Dataset(_) => return Ok(()),
+        };
         let tab = self.stories.current_mut().unwrap();
         tab.popup = None;
         tab.graph.link = None;
@@ -592,11 +613,22 @@ pub(crate) fn compile_graph(
     draft_at: impl Fn(&Path) -> Option<Content>,
 ) -> Result<Preview> {
     let id = path.to_string_lossy().replace('\\', "/");
-    let sources = std::cell::RefCell::new(BTreeMap::from([(id.clone(), PreviewSource::from(doc))]));
+    let locale = astrae_assets::localization::Locale::load(root);
+    let localized = |path: &str, doc: &astrae_dialogue::Dialogue| {
+        let mut source = PreviewSource::from(doc);
+        source.title = astrae_dialogue::localization::title(root, path, doc, &locale);
+        source
+    };
+    let sources = std::cell::RefCell::new(BTreeMap::from([(id.clone(), localized(&id, doc))]));
     let game = Manifest::read(manifest)?.game;
     let extension = game.as_deref().unwrap_or("runtime");
-    let mut data =
-        astrae_dialogue::graph::compile_with(root, &id, doc.clone(), extension, |path| {
+    let mut data = astrae_dialogue::graph::compile_localized(
+        root,
+        &id,
+        doc.clone(),
+        extension,
+        &locale,
+        |path| {
             let draft = draft_at(Path::new(path));
             if !astrae_assets::files::is_dialogue(Path::new(path)) {
                 return draft.and_then(Content::into_narrative);
@@ -610,10 +642,11 @@ pub(crate) fn compile_graph(
             if let Content::Dialogue(d) = &content {
                 sources
                     .borrow_mut()
-                    .insert(path.to_owned(), PreviewSource::from(d));
+                    .insert(path.to_owned(), localized(path, d));
             }
             content.into_narrative()
-        })?;
+        },
+    )?;
     for (key, value) in tests {
         if let Some(v) = catalog.variables.get(key) {
             data.variables
@@ -641,6 +674,8 @@ pub(crate) fn compile_graph(
     });
     Ok(Preview {
         player: preview,
+        locale,
+        character: None,
         sources: sources.into_inner(),
         test_inputs: BTreeMap::new(),
         issue,

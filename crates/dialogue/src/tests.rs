@@ -1,6 +1,218 @@
 use super::*;
 use conditions::{Catalog, Operator, Rule, Value, Variable};
 use runtime::{DialogueAction, DialoguePhase, DialogueState};
+
+#[test]
+fn shared_portrait_assets_have_independent_translated_labels() {
+    use astrae_assets::localization::{Catalog as Translations, Language, Locale};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let person = Character {
+        version: VERSION,
+        name: "Астра".into(),
+        description: String::new(),
+        portraits: ["Первый", "Второй"]
+            .map(|label| Portrait {
+                uid: None,
+                path: "shared.png".into(),
+                label: label.into(),
+            })
+            .to_vec(),
+    };
+    let rows = localization::character_sources(root, "a.dcharacter", &person);
+    assert_ne!(rows[1].key, rows[2].key);
+    let mut catalog = Translations::default();
+    let mut en = Language::new("en", "English");
+    en.set(&rows[1], "First".into());
+    en.set(&rows[2], "Second".into());
+    catalog.add(en).unwrap();
+    catalog.default_language = "en".into();
+    let copy =
+        localization::localized_character(root, "a.dcharacter", person, &Locale::new(catalog));
+    assert_eq!(copy.portraits[0].label, "First");
+    assert_eq!(copy.portraits[1].label, "Second");
+}
+
+#[test]
+fn translation_context_skips_automatic_links_and_identifies_parallel_answers() {
+    use astrae_assets::localization::Kind;
+    let temp = tempfile::tempdir().unwrap();
+    let mut doc = Dialogue::new("Начало".into());
+    let line = doc.add(NodeKind::Line, 0);
+    let jump = doc.add(NodeKind::Jump, line);
+    doc.node_mut(jump).unwrap().text = "Служебный переход".into();
+    doc.node_mut(0).unwrap().text = "Служебный старт".into();
+    let node = doc.node_mut(line).unwrap();
+    node.text = "Можно начать?".into();
+    node.choices = ["Начать", "Да"]
+        .map(|text| Choice {
+            text: text.into(),
+            target: Some(jump),
+            ..Default::default()
+        })
+        .to_vec();
+    doc.extensions.insert(
+        "runtime".into(),
+        serde_json::json!({
+            "lines": {
+                "0": { "appearance": { "display_name": "Служебное имя" } },
+                "1": { "appearance": { "display_name": "Говорящий" } }
+            }
+        }),
+    );
+    let mut groups = vec![];
+    let rows = localization::dialogue_sources_with_context(
+        temp.path(),
+        "intro.dialog",
+        &doc,
+        "game",
+        |node, group| {
+            groups.push(node.id);
+            assert_eq!(group[0].kind, Kind::Dialogue);
+            assert_eq!(group[1].kind, Kind::Character);
+            assert_eq!(group[2].kind, Kind::Answer);
+            assert_eq!(group[3].kind, Kind::Answer);
+            assert_ne!(group[2].key, group[3].key);
+            assert_eq!(
+                group[2].key,
+                format!("dialogue/intro.dialog/{line}/answer/{jump}/1")
+            );
+            assert_eq!(
+                group[3].key,
+                format!("dialogue/intro.dialog/{line}/answer/{jump}/2")
+            );
+        },
+    );
+    assert_eq!(groups, [line]);
+    assert_eq!(
+        rows.iter().map(|s| s.original.as_str()).collect::<Vec<_>>(),
+        ["Начало", "Можно начать?", "Говорящий", "Начать", "Да"]
+    );
+    assert_eq!(
+        rows,
+        localization::dialogue_sources(temp.path(), "intro.dialog", &doc, "game")
+    );
+}
+
+#[test]
+fn localized_graph_keeps_choices_linked_and_events_in_the_source_language() {
+    use astrae_assets::localization::{Catalog as Translations, Language, Locale};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let person = Character {
+        version: VERSION,
+        name: "Астра".into(),
+        description: String::new(),
+        portraits: vec![],
+    };
+    Content::Character(person.clone())
+        .save(root, Path::new("a.dcharacter"))
+        .unwrap();
+    let mut doc = Dialogue::new("Дом".into());
+    let line = doc.add(NodeKind::Line, 0);
+    let next = doc.add_from(NodeKind::Jump, line, Some(0));
+    doc.node_mut(next).unwrap().dialogue = Some("next.dialog".into());
+    let end = doc.add_from(NodeKind::End, line, Some(1));
+    let question = doc.node_mut(line).unwrap();
+    question.speaker = Some("a.dcharacter".to_owned());
+    question.text = "Куда?".into();
+    question.choices = vec![
+        Choice {
+            text: "Дальше".into(),
+            target: Some(next),
+            ..Default::default()
+        },
+        Choice {
+            text: "Назад".into(),
+            target: Some(end),
+            ..Default::default()
+        },
+    ];
+    let mut linked = Dialogue::new("Путь".into());
+    let link_line = linked.add(NodeKind::Line, 0);
+    linked.node_mut(link_line).unwrap().text = "Привет".into();
+    let mut translations = Translations::default();
+    let mut en = Language::new("en", "English");
+    for (key, original, text) in [
+        ("dialogue.player", "Вы", "You"),
+        ("dialogue.finish", "Завершить", "Finish"),
+    ] {
+        let source = astrae_assets::localization::Source::interface(key, original);
+        translations.ui.insert(key.into(), original.into());
+        en.set(&source, text.into());
+    }
+    let mut sources = localization::dialogue_sources(root, "a.dialog", &doc, "runtime");
+    sources.extend(localization::dialogue_sources(
+        root,
+        "next.dialog",
+        &linked,
+        "runtime",
+    ));
+    sources.push(localization::character_source(
+        root,
+        "a.dcharacter",
+        &person,
+    ));
+    for row in sources {
+        let translated = match row.original.as_str() {
+            "Астра" => "Astra",
+            "Куда?" => "Where?",
+            "Дальше" => "Next",
+            "Назад" => "Back",
+            "Привет" => "Hello",
+            _ => continue,
+        };
+        en.set(&row, translated.to_owned());
+    }
+    doc.node_mut(line).unwrap().choices.swap(0, 1);
+    Content::Dialogue(doc.clone())
+        .save(root, Path::new("a.dialog"))
+        .unwrap();
+    Content::Dialogue(linked)
+        .save(root, Path::new("next.dialog"))
+        .unwrap();
+    translations.add(en).unwrap();
+    translations.default_language = "en".into();
+    let rev = Translations::read(root).unwrap().1;
+    translations.save(root, rev).unwrap();
+    let data = DialogueLibrary::new(root).load("a.dialog").unwrap();
+    let preview = graph::compile(root, "a.dialog", doc, "runtime").unwrap();
+    assert!(
+        preview
+            .lines
+            .iter()
+            .any(|l| l.text == "Where?" && l.speaker == "Astra")
+    );
+    let mut state = DialogueState::default();
+    let mut events = vec![];
+    state.apply(
+        DialogueAction::Start {
+            id: "a".into(),
+            data,
+        },
+        &mut events,
+    );
+    assert_eq!(state.plain_text(), "Where?");
+    state.apply(DialogueAction::Advance, &mut events);
+    assert_eq!(state.choices()[0].text, "Back");
+    assert_eq!(state.choices()[1].text, "Next");
+    state.apply(DialogueAction::Choose(1), &mut events);
+    assert_eq!(state.plain_text(), "Hello");
+    assert_eq!(state.continue_caption(), "Finish");
+    assert_eq!(state.history().last().unwrap().speaker, "You");
+    assert!(events.iter().any(|e| matches!(e, runtime::DialogueEvent::ChoiceSelected { speaker, text, .. } if speaker == "Астра" && text == "Дальше")));
+    let mut locale = Locale::load(root);
+    assert!(locale.select("ru"));
+    let original = DialogueLibrary::localized(root, locale)
+        .load("a.dialog")
+        .unwrap();
+    assert!(
+        original
+            .lines
+            .iter()
+            .any(|l| l.text == "Куда?" && l.speaker == "Астра")
+    );
+}
 #[test]
 fn branching_roundtrip_preserves_speakers_portraits_and_cycles() {
     let dir = tempfile::tempdir().unwrap();
