@@ -119,11 +119,11 @@ mod tests {
         });
         let mut renderer = PbrRenderer::new(&gpu, Capture::FORMAT, 4, 4);
         renderer.sync_assets(&gpu, &assets);
-        assert_eq!(renderer.textures[&id].view.texture().mip_level_count(), 1);
+        assert_eq!(renderer.textures[id.0].view.texture().mip_level_count(), 1);
         let capture = Capture::new(&gpu, 1, 1);
         let mut read = |assets: &Assets| {
             renderer.sync_assets(&gpu, assets);
-            let texture = renderer.textures[&id].view.texture();
+            let texture = renderer.textures[id.0].view.texture();
             assert_eq!(texture.mip_level_count(), 3);
             let mut encoder = gpu.encoder();
             capture.copy_from(&mut encoder, texture, 2);

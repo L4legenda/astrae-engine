@@ -30,7 +30,6 @@ impl PbrRenderer {
         let Some([x, y, width, height]) = mirror_rect(assets, frame, size) else {
             return Ok(());
         };
-        self.prepare_surface_pipelines(&gpu.device, frame, true);
         let recreate = self
             .reflection
             .as_ref()
@@ -85,14 +84,13 @@ impl PbrRenderer {
             other.upload(gpu, assets, frame, None)?;
             self.separate_reflection.as_ref().unwrap()
         };
-        let visible: Vec<_> = buffers
-            .bounds
-            .iter()
-            .zip(frame.objects)
-            .map(|(bounds, object)| {
-                !object.mirror && bounds.is_none_or(|b| frustum.intersects_bounds(b.min, b.max))
-            })
-            .collect();
+        self.reflection_queue
+            .prepare(frame, &buffers.bounds, &frustum, &self.materials, true);
+        self.surface_pipelines.resolve(
+            &gpu.device,
+            &mut self.materials,
+            &self.reflection_queue.pending,
+        );
         let reflected = PbrFrame {
             viewport: size.map(|n| n as f32),
             ..*frame
@@ -213,9 +211,8 @@ impl PbrRenderer {
             &mut pass,
             frame,
             buffers,
-            &visible,
-            &self.reflection_pipelines,
-            instances::Phase::All,
+            &self.reflection_queue,
+            queue::Phase::All,
         );
         Ok(())
     }

@@ -507,7 +507,8 @@ fn browser_primitive_submenu_opens_the_selected_shapes_parameters() {
         });
         let menu = rig.settle();
         for choice in Shape::ALL {
-            let item = label(&menu, choice.label()).expect(choice.label());
+            let name = choice.label();
+            let item = label(&menu, name).expect(name);
             assert!(Rect::from_min_size(Pos2::ZERO, rig.size).contains(item));
         }
         rig.click(

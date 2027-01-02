@@ -7,6 +7,7 @@ use astrae_assets::materials::{
     Billboard, Blend, Cull, DepthDraw, DepthTest, DistanceFade, Filter, Map, SurfaceData,
     Transparency, UvTransform,
 };
+use std::collections::HashMap;
 
 // Pack a second UV set into location 2. All sixteen portable vertex attributes
 // are already in use by geometry and instancing.
@@ -263,6 +264,14 @@ pub(super) struct Bindings {
 }
 
 impl Bindings {
+    // Extra maps are baked into a texture array, so pixel edits to them
+    // require a fresh array even when the material itself has not changed.
+    pub(super) fn extra_maps_current(&self, assets: &Assets) -> bool {
+        self.extra
+            .iter()
+            .all(|&(id, version)| assets.texture_version(id) == version)
+    }
+
     pub(super) fn new(assets: &Assets, id: PbrMaterialId, data: &SurfaceData) -> Self {
         let material = assets.pbr_material(id);
         let extra = EXTRA_MAPS
@@ -519,7 +528,45 @@ fn blend_state(blend: Blend) -> wgpu::BlendState {
     }
 }
 
+/// The four combinations of faded alpha and reflected winding are resolved
+/// lazily. Material edits replace Authored, invalidating just its own handles.
+#[derive(Clone, Copy)]
+pub(super) struct Variant {
+    faded: bool,
+    reflected: bool,
+}
+
+impl Variant {
+    pub(super) fn new(opacity: f32, reflected: bool) -> Self {
+        Self {
+            faded: opacity < 1.,
+            reflected,
+        }
+    }
+
+    fn index(self) -> usize {
+        usize::from(self.faded) + 2 * usize::from(self.reflected)
+    }
+
+    fn key(self, mut key: PipelineKey) -> PipelineKey {
+        if self.faded {
+            key = key.faded();
+        }
+        if self.reflected {
+            key = key.reflected();
+        }
+        key
+    }
+}
+
+pub(super) struct Resolved {
+    pub color: wgpu::RenderPipeline,
+    pub depth: Option<wgpu::RenderPipeline>,
+    pub silhouette: Option<wgpu::RenderPipeline>,
+}
+
 pub(super) struct Authored {
+    resolved: [Option<Box<Resolved>>; 4],
     pub key: PipelineKey,
     pub bindings: Bindings,
     pub priority: i8,
@@ -536,16 +583,14 @@ pub(super) struct Authored {
 }
 
 impl Authored {
-    pub(super) fn program_for(&self, key: PipelineKey) -> Option<Arc<str>> {
-        if key.prepass || key.effect {
-            None
-        } else {
-            self.program.clone()
-        }
+    pub(super) fn resolved(&self, variant: Variant) -> Option<&Resolved> {
+        self.resolved[variant.index()].as_deref()
     }
+
     pub(super) fn new(assets: &Assets, id: PbrMaterialId, data: &SurfaceData) -> Self {
         let m = &data.params;
         Self {
+            resolved: Default::default(),
             key: PipelineKey::new(data, assets.pbr_material(id).alpha_mode),
             program: (m.shader.enabled && !m.shader.code.trim().is_empty())
                 .then(|| Arc::from(m.shader.code.as_str())),
@@ -576,116 +621,146 @@ impl Authored {
     }
 }
 
-impl PbrRenderer {
-    pub(super) fn prepare_surface_pipelines(
+pub(super) struct PipelineCache {
+    layout: wgpu::PipelineLayout,
+    pub shader: wgpu::ShaderModule,
+    entries: HashMap<(PipelineKey, Option<Arc<str>>), wgpu::RenderPipeline>,
+}
+
+impl PipelineCache {
+    pub(super) fn new(layout: wgpu::PipelineLayout, shader: wgpu::ShaderModule) -> Self {
+        Self {
+            layout,
+            shader,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub(super) fn retain_programs(&mut self, materials: &[GpuMaterial]) {
+        self.entries.retain(|(_, program), _| {
+            program.as_ref().is_none_or(|code| {
+                materials
+                    .iter()
+                    .any(|m| m.surface.as_ref().and_then(|s| s.program.as_ref()) == Some(code))
+            })
+        });
+    }
+
+    pub(super) fn resolve(
         &mut self,
         device: &wgpu::Device,
-        frame: &PbrFrame<'_>,
-        reflected: bool,
+        materials: &mut [GpuMaterial],
+        requests: &[(PbrMaterialId, Variant)],
     ) {
-        for object in frame.objects {
-            let Some(surface) = self
-                .materials
-                .get(&object.material)
-                .and_then(|m| m.surface.as_ref())
-            else {
+        for &(id, variant) in requests {
+            let Some(surface) = materials.get_mut(id.0).and_then(|m| m.surface.as_mut()) else {
                 continue;
             };
-            let mut key = surface.key;
-            if object.opacity < 1. {
-                key = key.faded();
+            let slot = &mut surface.resolved[variant.index()];
+            if slot.is_some() {
+                continue;
             }
-            if reflected {
-                key = key.reflected();
-            }
-            for key in std::iter::once(key)
-                .chain(surface.prepass.then(|| key.prepass()))
-                .chain(surface.silhouette.map(|xray| key.silhouette(xray)))
-            {
-                let program = surface.program_for(key);
-                self.surface_pipelines
-                    .entry((key, program.clone()))
-                    .or_insert_with(|| {
-                        let cull_mode = match if key.points { Cull::Disabled } else { key.cull } {
-                            Cull::Front => Some(wgpu::Face::Front),
-                            Cull::Back => Some(wgpu::Face::Back),
-                            Cull::Disabled => None,
-                        };
-                        let depth_compare = match key.depth {
-                            DepthTest::Normal => wgpu::CompareFunction::LessEqual,
-                            DepthTest::Disabled => wgpu::CompareFunction::Always,
-                            DepthTest::Inverted => wgpu::CompareFunction::GreaterEqual,
-                        };
-                        let custom = program
-                            .as_deref()
-                            .and_then(|s| program::source(s).ok())
-                            .map(|source| {
-                                device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                                    label: Some("Custom WGSL surface"),
-                                    source: wgpu::ShaderSource::Wgsl(source.into()),
-                                })
-                            });
-                        let shader = custom.as_ref().unwrap_or(&self.motion_shader);
-                        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                            label: Some("Standard 3D material"),
-                            layout: Some(&self.surface_layout),
-                            vertex: wgpu::VertexState {
-                                module: shader,
-                                entry_point: Some(if key.effect {
-                                    "vs_surface_effect"
-                                } else {
-                                    "vs_surface"
-                                }),
-                                compilation_options: Default::default(),
-                                buffers: if key.points {
-                                    &POINT_BUFFERS
-                                } else {
-                                    &MODEL_BUFFERS
-                                },
-                            },
-                            primitive: wgpu::PrimitiveState {
-                                cull_mode,
-                                ..Default::default()
-                            },
-                            depth_stencil: Some(wgpu::DepthStencilState {
-                                format: FORWARD_DEPTH,
-                                depth_write_enabled: Some(key.write),
-                                depth_compare: Some(depth_compare),
-                                stencil: key.stencil.state(),
-                                bias: Default::default(),
-                            }),
-                            multisample: Default::default(),
-                            fragment: Some(wgpu::FragmentState {
-                                module: shader,
-                                entry_point: Some(if key.prepass {
-                                    "fs_surface_depth"
-                                } else if key.effect {
-                                    "fs_surface_effect"
-                                } else {
-                                    "fs_surface"
-                                }),
-                                compilation_options: wgpu::PipelineCompilationOptions {
-                                    constants: &[(
-                                        "fast_shadow_filter",
-                                        f64::from(cfg!(target_os = "macos")),
-                                    )],
-                                    ..Default::default()
-                                },
-                                targets: &[Some(wgpu::ColorTargetState {
-                                    format: HDR_FORMAT,
-                                    blend: key.blend.map(blend_state),
-                                    write_mask: if key.prepass {
-                                        wgpu::ColorWrites::empty()
-                                    } else {
-                                        wgpu::ColorWrites::ALL
-                                    },
-                                })],
-                            }),
-                            multiview_mask: None,
-                            cache: None,
+            let key = variant.key(surface.key);
+            *slot = Some(Box::new(Resolved {
+                color: self.pipeline(device, key, surface.program.clone()),
+                depth: surface
+                    .prepass
+                    .then(|| self.pipeline(device, key.prepass(), None)),
+                silhouette: surface
+                    .silhouette
+                    .map(|xray| self.pipeline(device, key.silhouette(xray), None)),
+            }));
+        }
+    }
+
+    fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        key: PipelineKey,
+        program: Option<Arc<str>>,
+    ) -> wgpu::RenderPipeline {
+        self.entries
+            .entry((key, program.clone()))
+            .or_insert_with(|| {
+                let cull_mode = match if key.points { Cull::Disabled } else { key.cull } {
+                    Cull::Front => Some(wgpu::Face::Front),
+                    Cull::Back => Some(wgpu::Face::Back),
+                    Cull::Disabled => None,
+                };
+                let depth_compare = match key.depth {
+                    DepthTest::Normal => wgpu::CompareFunction::LessEqual,
+                    DepthTest::Disabled => wgpu::CompareFunction::Always,
+                    DepthTest::Inverted => wgpu::CompareFunction::GreaterEqual,
+                };
+                let custom = program
+                    .as_deref()
+                    .and_then(|s| program::source(s).ok())
+                    .map(|source| {
+                        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                            label: Some("Custom WGSL surface"),
+                            source: wgpu::ShaderSource::Wgsl(source.into()),
                         })
                     });
-            }
-        }
+                let shader = custom.as_ref().unwrap_or(&self.shader);
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("Standard 3D material"),
+                    layout: Some(&self.layout),
+                    vertex: wgpu::VertexState {
+                        module: shader,
+                        entry_point: Some(if key.effect {
+                            "vs_surface_effect"
+                        } else {
+                            "vs_surface"
+                        }),
+                        compilation_options: Default::default(),
+                        buffers: if key.points {
+                            &POINT_BUFFERS
+                        } else {
+                            &MODEL_BUFFERS
+                        },
+                    },
+                    primitive: wgpu::PrimitiveState {
+                        cull_mode,
+                        ..Default::default()
+                    },
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: FORWARD_DEPTH,
+                        depth_write_enabled: Some(key.write),
+                        depth_compare: Some(depth_compare),
+                        stencil: key.stencil.state(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: shader,
+                        entry_point: Some(if key.prepass {
+                            "fs_surface_depth"
+                        } else if key.effect {
+                            "fs_surface_effect"
+                        } else {
+                            "fs_surface"
+                        }),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &[(
+                                "fast_shadow_filter",
+                                f64::from(cfg!(target_os = "macos")),
+                            )],
+                            ..Default::default()
+                        },
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: HDR_FORMAT,
+                            blend: key.blend.map(blend_state),
+                            write_mask: if key.prepass {
+                                wgpu::ColorWrites::empty()
+                            } else {
+                                wgpu::ColorWrites::ALL
+                            },
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .clone()
     }
 }

@@ -5,7 +5,7 @@
 //! `astrae_assets::model` and supports PBR materials, textures, multiple
 //! directional, point, spot and rectangular lights, alpha blending and GPU skinning.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use astrae_assets::Assets;
@@ -17,13 +17,16 @@ use wgpu::util::DeviceExt;
 mod depth;
 use depth::{FORWARD_DEPTH, ForwardDepth};
 pub(crate) mod detail;
+mod forward;
 mod frame;
 mod instances;
+mod lights;
 mod mipmap;
 mod motion;
 mod outline;
 mod program;
 pub use program::validate_material_shader;
+mod queue;
 mod reflection;
 mod resources;
 mod setup;
@@ -32,12 +35,14 @@ mod surface;
 
 pub use frame::*;
 use instances::InstanceBuffers;
+use lights::{LightSlot, ShadowLights};
 pub use motion::MotionId;
+use queue::DrawQueue;
 use shadows::{directional_shadow_matrix, point_face_matrix};
 
+use super::frustum::Frustum;
 use super::gpu::Gpu;
 use super::post::{HDR_FORMAT, PostProcessor};
-use super::prepare::Frustum;
 use super::{DEPTH_FORMAT, EnvironmentCube, EnvironmentMaps};
 
 // 128 x 96 bytes fits the portable 16 KiB uniform binding limit.
@@ -123,19 +128,6 @@ impl CameraUniform {
         }
     }
 }
-
-#[repr(C)]
-#[derive(Clone, Copy, PartialEq, Pod, Zeroable)]
-struct LightSlot {
-    position_range: [f32; 4],
-    direction_kind: [f32; 4],
-    color_intensity: [f32; 4],
-    shadow: [f32; 4],
-    half_width: [f32; 4],
-    half_height: [f32; 4],
-}
-
-const _: () = assert!(size_of::<[LightSlot; MAX_LIGHTS]>() <= 16 * 1024);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -228,7 +220,7 @@ struct GpuTexture {
 
 struct GpuMaterial {
     buffer: wgpu::Buffer,
-    surface: Option<surface::Authored>,
+    surface: Option<Box<surface::Authored>>,
     bind_group: wgpu::BindGroup,
     alpha_mode: AlphaMode,
     double_sided: bool,
@@ -244,6 +236,7 @@ impl GpuMaterial {
 }
 
 struct GpuMesh {
+    version: u64,
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
@@ -347,8 +340,7 @@ struct ReflectionTarget {
 #[derive(PartialEq)]
 struct ShadowKey {
     revision: u64,
-    point: Vec<(usize, Light)>,
-    directional: Option<(usize, Light)>,
+    lights: ShadowLights,
 }
 
 fn shadow_maps_dirty(previous: Option<&ShadowKey>, next: Option<&ShadowKey>) -> bool {
@@ -456,8 +448,7 @@ struct AuthoredEnvironment {
 }
 
 pub struct PbrRenderer {
-    surface_layout: wgpu::PipelineLayout,
-    surface_pipelines: HashMap<(surface::PipelineKey, Option<Arc<str>>), wgpu::RenderPipeline>,
+    surface_pipelines: surface::PipelineCache,
     fallback_array: wgpu::TextureView,
     pipelines: Pipelines,
     opaque_depth: Option<[wgpu::RenderPipeline; 2]>,
@@ -496,6 +487,8 @@ pub struct PbrRenderer {
     camera_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
     geometry: InstanceBuffers,
+    main_queue: DrawQueue,
+    reflection_queue: DrawQueue,
     reflection_fallback: wgpu::TextureView,
     reflection_sampler: wgpu::Sampler,
     reflection: Option<ReflectionTarget>,
@@ -509,13 +502,11 @@ pub struct PbrRenderer {
     post: PostProcessor,
     detail: Option<detail::DetailPass>,
     motion: Option<motion::MotionPass>,
-    motion_shader: wgpu::ShaderModule,
     depth: ForwardDepth,
     size: [u32; 2],
-    meshes: HashMap<ModelMeshId, GpuMesh>,
-    mesh_versions: HashMap<ModelMeshId, u64>,
-    materials: HashMap<PbrMaterialId, GpuMaterial>,
-    textures: HashMap<TextureId, GpuTexture>,
+    meshes: Vec<GpuMesh>,
+    materials: Vec<GpuMaterial>,
+    textures: Vec<GpuTexture>,
     mipmaps: mipmap::Mipmaps,
     fallback_white_srgb: GpuTexture,
     fallback_white_linear: GpuTexture,
@@ -687,93 +678,6 @@ impl PbrRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn forward_pass(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        frame: &PbrFrame<'_>,
-        visible: &[bool],
-        frame_group: &wgpu::BindGroup,
-        color: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        lit: bool,
-        opaque_copy: Option<&wgpu::TextureView>,
-    ) {
-        let first = if opaque_copy.is_some() {
-            instances::Phase::Opaque
-        } else {
-            instances::Phase::All
-        };
-        for phase in
-            std::iter::once(first).chain(opaque_copy.map(|_| instances::Phase::Transparent))
-        {
-            let resume = phase == instances::Phase::Transparent;
-            if resume && let Some(copy) = opaque_copy {
-                encoder.copy_texture_to_texture(
-                    color.texture().as_image_copy(),
-                    copy.texture().as_image_copy(),
-                    copy.texture().size(),
-                );
-            }
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("PBR forward pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: color,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: if resume {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(frame.clear)
-                        },
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: if resume {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(1.0)
-                        },
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: Some(wgpu::Operations {
-                        load: if resume {
-                            wgpu::LoadOp::Load
-                        } else {
-                            wgpu::LoadOp::Clear(0)
-                        },
-                        store: if phase == instances::Phase::Opaque {
-                            wgpu::StoreOp::Store
-                        } else {
-                            wgpu::StoreOp::Discard
-                        },
-                    }),
-                }),
-                timestamp_writes: None,
-                ..Default::default()
-            });
-            pass.set_viewport(0.0, 0.0, frame.viewport[0], frame.viewport[1], 0.0, 1.0);
-            pass.set_vertex_buffer(1, self.geometry.instances.slice(..));
-            pass.set_bind_group(0, frame_group, &[]);
-            if frame.post.skybox && lit && !resume {
-                pass.set_pipeline(&self.skybox_pipeline);
-                pass.draw(0..3, 0..1);
-            }
-            self.draw_objects(
-                &mut pass,
-                frame,
-                &self.geometry,
-                visible,
-                &self.pipelines,
-                phase,
-            );
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn render_scene_into(
         &mut self,
         gpu: &Gpu,
@@ -786,7 +690,6 @@ impl PbrRenderer {
         reflected: Option<&PbrFrame<'_>>,
     ) -> Result<()> {
         self.sync_assets(gpu, assets);
-        self.prepare_surface_pipelines(&gpu.device, frame, false);
         let render_size = [
             frame.viewport[0].round().max(1.0) as u32,
             frame.viewport[1].round().max(1.0) as u32,
@@ -813,26 +716,18 @@ impl PbrRenderer {
             self.static_instances = instance_key;
         }
         let frustum = Frustum::new(frame.view_projection);
-        let visible: Vec<_> = self
-            .geometry
-            .bounds
-            .iter()
-            .map(|bounds| bounds.is_none_or(|b| frustum.intersects_bounds(b.min, b.max)))
-            .collect();
+        self.main_queue.prepare(
+            frame,
+            &self.geometry.bounds,
+            &frustum,
+            &self.materials,
+            false,
+        );
+        self.surface_pipelines
+            .resolve(&gpu.device, &mut self.materials, &self.main_queue.pending);
         let contact_shadows = frame.active_contacts(lit);
-        let mut proximity = false;
-        let mut refract = false;
-        for (obj, &visible) in frame.objects.iter().zip(&visible) {
-            if visible
-                && let Some(surface) = self
-                    .materials
-                    .get(&obj.material)
-                    .and_then(|m| m.surface.as_ref())
-            {
-                proximity |= surface.proximity;
-                refract |= surface.refraction;
-            }
-        }
+        let proximity = self.main_queue.proximity;
+        let refract = self.main_queue.refraction;
         if refract && self.opaque_color.is_none() {
             self.opaque_color = Some(
                 gpu.device
@@ -879,86 +774,7 @@ impl PbrRenderer {
         }
         gpu.queue
             .write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&camera));
-        let mut shadow_lights: Vec<(usize, Light)> = Vec::new();
-        for (index, light) in frame.lights.iter().take(MAX_LIGHTS).enumerate() {
-            if matches!(light.kind, LightKind::Point | LightKind::Spot { .. })
-                && light.shadows
-                && light.range > 0.0
-                && shadow_lights.len() < MAX_SHADOW_LIGHTS
-            {
-                shadow_lights.push((index, *light));
-            }
-        }
-        let directional_shadow_light =
-            frame
-                .lights
-                .iter()
-                .take(MAX_LIGHTS)
-                .enumerate()
-                .find_map(|(index, light)| {
-                    (light.kind == LightKind::Directional && light.shadows)
-                        .then_some((index, *light))
-                });
-        let mut shadow_bases = [-1.0f32; MAX_LIGHTS];
-        for (shadow_index, (light_index, _)) in shadow_lights.iter().enumerate() {
-            shadow_bases[*light_index] = (shadow_index * SHADOW_FACES) as f32;
-        }
-        if let Some((light_index, _)) = directional_shadow_light {
-            shadow_bases[light_index] = -2.0;
-        }
-        // Dense prefix and a sentinel let small rooms stop after the last
-        // active light. Never scan/upload a full block for a single lamp.
-        let count = frame.lights.len().min(MAX_LIGHTS);
-        let slots = (count + 1).min(MAX_LIGHTS);
-        let mut changed = self.last_lights.len() != slots;
-        self.last_lights.resize(slots, LightSlot::zeroed());
-        if count < MAX_LIGHTS && self.last_lights[count].direction_kind[3] != -1.0 {
-            self.last_lights[count].direction_kind[3] = -1.0;
-            changed = true;
-        }
-        for (index, light) in frame.lights.iter().take(count).enumerate() {
-            let mut shadow = [
-                shadow_bases[index],
-                0.,
-                0.,
-                f32::from(light.contact_shadows),
-            ];
-            let mut axes = [[0.; 4]; 2];
-            let kind = match light.kind {
-                LightKind::Directional => 0.,
-                LightKind::Point => 1.,
-                LightKind::Spot {
-                    inner_cos,
-                    outer_cos,
-                } => {
-                    shadow[1] = inner_cos;
-                    shadow[2] = outer_cos;
-                    2.
-                }
-                LightKind::Rect {
-                    half_width,
-                    half_height,
-                } => {
-                    axes = [
-                        half_width.extend(0.).to_array(),
-                        half_height.extend(0.).to_array(),
-                    ];
-                    3.
-                }
-            };
-            let slot = LightSlot {
-                position_range: light.position.extend(light.range).to_array(),
-                direction_kind: light.direction.extend(kind).to_array(),
-                color_intensity: [light.color.x, light.color.y, light.color.z, light.intensity],
-                shadow,
-                half_width: axes[0],
-                half_height: axes[1],
-            };
-            if self.last_lights[index] != slot {
-                changed = true;
-                self.last_lights[index] = slot;
-            }
-        }
+        let (shadow_lights, changed) = lights::prepare(frame.lights, &mut self.last_lights);
         if changed {
             gpu.queue.write_buffer(
                 &self.lights_buffer,
@@ -969,26 +785,18 @@ impl PbrRenderer {
         // Camera motion affects the forward pass, not the world-space shadow maps.
         let shadow_key = geometry
             .as_ref()
-            .filter(|_| {
-                !frame.objects.iter().any(|o| {
-                    self.materials
-                        .get(&o.material)
-                        .and_then(|m| m.surface.as_ref())
-                        .is_some_and(|s| s.camera_dependent && s.casts_shadows)
-                })
-            })
+            .filter(|_| !self.main_queue.camera_dependent_shadows)
             .map(|geometry| ShadowKey {
                 revision: geometry.revision,
-                point: shadow_lights.clone(),
-                directional: directional_shadow_light,
+                lights: shadow_lights,
             });
         if lit && shadow_maps_dirty(self.cached_shadows.as_ref(), shadow_key.as_ref()) {
-            if !shadow_lights.is_empty() || directional_shadow_light.is_some() {
+            if !shadow_lights.is_empty() {
                 self.prepare_shadow_casters(frame.objects, geometry.is_some());
             }
-            for (index, (_, light)) in shadow_lights.iter().enumerate() {
+            for (index, &(position, range)) in shadow_lights.point.iter().flatten().enumerate() {
                 for face in 0..SHADOW_FACES {
-                    let matrix = point_face_matrix(light.position, light.range, face);
+                    let matrix = point_face_matrix(position, range, face);
                     self.render_shadow_layer(
                         gpu,
                         encoder,
@@ -998,8 +806,8 @@ impl PbrRenderer {
                     );
                 }
             }
-            if let Some((_, light)) = directional_shadow_light {
-                let matrix = directional_shadow_matrix(&light, frame.objects, &self.meshes);
+            if let Some(direction) = shadow_lights.directional {
+                let matrix = directional_shadow_matrix(direction, frame.objects, &self.meshes);
                 self.render_shadow_layer(
                     gpu,
                     encoder,
@@ -1036,7 +844,7 @@ impl PbrRenderer {
             self.render_contact_prepass(
                 encoder,
                 frame,
-                &visible,
+                &self.main_queue.visible,
                 self.contact_depth
                     .as_ref()
                     .expect("contact depth is allocated"),
@@ -1046,7 +854,7 @@ impl PbrRenderer {
         self.forward_pass(
             encoder,
             frame,
-            &visible,
+            &self.main_queue,
             frame_group,
             self.post.scene_view(),
             &self.depth.target,
@@ -1058,7 +866,7 @@ impl PbrRenderer {
             encoder,
             assets,
             frame,
-            &visible,
+            &self.main_queue.visible,
             frame_group,
             &self.geometry.instances,
             &self.meshes,
@@ -1071,7 +879,7 @@ impl PbrRenderer {
             let motion = self.motion.get_or_insert_with(|| {
                 motion::MotionPass::new(
                     &gpu.device,
-                    &self.motion_shader,
+                    &self.surface_pipelines.shader,
                     &self.frame_layout,
                     &self.material_layout,
                 )
@@ -1085,7 +893,7 @@ impl PbrRenderer {
                 frame_group,
                 &self.geometry.instances,
                 frame.objects,
-                &visible,
+                &self.main_queue.motion,
                 &self.materials,
                 &self.meshes,
             ))

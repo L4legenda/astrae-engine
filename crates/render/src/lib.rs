@@ -1,5 +1,6 @@
 mod buffers;
 mod environment;
+mod frustum;
 mod gpu;
 pub mod hdri;
 mod measurement;

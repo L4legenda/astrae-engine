@@ -71,7 +71,7 @@ pub(super) struct DetailPass {
     color: wgpu::TextureView,
     depth: ForwardDepth,
     contact: Option<(wgpu::TextureView, wgpu::BindGroup)>,
-    visible: Vec<bool>,
+    queue: DrawQueue,
     scale: u32,
 }
 
@@ -113,7 +113,7 @@ impl DetailPass {
             color,
             depth,
             contact: None,
-            visible: Vec::new(),
+            queue: DrawQueue::default(),
             scale: 1,
         }
     }
@@ -194,10 +194,15 @@ impl PbrRenderer {
             .unwrap_or_else(|| DetailPass::new(&gpu.device, &self.outline, size));
         detail.scale = region.scale;
         detail.ensure_size(&gpu.device, size);
-        detail.visible.clear();
-        detail
-            .visible
-            .extend(self.geometry.bounds.iter().map(intersects));
+        detail.queue.prepare(
+            &local,
+            &self.geometry.bounds,
+            &frustum,
+            &self.materials,
+            false,
+        );
+        self.surface_pipelines
+            .resolve(&gpu.device, &mut self.materials, &detail.queue.pending);
         let contacts = local.active_contacts(true);
         let mut camera =
             CameraUniform::forward(&local, true, self.authored_environment.is_some(), contacts);
@@ -229,7 +234,7 @@ impl PbrRenderer {
                 detail.group = None;
             }
             let (depth, group) = detail.contact.as_ref().unwrap();
-            self.render_contact_prepass(encoder, &local, &detail.visible, depth, group);
+            self.render_contact_prepass(encoder, &local, &detail.queue.visible, depth, group);
         }
         let group = detail.group.get_or_insert_with(|| {
             let depth = detail
@@ -241,7 +246,7 @@ impl PbrRenderer {
         self.forward_pass(
             encoder,
             &local,
-            &detail.visible,
+            &detail.queue,
             group,
             &detail.color,
             &detail.depth.target,
@@ -253,7 +258,7 @@ impl PbrRenderer {
             encoder,
             assets,
             &local,
-            &detail.visible,
+            &detail.queue.visible,
             group,
             &self.geometry.instances,
             &self.meshes,

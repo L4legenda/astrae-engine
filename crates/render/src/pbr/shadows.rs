@@ -14,7 +14,7 @@ impl PbrRenderer {
             if !object.casts_shadows || object.mirror || object.outline_only || object.billboards {
                 continue;
             }
-            let Some(material) = self.materials.get(&object.material) else {
+            let Some(material) = self.materials.get(object.material.0) else {
                 continue;
             };
             let authored = material.surface.as_ref();
@@ -26,7 +26,7 @@ impl PbrRenderer {
             {
                 continue;
             }
-            let Some(&version) = self.mesh_versions.get(&object.mesh) else {
+            let Some(version) = self.meshes.get(object.mesh.0).map(|mesh| mesh.version) else {
                 continue;
             };
             let animated = static_geometry_changed
@@ -192,7 +192,7 @@ impl PbrRenderer {
         {
             if variant != (cut, material) {
                 points = material.is_some_and(|id| {
-                    self.materials[&id]
+                    self.materials[id.0]
                         .surface
                         .as_ref()
                         .is_some_and(|s| s.key.points)
@@ -200,7 +200,7 @@ impl PbrRenderer {
                 if let Some(id) = material {
                     pass.set_pipeline(&self.surface_shadow[usize::from(points)]);
                     pass.set_bind_group(0, &self.contact_prepass_group, &[]);
-                    pass.set_bind_group(1, &self.materials[&id].bind_group, &[]);
+                    pass.set_bind_group(1, &self.materials[id.0].bind_group, &[]);
                 } else {
                     pass.set_pipeline(if cut {
                         &self.reveal_shadow_pipeline
@@ -212,7 +212,7 @@ impl PbrRenderer {
                 pass.set_bind_group(2, &self.shadow_groups[layer], &[]);
                 variant = (cut, material);
             }
-            let mesh = &self.meshes[&mesh_id];
+            let mesh = &self.meshes[mesh_id.0];
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             if points {
@@ -275,7 +275,7 @@ impl PbrRenderer {
             .iter()
             .enumerate()
             .filter_map(|(index, object)| {
-                let material = self.materials.get(&object.material)?;
+                let material = self.materials.get(object.material.0)?;
                 let casts_depth = matches!(
                     material.alpha_mode_at(object.opacity),
                     AlphaMode::Opaque | AlphaMode::Mask
@@ -292,10 +292,10 @@ impl PbrRenderer {
         let mut last_material = None;
         let mut last_variant = None;
         while let Some(((mesh_id, material_id), instances)) = next_instance_run(&mut draws, true) {
-            let Some(mesh) = self.meshes.get(&mesh_id) else {
+            let Some(mesh) = self.meshes.get(mesh_id.0) else {
                 continue;
             };
-            let material = &self.materials[&material_id];
+            let material = &self.materials[material_id.0];
             let variant = material.surface.as_ref().map_or_else(
                 || usize::from(material.double_sided),
                 |s| 2 + s.depth_variant,
@@ -327,9 +327,9 @@ impl PbrRenderer {
 }
 
 pub(super) fn directional_shadow_matrix(
-    light: &Light,
+    direction: Vec3,
     objects: &[PbrObject<'_>],
-    meshes: &HashMap<ModelMeshId, GpuMesh>,
+    meshes: &[GpuMesh],
 ) -> Mat4 {
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -343,7 +343,7 @@ pub(super) fn directional_shadow_matrix(
             .max(object.transform.y_axis.truncate().length())
             .max(object.transform.z_axis.truncate().length());
         let radius = meshes
-            .get(&object.mesh)
+            .get(object.mesh.0)
             .map(|mesh| mesh.radius)
             .unwrap_or(0.0)
             * scale;
@@ -357,7 +357,7 @@ pub(super) fn directional_shadow_matrix(
     }
     let center = (min + max) * 0.5;
     let radius = ((max - min).length() * 0.5).max(4.0) + 1.0;
-    let mut direction = light.direction.normalize_or_zero();
+    let mut direction = direction.normalize_or_zero();
     if direction.length_squared() < 0.5 {
         direction = Vec3::NEG_Y;
     }

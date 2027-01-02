@@ -86,6 +86,7 @@ pub(super) struct Music {
     pub height: Option<f32>,
     library: Option<Library>,
     songs: Vec<Song>,
+    rows: catalog::Rows,
     selected: Option<usize>,
     player: Player,
     query: String,
@@ -438,6 +439,7 @@ impl Music {
                 !self.songs.iter().any(|old| old.file == s.file) && s.score.is_some()
             });
         self.songs = songs;
+        self.rows.invalidate();
         let current = previous.and_then(|(file, modified)| {
             self.songs
                 .iter()

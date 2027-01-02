@@ -226,7 +226,7 @@ impl OutlinePass {
         visible: &[bool],
         frame_group: &wgpu::BindGroup,
         instances: &wgpu::Buffer,
-        meshes: &HashMap<ModelMeshId, GpuMesh>,
+        meshes: &[GpuMesh],
         color: &wgpu::TextureView,
         depth: &wgpu::TextureView,
         size: [u32; 2],
@@ -330,7 +330,7 @@ impl OutlinePass {
         pass.set_bind_group(1, &self.crop, &[]);
         pass.set_vertex_buffer(1, instances.slice(..));
         for (index, object) in selected {
-            let Some(mesh) = meshes.get(&object.mesh) else {
+            let Some(mesh) = meshes.get(object.mesh.0) else {
                 continue;
             };
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));

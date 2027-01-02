@@ -1,5 +1,6 @@
+use super::frustum::Frustum;
 use astrae_assets::{MaterialId, MeshId};
-use glam::{Mat4, Vec3, Vec4};
+use glam::{Mat4, Vec3};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RenderOptions {
@@ -48,6 +49,10 @@ impl RenderObject {
         self
     }
 
+    fn visible_in(&self, frustum: &Frustum) -> bool {
+        frustum.contains_sphere(self.model.w_axis.truncate(), self.radius)
+    }
+
     pub(crate) fn key(&self) -> DrawKey {
         self.key
     }
@@ -65,7 +70,7 @@ impl Frame {
         let frustum = Frustum::new(self.view_projection);
         self.objects
             .iter()
-            .filter(|object| frustum.contains(object))
+            .filter(|object| object.visible_in(&frustum))
             .count()
     }
 }
@@ -74,33 +79,6 @@ impl Frame {
 pub struct FrameStats {
     pub submitted: usize,
     pub draws: usize,
-}
-
-pub(crate) struct Frustum([Vec4; 6]);
-
-impl Frustum {
-    pub(crate) fn new(matrix: Mat4) -> Self {
-        let [x, y, z, w] = matrix.transpose().to_cols_array_2d().map(Vec4::from_array);
-        // WebGPU clip depth runs from 0 to w. Expand slightly to keep grazing spheres.
-        Self([w + x, w - x, w + y, w - y, z, w - z].map(|plane| plane / plane.truncate().length()))
-    }
-
-    pub(crate) fn contains_sphere(&self, center: Vec3, radius: f32) -> bool {
-        self.0
-            .iter()
-            .all(|plane| plane.dot(center.extend(1.0)) >= -radius - 0.001)
-    }
-
-    fn contains(&self, object: &RenderObject) -> bool {
-        self.contains_sphere(object.model.w_axis.truncate(), object.radius)
-    }
-
-    pub(crate) fn intersects_bounds(&self, min: Vec3, max: Vec3) -> bool {
-        self.0.iter().all(|plane| {
-            let farthest = Vec3::select(plane.truncate().cmpge(Vec3::ZERO), max, min);
-            plane.dot(farthest.extend(1.0)) >= -0.001
-        })
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -118,7 +96,8 @@ pub(crate) struct StaticBatch {
 
 #[derive(Default)]
 pub(crate) struct Prepared {
-    scratch: Vec<(DrawKey, usize)>,
+    // Sorted key -> source row. Transforms and visibility are never cached here.
+    order: Vec<(DrawKey, usize)>,
     pub instances: Vec<[[f32; 4]; 4]>,
     pub batches: Vec<Batch>,
 }
@@ -138,7 +117,7 @@ impl Prepared {
             .map(|&draw| {
                 let mut min = Vec3::splat(f32::INFINITY);
                 let mut max = Vec3::splat(f32::NEG_INFINITY);
-                for &(_, index) in &self.scratch[draw.start as usize..draw.end as usize] {
+                for &(_, index) in &self.order[draw.start as usize..draw.end as usize] {
                     let object = &frame.objects[index];
                     let center = object.model.w_axis.truncate();
                     let radius = Vec3::splat(object.radius);
@@ -172,36 +151,57 @@ impl Prepared {
         objects: &[RenderObject],
         options: RenderOptions,
     ) -> FrameStats {
-        self.scratch.clear();
         self.instances.clear();
         self.batches.clear();
         let frustum = options.culling.then(|| Frustum::new(view_projection));
-        for (index, object) in objects.iter().enumerate() {
-            if frustum
-                .as_ref()
-                .is_some_and(|frustum| !frustum.contains(object))
-            {
-                continue;
-            }
-            self.scratch.push((object.key, index));
-        }
-        if options.instancing {
-            self.scratch.sort_unstable_by_key(|&(key, _)| key);
-        }
-        for (instance, &(key, index)) in self.scratch.iter().enumerate() {
-            let start = instance as u32;
-            self.instances.push(objects[index].model.to_cols_array_2d());
-            if options.instancing
-                && let Some(batch) = self.batches.last_mut()
-                && batch.key == key
-            {
-                batch.end = start + 1;
-            } else {
+        let visible = |object: &RenderObject| frustum.as_ref().is_none_or(|f| object.visible_in(f));
+        if !options.instancing {
+            // Preserve source order and skip the key/index buffer altogether.
+            for object in objects.iter().filter(|o| visible(o)) {
+                let start = self.instances.len() as u32;
+                self.instances.push(object.model.to_cols_array_2d());
                 self.batches.push(Batch {
-                    key,
+                    key: object.key,
                     start,
                     end: start + 1,
                 });
+            }
+        } else {
+            // With no culling a complete permutation remains valid across pose
+            // changes. A previous culled frame may contain indices past the end
+            // of a now smaller scene, so validate the source rows as well.
+            if options.culling
+                || self.order.len() != objects.len()
+                || !self
+                    .order
+                    .iter()
+                    .all(|&(key, row)| objects.get(row).is_some_and(|o| o.key == key))
+            {
+                self.order.clear();
+                self.order.extend(
+                    objects
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, o)| visible(o))
+                        .map(|(index, object)| (object.key, index)),
+                );
+                self.order.sort_unstable_by_key(|&(key, _)| key);
+            }
+            self.instances.reserve(self.order.len());
+            for (instance, &(key, index)) in self.order.iter().enumerate() {
+                let start = instance as u32;
+                self.instances.push(objects[index].model.to_cols_array_2d());
+                if let Some(batch) = self.batches.last_mut()
+                    && batch.key == key
+                {
+                    batch.end = start + 1;
+                } else {
+                    self.batches.push(Batch {
+                        key,
+                        start,
+                        end: start + 1,
+                    });
+                }
             }
         }
         FrameStats {
@@ -216,23 +216,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn frustum_uses_webgpu_depth_and_keeps_grazing_spheres() {
-        let view_projection = Mat4::perspective_rh(90.0_f32.to_radians(), 1.0, 1.0, 10.0);
-        let frustum = Frustum::new(view_projection);
-        assert!(frustum.contains_sphere(Vec3::new(0.0, 0.0, -5.0), 0.0));
-        assert!(frustum.contains_sphere(Vec3::new(0.0, 0.0, -0.75), 0.25));
-        assert!(frustum.contains_sphere(Vec3::new(0.0, 0.0, -10.25), 0.25));
-        assert!(frustum.contains_sphere(Vec3::new(5.2, 0.0, -5.0), 0.2));
-        assert!(!frustum.contains_sphere(Vec3::new(5.5, 0.0, -5.0), 0.2));
-        assert!(!frustum.contains_sphere(Vec3::new(0.0, 0.0, -0.5), 0.25));
-        assert!(!frustum.contains_sphere(Vec3::new(0.0, 0.0, -11.0), 0.25));
-        assert!(!frustum.contains_sphere(Vec3::new(0.0, 0.0, 5.0), 0.25));
-    }
-
-    #[test]
-    fn static_bounds_keep_a_batch_that_crosses_the_frustum() {
-        let frustum = Frustum::new(Mat4::perspective_rh(90_f32.to_radians(), 1.0, 1.0, 10.0));
-        assert!(frustum.intersects_bounds(Vec3::new(2.0, -0.5, -4.0), Vec3::new(6.0, 0.5, -3.0)));
-        assert!(!frustum.intersects_bounds(Vec3::new(5.0, -0.5, -4.0), Vec3::new(6.0, 0.5, -3.0)));
+    fn dynamic_batches_track_pose_material_visibility_and_scene_changes() {
+        use astrae_assets::{Assets, Material, Mesh};
+        let mut assets = Assets::default();
+        let mesh = assets.add_mesh(Mesh {
+            vertices: vec![],
+            indices: vec![],
+            radius: 0.1,
+        });
+        let mut material = || {
+            assets.add_material(Material {
+                version: 1,
+                base_color: [1.; 3],
+            })
+        };
+        let (a, b) = (material(), material());
+        let object = |material, x| {
+            RenderObject::new(
+                mesh,
+                material,
+                Mat4::from_translation(Vec3::new(x, 0., 0.5)),
+                0.1,
+            )
+        };
+        let mut objects = [object(b, 2.), object(a, 0.), object(b, 0.5)];
+        let mut prepared = Prepared::default();
+        let all = RenderOptions {
+            culling: false,
+            instancing: true,
+        };
+        let unbatched = RenderOptions {
+            culling: true,
+            instancing: false,
+        };
+        let build = |p: &mut Prepared, objects: &[RenderObject], options| {
+            let stats = p.build(Mat4::IDENTITY, objects, options);
+            (stats.submitted, stats.draws)
+        };
+        assert_eq!(build(&mut prepared, &objects, all), (3, 2));
+        objects[1] = object(a, -0.5);
+        assert_eq!(build(&mut prepared, &objects, all), (3, 2));
+        assert_eq!(prepared.instances[0], objects[1].model.to_cols_array_2d());
+        objects[1] = object(b, -0.5);
+        assert_eq!(build(&mut prepared, &objects, all), (3, 1));
+        assert_eq!(build(&mut prepared, &objects, unbatched), (2, 2));
+        assert_eq!(prepared.instances[0], objects[1].model.to_cols_array_2d());
+        assert_eq!(
+            build(&mut prepared, &objects, RenderOptions::default()),
+            (2, 1)
+        );
+        assert_eq!(build(&mut prepared, &objects[..2], all), (2, 1));
+        assert!(
+            prepared
+                .instances
+                .contains(&objects[0].model.to_cols_array_2d())
+        );
+        assert_eq!(build(&mut prepared, &[], all), (0, 0));
     }
 }

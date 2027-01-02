@@ -1,5 +1,7 @@
 use super::*;
 
+mod benchmark;
+
 #[test]
 #[ignore = "requires a headless GPU adapter"]
 fn texture_sync_preserves_untouched_rows_and_recovers_skipped_frames_and_new_stores() {
@@ -20,7 +22,7 @@ fn texture_sync_preserves_untouched_rows_and_recovers_skipped_frames_and_new_sto
     let mut check = |assets: &Assets| {
         renderer.sync_assets(&gpu, assets);
         let mut encoder = gpu.encoder();
-        capture.copy_from(&mut encoder, renderer.textures[&id].view.texture(), 0);
+        capture.copy_from(&mut encoder, renderer.textures[id.0].view.texture(), 0);
         gpu.queue.submit([encoder.finish()]);
         assert_eq!(capture.rgba(&gpu).unwrap(), assets.texture(id).rgba);
     };
@@ -87,13 +89,11 @@ fn static_shadow_maps_follow_geometry_and_light_changes() {
     let point = Light::point(Vec3::ZERO, Vec3::ONE, 1., 10.).with_shadows();
     let mut next = ShadowKey {
         revision: 1,
-        point: vec![(0, point)],
-        directional: None,
+        lights: lights::prepare(&[point], &mut Vec::new()).0,
     };
     let cached = ShadowKey {
         revision: next.revision,
-        point: next.point.clone(),
-        directional: None,
+        lights: next.lights,
     };
     assert!(shadow_maps_dirty(None, Some(&next)));
     assert!(!shadow_maps_dirty(Some(&cached), Some(&next)));
@@ -101,13 +101,10 @@ fn static_shadow_maps_follow_geometry_and_light_changes() {
     next.revision += 1;
     assert!(shadow_maps_dirty(Some(&cached), Some(&next)));
     next.revision = cached.revision;
-    next.point[0].1.position = Vec3::X;
+    next.lights.point[0] = Some((Vec3::X, point.range));
     assert!(shadow_maps_dirty(Some(&cached), Some(&next)));
-    next.point = cached.point.clone();
-    next.directional = Some((
-        1,
-        Light::directional(Vec3::NEG_Y, Vec3::ONE, 1.).with_shadows(),
-    ));
+    next.lights = cached.lights;
+    next.lights.directional = Some(Vec3::NEG_Y);
     assert!(shadow_maps_dirty(Some(&cached), Some(&next)));
 }
 
@@ -545,6 +542,106 @@ fn cloth_weave_resolves_up_close_and_fades_below_a_pixel() -> Result<()> {
     assert!(contrast(0.0)? <= 1);
     assert!(contrast(5.0)? > 8);
     assert!(contrast(57.0)? <= 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a headless GPU adapter"]
+fn surface_variants_follow_each_view_and_reset_between_asset_stores() -> Result<()> {
+    use astrae_assets::materials::{
+        Cull, Material3d, MaterialSlots, MaterialStack, PreparedMaterials, Shading,
+    };
+    let gpu = pollster::block_on(Gpu::new(&crate::platform_instance(), None, false))?;
+    let mut renderer = PbrRenderer::new(&gpu, crate::Capture::FORMAT, 32, 32);
+    let capture = crate::Capture::new(&gpu, 32, 32);
+    let scene = |albedo| -> Result<_> {
+        let mut assets = Assets::default();
+        let mesh = textured_quad(&mut assets);
+        let slots = MaterialSlots {
+            all: Some(MaterialStack {
+                file: None,
+                base: Material3d {
+                    albedo,
+                    shading: Shading::Unshaded,
+                    cull: Cull::Disabled,
+                    ..Default::default()
+                },
+                passes: vec![],
+            }),
+            ..Default::default()
+        };
+        let mut prepared = PreparedMaterials::default();
+        assets.prepare_surfaces(std::path::Path::new("."), &slots, None, &mut prepared)?;
+        Ok((assets, mesh, prepared.surface(0)[0]))
+    };
+    let (red, mesh, material) = scene([1., 0., 0.])?;
+    let object = PbrObject::new(mesh, material, Mat4::IDENTITY);
+    let objects = [
+        object,
+        object.with_opacity(0.5),
+        object.mirror(),
+        PbrObject::new(mesh, material, Mat4::from_translation(2. * Vec3::X)),
+    ];
+    let frame = PbrFrame {
+        view_projection: Mat4::IDENTITY,
+        camera_position: Vec3::Z * 2.,
+        ambient: [1.; 3],
+        clear: wgpu::Color::BLACK,
+        lights: &[],
+        objects: &objects,
+        viewport: [32., 32.],
+        clip_plane: [0., 0., 0., 1.],
+        time: 0.,
+        post: PostProcess::default(),
+        environment: [0.; 2],
+    };
+    let reflected = PbrFrame {
+        view_projection: Mat4::from_translation(-0.5 * Vec3::X),
+        ..frame
+    };
+    for _ in 0..2 {
+        let mut encoder = gpu.encoder();
+        renderer.render_with_reflection(
+            &gpu,
+            &red,
+            &mut encoder,
+            &capture.view,
+            &frame,
+            &reflected,
+        )?;
+        gpu.wait(Some(gpu.queue.submit([encoder.finish()])))?;
+        assert_eq!(renderer.main_queue.visible, [true, true, true, false]);
+        assert_eq!(renderer.reflection_queue.visible, [true, true, false, true]);
+    }
+    assert!(renderer.main_queue.pending.is_empty());
+    assert!(renderer.reflection_queue.pending.is_empty());
+    let surface = renderer.materials[material.0].surface.as_ref().unwrap();
+    for reflected in [false, true] {
+        for opacity in [1., 0.5] {
+            assert!(
+                surface
+                    .resolved(surface::Variant::new(opacity, reflected))
+                    .is_some()
+            );
+        }
+    }
+    let (blue, other_mesh, other_material) = scene([0., 0., 1.])?;
+    assert_eq!((mesh, material), (other_mesh, other_material));
+    for (assets, channel) in [(&blue, 2), (&red, 0)] {
+        let pixels = render_quads(
+            &gpu,
+            &mut renderer,
+            assets,
+            &[object],
+            &[],
+            PostProcess::default(),
+        )?;
+        let center = (16 * 32 + 16) * 4;
+        assert!(pixels[center + channel] > 240);
+        assert!(pixels[center + 2 - channel] < 4);
+        let surface = renderer.materials[material.0].surface.as_ref().unwrap();
+        assert!(surface.resolved(surface::Variant::new(0.5, true)).is_none());
+    }
     Ok(())
 }
 

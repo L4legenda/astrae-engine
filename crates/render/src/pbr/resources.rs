@@ -1,5 +1,16 @@
 //! GPU asset synchronization, texture uploads and environment maps.
 use super::*;
+use std::collections::HashSet;
+
+// Asset IDs are dense, append-only indices within a store. Synchronization
+// visits them in order, replacing edited handles or appending new ones.
+fn sync_slot<T>(slots: &mut Vec<T>, index: usize, value: T) {
+    if index == slots.len() {
+        slots.push(value);
+    } else {
+        slots[index] = value;
+    }
+}
 
 impl PbrRenderer {
     /// Select a room's prepared HDRI, or restore the renderer's default probe.
@@ -106,7 +117,6 @@ impl PbrRenderer {
         }
         if self.synced_assets.is_some_and(|(id, _)| id != key.0) {
             self.meshes.clear();
-            self.mesh_versions.clear();
             self.materials.clear();
             self.textures.clear();
             self.cached_shadows = None;
@@ -115,30 +125,15 @@ impl PbrRenderer {
         }
         self.static_instances = None;
         let mut mip_encoder = None;
+        let mut replaced_views = HashSet::new();
+        let mut textures_changed = false;
         for index in assets.texture_ids() {
             let id = TextureId(index);
             let version = assets.texture_version(id);
             let levels = assets.texture_mip_levels(id);
-            if self
-                .textures
-                .get(&id)
-                .is_some_and(|t| t.view.texture().mip_level_count() != levels)
+            if let Some(texture) = self.textures.get_mut(index)
+                && texture.view.texture().mip_level_count() == levels
             {
-                // Enabling filtering on a resident texture replaces its view.
-                self.textures.remove(&id);
-                self.materials.retain(|&material, _| {
-                    let m = assets.pbr_material(material);
-                    ![
-                        m.base_color_texture,
-                        m.back_face_texture,
-                        m.emissive_texture,
-                        m.metallic_roughness_texture,
-                        m.normal_texture,
-                    ]
-                    .contains(&Some(id))
-                });
-            }
-            if let Some(texture) = self.textures.get_mut(&id) {
                 if texture.version == version {
                     continue;
                 }
@@ -152,18 +147,25 @@ impl PbrRenderer {
             } else {
                 let texture = assets.texture(id);
                 let view = upload_texture(gpu, &texture.label, texture, levels);
-                self.textures.insert(id, GpuTexture { view, version });
+                if index < self.textures.len() {
+                    // Mip count changes replace the view. Rebind its users in the material pass.
+                    replaced_views.insert(id);
+                }
+                sync_slot(&mut self.textures, index, GpuTexture { view, version });
             }
-            self.cached_shadows = None;
-            self.shadow_faces.fill_with(ShadowLayer::default);
+            textures_changed = true;
             if levels > 1 {
                 self.mipmaps.generate(
                     &gpu.device,
                     mip_encoder.get_or_insert_with(|| gpu.encoder()),
                     &self.sampler,
-                    self.textures[&id].view.texture(),
+                    self.textures[index].view.texture(),
                 );
             }
+        }
+        if textures_changed {
+            self.cached_shadows = None;
+            self.shadow_faces.fill_with(ShadowLayer::default);
         }
         if let Some(encoder) = mip_encoder {
             gpu.queue.submit([encoder.finish()]);
@@ -171,19 +173,31 @@ impl PbrRenderer {
         for index in assets.pbr_material_ids() {
             let id = PbrMaterialId(index);
             let data = assets.surface_data(id);
-            let authored = data.map(|data| surface::Authored::new(assets, id, data));
-            if let Some(existing) = self.materials.get(&id) {
-                match (&existing.surface, &authored) {
+            let material = assets.pbr_material(id);
+            let rebind = !replaced_views.is_empty()
+                && [
+                    material.base_color_texture,
+                    material.back_face_texture,
+                    material.emissive_texture,
+                    material.metallic_roughness_texture,
+                    material.normal_texture,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|id| replaced_views.contains(&id));
+            if !rebind && let Some(existing) = self.materials.get(index) {
+                match (&existing.surface, data) {
                     (None, None) => continue,
-                    (Some(old), Some(next))
-                        if old.version == next.version && old.bindings == next.bindings =>
+                    (Some(old), Some(data))
+                        if old.version == data.version
+                            && old.bindings.extra_maps_current(assets) =>
                     {
                         continue;
                     }
                     _ => {}
                 }
             }
-            let material = assets.pbr_material(id);
+            let authored = data.map(|data| Box::new(surface::Authored::new(assets, id, data)));
             let (metallic, roughness, unlit) = (
                 match material.metallic {
                     value if value.is_finite() => value.clamp(0.0, 1.0),
@@ -246,7 +260,8 @@ impl PbrRenderer {
                     material.hover_border_width.max(0.0),
                 ],
             };
-            if let Some(existing) = self.materials.get_mut(&id)
+            if !rebind
+                && let Some(existing) = self.materials.get_mut(index)
                 && let (Some(old), Some(new)) = (&existing.surface, &authored)
                 && old.bindings == new.bindings
             {
@@ -275,27 +290,27 @@ impl PbrRenderer {
                 });
             let base = material
                 .base_color_texture
-                .and_then(|texture| self.textures.get(&texture))
+                .and_then(|texture| self.textures.get(texture.0))
                 .map(|texture| &texture.view)
                 .unwrap_or(&self.fallback_white_srgb.view);
             let metallic_roughness = material
                 .metallic_roughness_texture
-                .and_then(|texture| self.textures.get(&texture))
+                .and_then(|texture| self.textures.get(texture.0))
                 .map(|texture| &texture.view)
                 .unwrap_or(&self.fallback_white_linear.view);
             let emissive = material
                 .emissive_texture
-                .and_then(|texture| self.textures.get(&texture))
+                .and_then(|texture| self.textures.get(texture.0))
                 .map(|texture| &texture.view)
                 .unwrap_or(&self.fallback_white_srgb.view);
             let normal = material
                 .normal_texture
-                .and_then(|id| self.textures.get(&id))
+                .and_then(|id| self.textures.get(id.0))
                 .map(|texture| &texture.view)
                 .unwrap_or(&self.fallback_white_linear.view);
             let back_face = material
                 .back_face_texture
-                .and_then(|id| self.textures.get(&id))
+                .and_then(|id| self.textures.get(id.0))
                 .map(|texture| &texture.view)
                 .unwrap_or(&self.fallback_white_srgb.view);
             let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -345,8 +360,9 @@ impl PbrRenderer {
                 ],
             });
             self.cached_shadows = None;
-            self.materials.insert(
-                id,
+            sync_slot(
+                &mut self.materials,
+                index,
                 GpuMaterial {
                     buffer,
                     surface: authored,
@@ -359,12 +375,16 @@ impl PbrRenderer {
         for index in assets.model_mesh_ids() {
             let id = ModelMeshId(index);
             let version = assets.model_mesh_version(id);
-            if self.meshes.contains_key(&id) && self.mesh_versions.get(&id) == Some(&version) {
+            if self
+                .meshes
+                .get(index)
+                .is_some_and(|mesh| mesh.version == version)
+            {
                 continue;
             }
             let mesh = assets.model_mesh(id);
             let packed = surface::vertices(assets, id);
-            if let Some(existing) = self.meshes.get_mut(&id)
+            if let Some(existing) = self.meshes.get_mut(index)
                 && existing.vertices.size() == std::mem::size_of_val(packed.as_slice()) as u64
                 && existing.indices.size() == std::mem::size_of_val(mesh.indices.as_slice()) as u64
             {
@@ -374,7 +394,7 @@ impl PbrRenderer {
                 gpu.queue
                     .write_buffer(&existing.indices, 0, bytemuck::cast_slice(&mesh.indices));
                 existing.radius = mesh.radius;
-                self.mesh_versions.insert(id, version);
+                existing.version = version;
                 self.cached_shadows = None;
                 continue;
             }
@@ -392,25 +412,20 @@ impl PbrRenderer {
                     contents: bytemuck::cast_slice(&mesh.indices),
                     usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 });
-            self.meshes.insert(
-                id,
+            sync_slot(
+                &mut self.meshes,
+                index,
                 GpuMesh {
+                    version,
                     vertices,
                     indices,
                     index_count: mesh.indices.len() as u32,
                     radius: mesh.radius,
                 },
             );
-            self.mesh_versions.insert(id, version);
             self.cached_shadows = None;
         }
-        self.surface_pipelines.retain(|(_, program), _| {
-            program.as_ref().is_none_or(|code| {
-                self.materials
-                    .values()
-                    .any(|m| m.surface.as_ref().and_then(|s| s.program.as_ref()) == Some(code))
-            })
-        });
+        self.surface_pipelines.retain_programs(&self.materials);
         self.synced_assets = Some(key);
     }
 }

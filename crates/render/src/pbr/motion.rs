@@ -33,7 +33,8 @@ struct Pose {
     mesh_version: u64,
     material: PbrMaterialId,
     transform: Mat4,
-    joints: Box<[Mat4]>,
+    joint_base: u32,
+    joint_count: usize,
     deformed: bool,
 }
 
@@ -46,13 +47,87 @@ struct Instance {
     padding: [u32; 2],
 }
 
+/// Each map indexes a single packed joint palette. Keep both frames alive
+/// until the old one has been uploaded, including poses outside the frustum.
+#[derive(Default)]
+struct PoseFrame {
+    poses: HashMap<MotionId, Pose>,
+    palette: Vec<[[f32; 4]; 4]>,
+}
+
+#[derive(Default)]
+struct History {
+    current: PoseFrame,
+    previous: PoseFrame,
+    instances: Vec<Instance>,
+}
+
+impl History {
+    fn reset(&mut self) {
+        self.current.poses.clear();
+        self.previous.poses.clear();
+    }
+
+    fn update(&mut self, assets: &Assets, objects: &[PbrObject<'_>], draws: &[u32]) {
+        std::mem::swap(&mut self.previous, &mut self.current);
+        self.current.poses.clear();
+        // The shader indexes by the original instance number. Gaps are never drawn.
+        let len = draws.last().map_or(0, |&last| last as usize + 1);
+        self.instances.resize(len, Instance::zeroed());
+        let mut upload = JointUpload {
+            matrices: std::mem::take(&mut self.current.palette),
+            previous: None,
+        };
+        upload.matrices.clear();
+        for (index, object) in objects.iter().enumerate() {
+            let Some(id) = object.motion_id else { continue };
+            let (joint_base, _) = upload.push(object.joints);
+            let pose = Pose {
+                mesh: object.mesh,
+                mesh_version: assets.model_mesh_version(object.mesh),
+                material: object.material,
+                transform: object.transform,
+                joint_base,
+                joint_count: object.joints.map_or(0, <[_]>::len),
+                deformed: object.indent.is_some() || object.paper_motion.is_some(),
+            };
+            if let Some(instance) = self.instances.get_mut(index) {
+                *instance = match self.previous.poses.get(&id) {
+                    Some(old)
+                        if old.mesh == pose.mesh
+                            && old.mesh_version == pose.mesh_version
+                            && old.material == pose.material
+                            && old.joint_count == pose.joint_count
+                            && !old.deformed
+                            && !pose.deformed =>
+                    {
+                        Instance {
+                            transform: old.transform.to_cols_array_2d(),
+                            kind: if old.joint_count == 0 { 1 } else { 2 },
+                            joint_base: old.joint_base,
+                            padding: [0; 2],
+                        }
+                    }
+                    _ => Instance {
+                        transform: pose.transform.to_cols_array_2d(),
+                        ..Instance::zeroed()
+                    },
+                };
+            }
+            self.current.poses.insert(id, pose);
+        }
+        self.current.palette = upload.matrices;
+    }
+}
+
 pub(super) struct MotionPass {
     pipelines: [wgpu::RenderPipeline; 2],
     layout: wgpu::BindGroupLayout,
     instances: Option<wgpu::Buffer>,
     joints: Option<wgpu::Buffer>,
     target: Option<([u32; 2], wgpu::TextureView)>,
-    previous: HashMap<MotionId, Pose>,
+    history: History,
+    group: Option<wgpu::BindGroup>,
 }
 
 impl MotionPass {
@@ -122,12 +197,13 @@ impl MotionPass {
             instances: None,
             joints: None,
             target: None,
-            previous: HashMap::new(),
+            history: History::default(),
+            group: None,
         }
     }
 
     pub(super) fn reset(&mut self) {
-        self.previous.clear();
+        self.history.reset();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -141,9 +217,9 @@ impl MotionPass {
         frame_group: &wgpu::BindGroup,
         current_instances: &wgpu::Buffer,
         objects: &[PbrObject<'_>],
-        visible: &[bool],
-        materials: &HashMap<PbrMaterialId, GpuMaterial>,
-        meshes: &HashMap<ModelMeshId, GpuMesh>,
+        draws: &[u32],
+        materials: &[GpuMaterial],
+        meshes: &[GpuMesh],
     ) -> &wgpu::TextureView {
         if self
             .target
@@ -173,55 +249,7 @@ impl MotionPass {
             self.target = Some((size, texture.create_view(&Default::default())));
             self.reset();
         }
-        let mut instances = vec![Instance::zeroed(); objects.len()];
-        let mut joints = vec![Mat4::IDENTITY.to_cols_array_2d()];
-        let mut next = HashMap::new();
-        let mut draws = Vec::new();
-        for (index, object) in objects.iter().enumerate() {
-            let Some(id) = object.motion_id else { continue };
-            let pose = Pose {
-                mesh: object.mesh,
-                mesh_version: assets.model_mesh_version(object.mesh),
-                material: object.material,
-                transform: object.transform,
-                joints: object.joints.unwrap_or_default().into(),
-                deformed: object.indent.is_some() || object.paper_motion.is_some(),
-            };
-            if let Some(previous) = self.previous.get(&id)
-                && previous.mesh == pose.mesh
-                && previous.mesh_version == pose.mesh_version
-                && previous.material == pose.material
-                && previous.joints.len() == pose.joints.len()
-                && !previous.deformed
-                && !pose.deformed
-            {
-                let joint_base = joints.len() as u32;
-                joints.extend(previous.joints.iter().map(Mat4::to_cols_array_2d));
-                instances[index] = Instance {
-                    transform: previous.transform.to_cols_array_2d(),
-                    kind: if previous.joints.is_empty() { 1 } else { 2 },
-                    joint_base,
-                    padding: [0; 2],
-                };
-            } else {
-                instances[index].transform = object.transform.to_cols_array_2d();
-            }
-            next.insert(id, pose);
-            if visible[index]
-                && !object.outline_only
-                && !object.mirror
-                && let (Some(material), Some(mesh)) =
-                    (materials.get(&object.material), meshes.get(&object.mesh))
-                && material.surface.as_ref().is_none_or(|s| !s.key.points)
-                && matches!(
-                    material.alpha_mode_at(object.opacity),
-                    AlphaMode::Opaque | AlphaMode::Mask
-                )
-            {
-                draws.push((index as u32, material, mesh));
-            }
-        }
-        self.previous = next;
+        self.history.update(assets, objects, draws);
         let view = &self.target.as_ref().expect("motion target allocated").1;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("TAA object motion pass"),
@@ -246,37 +274,52 @@ impl MotionPass {
                 gpu,
                 &mut self.instances,
                 "TAA previous object transforms",
-                bytemuck::cast_slice(&instances),
+                bytemuck::cast_slice(&self.history.instances),
+                &mut self.group,
             );
             let joints = upload(
                 gpu,
                 &mut self.joints,
                 "TAA previous joint poses",
-                bytemuck::cast_slice(&joints),
+                bytemuck::cast_slice(&self.history.previous.palette),
+                &mut self.group,
             );
-            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("TAA previous geometry"),
-                layout: &self.layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: instances.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: joints.as_entire_binding(),
-                    },
-                ],
+            let group = self.group.get_or_insert_with(|| {
+                gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("TAA previous geometry"),
+                    layout: &self.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: instances.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: joints.as_entire_binding(),
+                        },
+                    ],
+                })
             });
             pass.set_bind_group(0, frame_group, &[]);
-            pass.set_bind_group(2, &group, &[]);
+            pass.set_bind_group(2, &*group, &[]);
             pass.set_vertex_buffer(1, current_instances.slice(..));
-            for (index, material, mesh) in draws {
+            let mut runs = draws
+                .iter()
+                .map(|&index| {
+                    let object = &objects[index as usize];
+                    ((object.mesh, object.material), index)
+                })
+                .peekable();
+            while let Some(((mesh_id, material_id), range)) = next_instance_run(&mut runs, true) {
+                let Some(mesh) = meshes.get(mesh_id.0) else {
+                    continue;
+                };
+                let material = &materials[material_id.0];
                 pass.set_pipeline(&self.pipelines[usize::from(material.double_sided)]);
                 pass.set_bind_group(1, &material.bind_group, &[]);
                 pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                 pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.index_count, 0, index..index + 1);
+                pass.draw_indexed(0..mesh.index_count, 0, range);
             }
         }
         drop(pass);
@@ -289,9 +332,12 @@ fn upload<'a>(
     buffer: &'a mut Option<wgpu::Buffer>,
     label: &str,
     bytes: &[u8],
+    group: &mut Option<wgpu::BindGroup>,
 ) -> &'a wgpu::Buffer {
-    let size = bytes.len() as u64;
+    // A rigid-only scene still needs a valid storage binding for the palette.
+    let size = bytes.len().max(size_of::<Mat4>()) as u64;
     if buffer.as_ref().is_none_or(|buffer| buffer.size() < size) {
+        *group = None;
         *buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
             size: size.next_power_of_two(),
@@ -300,7 +346,9 @@ fn upload<'a>(
         }));
     }
     let buffer = buffer.as_ref().expect("motion buffer allocated");
-    gpu.queue.write_buffer(buffer, 0, bytes);
+    if !bytes.is_empty() {
+        gpu.queue.write_buffer(buffer, 0, bytes);
+    }
     buffer
 }
 
@@ -336,6 +384,59 @@ mod tests {
             ..Default::default()
         });
         (mesh, material)
+    }
+
+    #[test]
+    fn history_preserves_hidden_poses_and_shared_skins_across_reordering() {
+        let mut assets = Assets::default();
+        let (mesh, material) = test_quad(&mut assets);
+        let a = MotionId::new();
+        let b = MotionId::new();
+        let x = Mat4::from_translation(Vec3::X);
+        let y = Mat4::from_translation(Vec3::Y);
+        let skin = [x, y];
+        let object = |id, transform| {
+            PbrObject::new(mesh, material, transform)
+                .track_motion(id)
+                .skinned(&skin)
+        };
+        let mut history = History::default();
+        history.update(&assets, &[object(a, x), object(b, y)], &[]);
+        assert!(history.instances.is_empty());
+        assert_eq!(history.current.palette.len(), skin.len());
+        history.update(&assets, &[object(b, x), object(a, y)], &[0, 1]);
+        assert_eq!(history.instances[0].transform, y.to_cols_array_2d());
+        assert_eq!(history.instances[1].transform, x.to_cols_array_2d());
+        assert_eq!(history.previous.palette[0], x.to_cols_array_2d());
+        for instance in &history.instances {
+            assert_eq!((instance.kind, instance.joint_base), (2, 0));
+        }
+        history.update(&assets, &[object(a, x)], &[0]);
+        history.update(&assets, &[object(b, y)], &[0]);
+        assert_eq!(history.instances[0].kind, 0, "b was missing for a frame");
+    }
+
+    #[test]
+    fn history_invalidates_previous_geometry_on_skin_mesh_and_camera_changes() {
+        let mut assets = Assets::default();
+        let (mesh, material) = test_quad(&mut assets);
+        let id = MotionId::new();
+        let object = PbrObject::new(mesh, material, Mat4::IDENTITY).track_motion(id);
+        let mut history = History::default();
+        let skin = [Mat4::IDENTITY];
+        history.update(&assets, &[object.skinned(&skin)], &[0]);
+        history.update(&assets, &[object], &[0]);
+        assert_eq!(history.instances[0].kind, 0);
+        history.update(&assets, &[object], &[0]);
+        assert_eq!(history.instances[0].kind, 1);
+        let mut changed = assets.model_mesh(mesh).clone();
+        changed.vertices[0].position[0] -= 0.1;
+        assert!(assets.replace_model_mesh(mesh, changed));
+        history.update(&assets, &[object], &[0]);
+        assert_eq!(history.instances[0].kind, 0);
+        history.reset();
+        history.update(&assets, &[object], &[0]);
+        assert_eq!(history.instances[0].kind, 0);
     }
 
     #[test]

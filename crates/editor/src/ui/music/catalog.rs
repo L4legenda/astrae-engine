@@ -9,6 +9,42 @@ use crate::{
 };
 use egui::{Align2, Color32, FontId, Rect, Role, ScrollArea, Stroke, Ui, WidgetInfo, pos2, vec2};
 
+/// Playback and the delete animation repaint continuously. Rebuild the sorted
+/// row indices only when the library, search or disappearing song changes.
+#[derive(Default)]
+pub(super) struct Rows {
+    query: Option<String>,
+    removing: Option<std::path::PathBuf>,
+    show_effect: bool,
+    visible: Vec<usize>,
+}
+
+impl Rows {
+    pub(super) fn invalidate(&mut self) {
+        self.query = None;
+    }
+
+    fn update(&mut self, songs: &[Song], query: &str, removing: Option<&Song>) {
+        if self.query.as_deref() == Some(query)
+            && self.removing.as_ref() == removing.map(|song| &song.file)
+        {
+            return;
+        }
+        self.query = Some(query.to_owned());
+        self.removing = removing.map(|song| song.file.clone());
+        let query = query.to_lowercase();
+        let matches = |song: &Song| query.is_empty() || song.title.to_lowercase().contains(&query);
+        let effect = removing.filter(|song| matches(song));
+        self.show_effect = effect.is_some();
+        self.visible.clear();
+        self.visible
+            .extend(songs.iter().enumerate().filter_map(|(i, song)| {
+                (effect.is_none_or(|deleted| deleted.file != song.file) && matches(song))
+                    .then_some(i)
+            }));
+    }
+}
+
 impl Music {
     pub fn catalog(&mut self, ui: &mut Ui, r: Rect, narrow: bool) {
         let p = ui.painter_at(r);
@@ -107,23 +143,13 @@ impl Music {
         if !list.is_positive() {
             return;
         }
-        let query = self.query.trim().to_lowercase();
+        let query = self.query.trim();
         let progress = self.deletion.progress(ui.input(|i| i.time));
-        let effect = self
-            .deletion
-            .effect
-            .as_ref()
-            .filter(|fx| query.is_empty() || fx.song.title.to_lowercase().contains(&query));
-        let visible: Vec<usize> = self
-            .songs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                (effect.is_none_or(|fx| fx.song.file != s.file)
-                    && (query.is_empty() || s.title.to_lowercase().contains(&query)))
-                .then_some(i)
-            })
-            .collect();
+        let effect = self.deletion.effect.as_ref();
+        self.rows
+            .update(&self.songs, query, effect.map(|fx| &fx.song));
+        let effect = effect.filter(|_| self.rows.show_effect);
+        let visible = &self.rows.visible;
         if visible.is_empty() && effect.is_none() {
             let msg = if self.loading {
                 "Поиск треков…"
@@ -166,7 +192,9 @@ impl Music {
         if input.changed {
             scroll = scroll.vertical_scroll_offset(0.);
         } else if std::mem::take(&mut self.scroll_to)
-            && let Some(i) = visible.iter().position(|&i| Some(i) == self.selected)
+            && let Some(i) = self
+                .selected
+                .and_then(|index| visible.binary_search(&index).ok())
         {
             scroll =
                 scroll.vertical_scroll_offset(((i as f32 + 0.5) * h - list.height() * 0.5).max(0.));
@@ -204,8 +232,7 @@ impl Music {
             }
             let first = ((viewport.min.y - gap) / h).floor().max(0.) as usize;
             let end = ((viewport.max.y / h).ceil() as usize + 1).min(visible.len());
-            for index in first..end {
-                let i = visible[index];
+            for (index, &i) in visible.iter().enumerate().take(end).skip(first) {
                 let song = &self.songs[i];
                 let rect = row(index, if index >= slot { gap } else { 0. });
                 let current = Some(i) == self.selected && !busy;
@@ -355,4 +382,37 @@ fn song_row(ui: &Ui, r: Rect, song: &Song, current: bool, playing: bool, trash: 
         FontId::proportional(12.),
         if current { FOCUS } else { MUTED },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_follow_search_deletion_and_library_replacement() {
+        let song = |title: &str| Song {
+            file: title.into(),
+            title: title.to_owned(),
+            seconds: 1.,
+            score: None,
+            modified: std::time::SystemTime::UNIX_EPOCH,
+        };
+        let mut songs = [song("Свет"), song("Ночь"), song("Ясная ночь")];
+        let mut rows = Rows::default();
+        rows.update(&songs, "", None);
+        assert_eq!(rows.visible, [0, 1, 2]);
+        rows.update(&songs, "НОЧЬ", None);
+        assert_eq!(rows.visible, [1, 2]);
+        rows.update(&songs, "НОЧЬ", Some(&songs[1]));
+        assert!(rows.show_effect);
+        assert_eq!(rows.visible, [2]);
+        rows.update(&songs, "НОЧЬ", Some(&songs[0]));
+        assert!(!rows.show_effect);
+        assert_eq!(rows.visible, [1, 2]);
+        rows.update(&songs, "НОЧЬ", None);
+        songs.swap(0, 2);
+        rows.invalidate();
+        rows.update(&songs, "НОЧЬ", None);
+        assert_eq!(rows.visible, [0, 1]);
+    }
 }

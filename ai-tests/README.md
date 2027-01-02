@@ -108,6 +108,23 @@ cargo astrae build --release --locked -p astrae-mcp
 python ai-tests/compare-static.py G:/Astrae-v02-Checks/astrae-v01.exe G:/Astrae-v02-Checks/astrae-v02.exe G:/Astrae-v02-Checks/results
 ```
 
+## Подготовка кадра PBR
+
+На машине с GPU запустите [замер](../crates/render/src/pbr/tests/benchmark.rs)
+в release без других тестов. В каждой из трёх сцен 4096 объектов. Первая проверяет
+непрозрачные материалы, вторая добавляет преломление, третья включает движение и TAA.
+
+```sh
+cargo astrae test --release --locked -p astrae-render --lib benchmark_pbr_frames -- --ignored --nocapture --test-threads=1
+```
+
+После 12 кадров прогрева тест выводит p50 и p95 времени подготовки и записи
+команд CPU в микросекундах по 80 кадрам. Отправка команд и ожидание GPU идут
+вне замера. Для сравнения изображений задайте `ASTRAE_PBR_BENCH_DIR` с путём
+к отдельному существующему каталогу для каждой сборки. Тест запишет туда
+последние кадры `opaque.rgba`, `refraction.rgba` и `motion.rgba` размером 320×180.
+Сравнивайте их на одном адаптере и графическом бэкенде.
+
 ## Визуальный редактор
 
 `editor/checks.rs` проверяет сохранение и переоткрытие, несохранённый снимок F5, иерархию, два формата импорта Bevy и файловые операции с обновлением ссылок и откатом. Для проверки реальной сцены укажите путь к исходному редактору в `ASTRAE_BEVY_EDITOR`.

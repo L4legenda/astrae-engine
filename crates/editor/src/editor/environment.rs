@@ -181,12 +181,19 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ModelEnvironmentKey {
+    model_tab: u64,
+    browser_revision: u64,
+    scene_tab_and_revision: Option<(u64, u64)>,
+}
+
 #[derive(Default)]
 pub(crate) struct Library {
     pub(super) model: Source,
     pub(crate) previous: Option<Source>,
     model_name: String,
-    synced: Option<(u64, u64, Option<(u64, u64)>)>,
+    synced: Option<ModelEnvironmentKey>,
     pub(crate) show_rendered: bool,
 }
 
@@ -356,13 +363,14 @@ impl Editor {
         };
     }
 
-    fn model_key(&self) -> (u64, u64, Option<(u64, u64)>) {
-        (
-            self.tabs[self.active].id,
-            self.browser.revision,
-            self.placement_scene()
+    fn model_key(&self) -> ModelEnvironmentKey {
+        ModelEnvironmentKey {
+            model_tab: self.tabs[self.active].id,
+            browser_revision: self.browser.revision,
+            scene_tab_and_revision: self
+                .placement_scene()
                 .map(|i| (self.tabs[i].id, self.tabs[i].draft_revision())),
-        )
+        }
     }
 
     pub(crate) fn sync_model_environment(&mut self) {

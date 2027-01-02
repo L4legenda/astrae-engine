@@ -13,7 +13,9 @@ struct Slot {
 }
 
 struct SparseSet<T> {
-    sparse: Vec<Option<usize>>,
+    // A candidate row, never a membership flag. Holes and removed slots may
+    // point at any row: position() checks both the index and the generation.
+    sparse: Vec<u32>,
     entities: Vec<Entity>,
     values: Vec<T>,
 }
@@ -30,8 +32,8 @@ impl<T> Default for SparseSet<T> {
 
 impl<T> SparseSet<T> {
     fn position(&self, entity: Entity) -> Option<usize> {
-        let position = (*self.sparse.get(entity.index as usize)?)?;
-        (self.entities[position] == entity).then_some(position)
+        let position = *self.sparse.get(entity.index as usize)? as usize;
+        (self.entities.get(position) == Some(&entity)).then_some(position)
     }
 
     fn insert(&mut self, entity: Entity, value: T) -> Option<T> {
@@ -40,9 +42,10 @@ impl<T> SparseSet<T> {
         }
         let index = entity.index as usize;
         if index >= self.sparse.len() {
-            self.sparse.resize(index + 1, None);
+            self.sparse.resize(index + 1, 0);
         }
-        self.sparse[index] = Some(self.values.len());
+        // At most one row per live u32 entity index.
+        self.sparse[index] = self.values.len() as u32;
         self.entities.push(entity);
         self.values.push(value);
         None
@@ -50,16 +53,25 @@ impl<T> SparseSet<T> {
 
     fn remove(&mut self, entity: Entity) -> Option<T> {
         let position = self.position(entity)?;
-        self.sparse[entity.index as usize] = None;
         self.entities.swap_remove(position);
         if let Some(moved) = self.entities.get(position) {
-            self.sparse[moved.index as usize] = Some(position);
+            self.sparse[moved.index as usize] = position as u32;
         }
         Some(self.values.swap_remove(position))
     }
 
     fn get(&self, entity: Entity) -> Option<&T> {
         Some(&self.values[self.position(entity)?])
+    }
+
+    /// Components inserted together often have matching dense rows. The
+    /// smaller set drives the join, so the row always exists in this set.
+    fn joined(&self, row: usize, entity: Entity) -> Option<&T> {
+        if self.entities[row] == entity {
+            Some(&self.values[row])
+        } else {
+            self.get(entity)
+        }
     }
 }
 
@@ -163,25 +175,23 @@ impl World {
     }
 
     pub fn query2<A: 'static, B: 'static>(&self) -> impl Iterator<Item = (Entity, &A, &B)> {
-        let sets = self.set::<A>().zip(self.set::<B>());
-        let (entities, drive_a) = sets.map_or((&[][..], false), |(a, b)| {
-            if a.entities.len() <= b.entities.len() {
-                (a.entities.as_slice(), true)
-            } else {
-                (b.entities.as_slice(), false)
-            }
-        });
-        entities
-            .iter()
-            .copied()
-            .enumerate()
-            .filter_map(move |(position, entity)| {
-                let (a, b) = sets.expect("query has both component sets");
-                if drive_a {
-                    Some((entity, &a.values[position], b.get(entity)?))
-                } else {
-                    Some((entity, a.get(entity)?, &b.values[position]))
-                }
+        self.set::<A>()
+            .zip(self.set::<B>())
+            .into_iter()
+            .flat_map(|(a, b)| {
+                let drive_a = a.entities.len() <= b.entities.len();
+                let entities = if drive_a { &a.entities } else { &b.entities };
+                entities
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter_map(move |(row, entity)| {
+                        if drive_a {
+                            Some((entity, &a.values[row], b.joined(row, entity)?))
+                        } else {
+                            Some((entity, a.joined(row, entity)?, &b.values[row]))
+                        }
+                    })
             })
     }
 
@@ -261,6 +271,31 @@ mod tests {
     }
 
     #[test]
+    fn sparse_holes_and_removed_rows_never_alias_live_components() {
+        let mut world = World::default();
+        let hole = world.spawn();
+        let first = world.spawn();
+        let last = world.spawn();
+        world.insert(first, 10u32).unwrap();
+        world.insert(last, 20u32).unwrap();
+        world.insert(hole, true).unwrap();
+        assert_eq!(world.get::<u32>(hole), None);
+        assert_eq!(world.query2::<bool, u32>().count(), 0);
+        assert_eq!(world.remove::<u32>(first), Some(10));
+        assert_eq!(world.get_mut::<u32>(first), None);
+        assert_eq!(world.get::<u32>(last), Some(&20));
+        assert_eq!(world.remove::<u32>(last), Some(20));
+        assert_eq!(world.remove::<u32>(last), None);
+        world.insert(hole, 30u32).unwrap();
+        assert_eq!(world.get::<u32>(last), None);
+        assert_eq!(world.insert(first, 40u32), Ok(None));
+        assert_eq!(
+            world.query2::<u32, bool>().collect::<Vec<_>>(),
+            [(hole, &30, &true)]
+        );
+    }
+
+    #[test]
     fn dense_swap_and_both_join_orders() {
         let mut world = World::default();
         let first = world.spawn();
@@ -280,6 +315,35 @@ mod tests {
             [(other, &"mesh", &30)]
         );
         assert_eq!(world.query2::<bool, u32>().count(), 0);
+    }
+
+    #[test]
+    fn joins_mix_matching_rows_reordered_components_and_holes() {
+        let mut world = World::default();
+        let ids: Vec<_> = (0..6).map(|_| world.spawn()).collect();
+        for (i, &id) in ids.iter().enumerate() {
+            world.insert(id, i as u32).unwrap();
+        }
+        for i in [0, 4, 2, 5] {
+            world.insert(ids[i], 10 + i as i32).unwrap();
+        }
+        world.remove::<u32>(ids[4]);
+        let expected = [(0, 10), (2, 12), (5, 15)];
+        assert_eq!(
+            world
+                .query2::<u32, i32>()
+                .map(|(_, &a, &b)| (a, b))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            world
+                .query2::<i32, u32>()
+                .map(|(_, &b, &a)| (a, b))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(world.query2::<u32, u32>().count(), 5);
     }
 
     #[test]
