@@ -12,7 +12,7 @@ astrae-runtime.workspace = true
 astrae-headless.workspace = true
 astrae-physics = { workspace = true, optional = true }
 astrae-render.workspace = true
-astrae-platform.workspace = true
+astrae-platform = { workspace = true, features = ["debug-menu"] }
 glam.workspace = true
 pollster = "0.4"
 wgpu.workspace = true

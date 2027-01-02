@@ -7,6 +7,8 @@ use anyhow::{Context, Result, bail};
 use astrae_render::{Gpu, platform_instance};
 use wgpu::CurrentSurfaceTexture;
 
+#[cfg(feature = "debug-menu")]
+pub mod debug_menu;
 pub mod window;
 use winit::window::Window;
 

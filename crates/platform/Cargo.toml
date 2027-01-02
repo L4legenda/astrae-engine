@@ -4,9 +4,15 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[features]
+debug-menu = ["dep:egui", "dep:egui-wgpu", "dep:egui-winit"]
+
 [dependencies]
 anyhow.workspace = true
 astrae-render.workspace = true
+egui = { version = "=0.38.1", features = ["default_fonts"], optional = true }
+egui-wgpu = { version = "=0.38.1", default-features = false, optional = true }
+egui-winit = { version = "=0.38.1", default-features = false, features = ["clipboard"], optional = true }
 pollster = "0.4"
 wgpu.workspace = true
 winit = "0.30"
