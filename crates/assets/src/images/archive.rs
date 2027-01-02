@@ -2,13 +2,13 @@
 //! of the file. Readers seek directly to a thumbnail, frame or source tile.
 use std::{
     collections::BTreeMap,
-    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::Mutex,
 };
 
 use anyhow::{Context, Result, ensure};
+use astrae_io::File;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_SIDE: u32 = 8192;
@@ -164,7 +164,16 @@ impl Archive {
         let key = info.frames.get(index).context("Нет такого кадра")?;
         let bytes = self.get(key, 80 << 20)?;
         let size = info.width as usize * info.height as usize * 4;
+        #[cfg(not(target_arch = "wasm32"))]
         let pixels = zstd::bulk::decompress(&bytes, size)?;
+        #[cfg(target_arch = "wasm32")]
+        let pixels = {
+            let mut decoded = Vec::with_capacity(size);
+            ruzstd::decoding::StreamingDecoder::new(bytes.as_slice())?
+                .take(size as u64 + 1)
+                .read_to_end(&mut decoded)?;
+            decoded
+        };
         ensure!(pixels.len() == size, "Некорректный размер кадра");
         image::RgbaImage::from_raw(info.width, info.height, pixels).context("Повреждён кадр")
     }
@@ -227,6 +236,7 @@ impl<W: Write> Writer<W> {
         self.offset += size;
         Ok(())
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn rgba(&mut self, pixels: &[u8]) -> Result<String> {
         let key = format!("rgba/{}", blake3::hash(pixels).to_hex());
         if !self.contains(&key) {

@@ -1,0 +1,8 @@
+[package]
+name = "astrae-io"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys = "0.3"

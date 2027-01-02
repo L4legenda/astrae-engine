@@ -151,3 +151,18 @@ python ai-tests/editor/window-smoke.py "$bin\astrae-editor.exe" G:/Astrae-Editor
 | `ASTRAE_IMAGE_QA_EXAMPLE` | PNG с соседним файлом `.png.pastrae`, содержащим анимацию с различающимися кадрами |
 
 Без переменных с путями к исходным файлам соответствующие части графических сценариев пропускаются. Для ручной проверки узкого окна откройте снимки `42-min-zoom-transform`, `52-min-zoom-color`, `65-compact-layers-film` и `67-compact-copy`. Они показывают рабочую область 740 × 510 при масштабе интерфейса 150%.
+
+
+## Веб-плеер
+
+Соберите стандартный проект командой `cargo astrae web --project .` и [запустите локальный сервер](../docs/web.md). Для браузерной проверки установите playwright-core в каталог вне репозитория. На Windows с локальным Chrome можно запустить проверку так.
+
+~~~powershell
+$qa = Join-Path $env:TEMP "astrae-browser-check"
+npm.cmd install --prefix "$qa" playwright-core --ignore-scripts --no-audit --no-fund
+$env:NODE_PATH = Join-Path $qa "node_modules"
+$env:ASTRAE_CHROMIUM = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
+node ai-tests/web.cjs http://127.0.0.1:8080/ "$qa/scene.png"
+~~~
+
+Сценарий проверяет готовую сцену, ввод с клавиатуры и мыши, изменение размера окна и компиляцию шейдеров PBR, постобработки и SMAA через WebGPU. Затем он подставляет данные из [тестовой комнаты](room/room.json) в тот же плеер, проверяет столкновение с закрытой дверью, нажатие кнопки и проход в соседнее помещение. Отдельно проверяется сообщение при отсутствии WebGPU и повтор запуска после ошибки HTTP. Для замеров дождитесь прогрева сцены. Частота обновления монитора влияет на статистику при синхронизации.

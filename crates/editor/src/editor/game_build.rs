@@ -12,10 +12,18 @@ use std::io::{BufReader, Read};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Instant;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WebOpen {
+    Play,
+    Stats,
+    Folder,
+}
+
 pub(super) struct GameBuild {
     task: images::Task<String>,
     percent: Arc<AtomicU8>,
     started: Instant,
+    web: bool,
 }
 
 fn cargo_percent(line: &str) -> Option<u8> {
@@ -32,6 +40,72 @@ fn cargo_percent(line: &str) -> Option<u8> {
     let done = done.parse::<u32>().ok()?;
     let total = total.parse::<u32>().ok()?;
     (total > 0 && done <= total).then(|| ((100 * u64::from(done) / u64::from(total)).min(99)) as u8)
+}
+
+const WEB: &str = "dist/web";
+
+#[derive(Default)]
+enum WebProgress {
+    #[default]
+    Exporter,
+    Player,
+    Resources,
+}
+
+impl WebProgress {
+    fn update(&mut self, line: &str) -> Option<u8> {
+        if line.starts_with("Astrae Web · wasm32-") {
+            *self = Self::Player;
+            return Some(15);
+        }
+        if line.starts_with("Astrae Web · Упаковка") {
+            *self = Self::Resources;
+            return Some(80);
+        }
+        if let Some((done, total)) = line.strip_prefix("Astrae assets ")?.split_once('/') {
+            let done = done.parse::<u32>().ok()?;
+            let total = total.parse::<u32>().ok()?;
+            return (total > 0 && done <= total)
+                .then(|| 80 + (19 * u64::from(done) / u64::from(total)) as u8);
+        }
+        None
+    }
+
+    fn cargo(&self, n: u8) -> u8 {
+        match self {
+            Self::Exporter => (u16::from(n) * 15 / 100) as u8,
+            Self::Player => 15 + (u16::from(n) * 65 / 100) as u8,
+            Self::Resources => 80,
+        }
+    }
+}
+
+fn compile_web(dir: &Path, percent: &AtomicU8) -> Result<String> {
+    let player = crate::launch::default_player()?;
+    let engine = player
+        .ancestors()
+        .nth(3)
+        .filter(|p| p.join("crates/build/Cargo.toml").is_file())
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .ancestors()
+                .nth(2)
+                .unwrap()
+        });
+    ensure!(
+        engine.join(".cargo/config.toml").is_file(),
+        "Для веб-сборки нужны исходники Astrae"
+    );
+    let mut command = Command::new("cargo");
+    command
+        .args(["astrae", "web", "--project"])
+        .arg(dir.canonicalize()?);
+    run_build(command, engine, WEB, percent)?;
+    ensure!(
+        dir.join(WEB).join("index.html").is_file(),
+        "Сборка не создала index.html"
+    );
+    Ok(format!("Веб-версия собрана · 100% · {WEB}"))
 }
 
 fn compile(dir: &Path, percent: &AtomicU8) -> Result<String> {
@@ -121,6 +195,7 @@ fn run_build(
         .spawn()
         .context("Не удалось запустить сборку игры")?;
     drop(command);
+    let mut web = (destination == WEB).then(WebProgress::default);
     let mut tail = VecDeque::new();
     let mut bytes = Vec::new();
     let mut input = BufReader::new(reader).bytes();
@@ -137,7 +212,13 @@ fn run_build(
             }
         }
         let line = String::from_utf8_lossy(&bytes);
-        if let Some(n) = cargo_percent(&line) {
+        let progress = web
+            .as_mut()
+            .and_then(|phase| phase.update(&line))
+            .or_else(|| {
+                cargo_percent(&line).map(|n| web.as_ref().map_or(n, |phase| phase.cargo(n)))
+            });
+        if let Some(n) = progress {
             percent.fetch_max(n, Ordering::Relaxed);
         } else if !line.trim().is_empty() {
             if tail.len() == 24 {
@@ -175,14 +256,76 @@ impl Editor {
         let build = self.game_build.as_ref()?;
         let seconds = build.started.elapsed().as_secs();
         let percent = build.percent.load(Ordering::Relaxed);
+        let target = if build.web {
+            "для браузера"
+        } else {
+            "игры"
+        };
         Some(format!(
-            "Сборка игры… {percent}% · {}:{:02}",
+            "Сборка {target}… {percent}% · {}:{:02}",
             seconds / 60,
             seconds % 60
         ))
     }
 
     pub(crate) fn build_game(&mut self) -> Result<()> {
+        self.build_target(false)
+    }
+
+    pub(crate) fn build_web(&mut self) -> Result<()> {
+        self.build_target(true)
+    }
+
+    pub(crate) fn web_directory(&self) -> PathBuf {
+        self.manifest_path.with_file_name("dist").join("web")
+    }
+
+    pub(crate) fn open_web(&mut self, mode: WebOpen) -> Result<()> {
+        if crate::mcp::inspect::synthetic() {
+            crate::mcp::inspect::block("Открытие веб-сборки доступно только из редактора");
+            anyhow::bail!("Открытие веб-сборки доступно только из редактора");
+        }
+        ensure!(!self.building_game(), "Дождитесь завершения сборки");
+        let folder_path = self.web_directory();
+        ensure!(
+            folder_path.join("index.html").is_file(),
+            "Сначала соберите игру для браузера"
+        );
+        if mode == WebOpen::Folder {
+            return crate::project_manager::reveal_folder(&folder_path);
+        }
+        if self.web_preview.is_none() {
+            self.web_preview = Some(astrae_web::server::Server::preview(&folder_path)?);
+        }
+        let mut url = self.web_preview.as_ref().unwrap().url();
+        if mode == WebOpen::Stats {
+            url.push_str("?stats=1");
+        }
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = Command::new("rundll32.exe");
+            command.arg("url.dll,FileProtocolHandler");
+            command
+        };
+        #[cfg(target_os = "macos")]
+        let mut command = Command::new("/usr/bin/open");
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let mut command = Command::new("xdg-open");
+        let mut child = command
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("Откройте {url} в браузере"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        self.status = format!("Веб-версия · {url}");
+        Ok(())
+    }
+
+    fn build_target(&mut self, web: bool) -> Result<()> {
         if crate::mcp::inspect::synthetic() {
             crate::mcp::inspect::block("Сборка доступна только из редактора");
             anyhow::bail!("Сборка доступна только из редактора");
@@ -208,6 +351,11 @@ impl Editor {
         let percent = Arc::new(AtomicU8::new(0));
         let progress = percent.clone();
         let task = images::Task::spawn(self.images.wake.as_ref(), move || {
+            if web {
+                // The exporter cooks the image archives into the web package.
+                drop(transfer::Lock::idle(&root)?);
+                return compile_web(&dir, &progress);
+            }
             {
                 let _lock = transfer::Lock::idle(&root)?;
                 astrae_assets::images::cook_assets(&root)?;
@@ -225,8 +373,14 @@ impl Editor {
             task,
             percent,
             started: Instant::now(),
+            web,
         });
-        self.status = "Сборка игры…".into();
+        self.status = if web {
+            "Сборка для браузера…"
+        } else {
+            "Сборка игры…"
+        }
+        .into();
         Ok(())
     }
 
@@ -242,6 +396,21 @@ impl Editor {
             }
         }
     }
+}
+
+#[test]
+fn web_build_reports_player_and_packaging_separately() {
+    let mut phase = WebProgress::default();
+    assert!(phase.cargo(99) < 15);
+    assert_eq!(
+        phase.update("Astrae Web · wasm32-unknown-unknown"),
+        Some(15)
+    );
+    assert_eq!(phase.cargo(50), 47);
+    assert_eq!(phase.update("Astrae Web · Упаковка ресурсов"), Some(80));
+    assert_eq!(phase.update("Astrae assets 0/0"), None);
+    assert_eq!(phase.update("Astrae assets 5/4"), None);
+    assert_eq!(phase.update("Astrae assets 401/401"), Some(99));
 }
 
 #[test]

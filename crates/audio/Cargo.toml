@@ -9,6 +9,10 @@ preview = ["rodio/mp3"]
 
 [dependencies]
 anyhow.workspace = true
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rodio = { version = "0.22", default-features = false, features = ["playback", "vorbis", "hound"] }
 
 [dev-dependencies]

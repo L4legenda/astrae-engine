@@ -1,6 +1,8 @@
 [workspace]
 exclude = ["crates/vendor/photocraft"]
 members = [
+    "crates/io",
+    "crates/web",
     "crates/ecs",
     "crates/clock",
     "crates/physics",
@@ -34,6 +36,7 @@ edition = "2024"
 rust-version = "1.97.1"
 
 [workspace.dependencies]
+astrae-io = { path = "crates/io" }
 astrae-music = { path = "crates/music" }
 astrae-runtime = { path = "crates/runtime" }
 astrae-headless = { path = "crates/headless" }

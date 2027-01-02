@@ -5,7 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::bail;
+use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 use serde::Deserialize;
@@ -13,13 +15,16 @@ use serde::Deserialize;
 use crate::Assets;
 
 mod bounds;
+#[cfg(not(target_arch = "wasm32"))]
 mod fbx;
 mod glb;
 mod gradient;
+mod packed;
 pub use gradient::{ColorGradient, GradientView};
 mod pose;
 pub use bounds::MeshBounds;
 pub(crate) use bounds::StoredMesh;
+#[cfg(not(target_arch = "wasm32"))]
 pub use fbx::motion::MotionTarget;
 pub use pose::ModelPose;
 
@@ -46,18 +51,24 @@ fn track_file(inputs: &mut FileInputs, path: &Path) -> Option<PathBuf> {
         }
     }
     inputs.insert(requested);
-    let canonical = path.canonicalize().ok()?;
+    let canonical = astrae_io::canonicalize(path).ok()?;
     inputs.insert(canonical.clone());
     Some(canonical)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ModelId(pub usize);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, Deserialize,
+)]
 pub struct ModelMeshId(pub usize);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, Deserialize,
+)]
 pub struct PbrMaterialId(pub usize);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, Deserialize,
+)]
 pub struct TextureId(pub usize);
 
 #[derive(Default)]
@@ -68,7 +79,7 @@ pub(super) struct TextureRevision {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable, serde::Serialize, Deserialize)]
 pub struct ModelVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
@@ -80,7 +91,7 @@ pub struct ModelVertex {
     pub color: [f32; 4],
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, Deserialize)]
 pub struct MorphTarget {
     /// Vertex position displacements (mesh space).
     pub positions: Vec<[f32; 3]>,
@@ -88,7 +99,7 @@ pub struct MorphTarget {
     pub normals: Vec<[f32; 3]>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct ModelMesh {
     pub vertices: Vec<ModelVertex>,
     pub indices: Vec<u32>,
@@ -100,7 +111,7 @@ pub struct ModelMesh {
     pub default_weights: Vec<f32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AlphaMode {
     Opaque,
@@ -109,7 +120,7 @@ pub enum AlphaMode {
     Add,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct PbrMaterial {
     pub name: String,
     /// Linear RGB(A), multiplied with the base colour texture.
@@ -142,7 +153,7 @@ pub struct PbrMaterial {
     pub diffuse_fill: Option<DiffuseFill>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct DiffuseFill {
     /// Amount of the diffuse lighting blend, from 0 to 1.
     pub strength: f32,
@@ -152,7 +163,7 @@ pub struct DiffuseFill {
 }
 
 /// Procedural grid in the world XZ plane. Dimensions are in metres.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, Deserialize)]
 pub struct TileGrid {
     pub size: f32,
     pub joint_width: f32,
@@ -187,7 +198,7 @@ impl Default for PbrMaterial {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct Texture {
     pub label: String,
     pub width: u32,
@@ -197,13 +208,13 @@ pub struct Texture {
     pub srgb: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct ModelPrimitive {
     pub mesh: ModelMeshId,
     pub material: PbrMaterialId,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct ModelNode {
     pub name: String,
     pub parent: Option<usize>,
@@ -219,20 +230,20 @@ pub struct ModelNode {
     pub weights: Vec<f32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct ModelSkin {
     /// Node indices of the joints, in skin order.
     pub joints: Vec<usize>,
     pub inverse_bind: Vec<Mat4>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 pub enum AnimationInterpolation {
     Linear,
     Step,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub enum AnimationValues {
     Translations(Vec<Vec3>),
     Rotations(Vec<Quat>),
@@ -241,7 +252,7 @@ pub enum AnimationValues {
     Weights(Vec<Vec<f32>>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct AnimationChannel {
     pub node: usize,
     pub times: Vec<f32>,
@@ -249,7 +260,7 @@ pub struct AnimationChannel {
     pub interpolation: AnimationInterpolation,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct ModelAnimation {
     pub name: String,
     pub channels: Vec<AnimationChannel>,
@@ -262,7 +273,7 @@ pub struct NodePose {
     pub scale: Vec3,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, Deserialize)]
 pub struct Model {
     pub name: String,
     pub nodes: Vec<ModelNode>,
@@ -769,8 +780,7 @@ impl Assets {
     /// Load an image file as a texture. Repeated loads of the same path and
     /// colour space share one texture.
     pub fn load_texture_file(&mut self, path: &Path, srgb: bool) -> Result<TextureId> {
-        let canonical = path
-            .canonicalize()
+        let canonical = astrae_io::canonicalize(path)
             .with_context(|| format!("resolving texture {}", path.display()))?;
         self.load_canonical_texture(canonical, srgb)
     }
@@ -892,7 +902,7 @@ impl Assets {
         use crate::files::ModelFormat;
         let format = ModelFormat::of_path(canonical)
             .with_context(|| format!("unsupported model format: {}", canonical.display()))?;
-        let bytes = std::fs::read(canonical)
+        let bytes = astrae_io::read(canonical)
             .with_context(|| format!("reading model {}", canonical.display()))?;
         let name = canonical
             .file_stem()
@@ -944,14 +954,12 @@ pub fn external_texture_paths(path: &Path) -> Result<Vec<PathBuf>> {
     let Some(format) = ModelFormat::of_path(path) else {
         return Ok(Vec::new());
     };
-    let bytes = std::fs::read(path)?;
+    let bytes = astrae_io::read(path)?;
     let parent = path.parent().unwrap_or(Path::new("."));
     let canonical = |relative: &str| {
-        parent
-            .join(relative)
-            .canonicalize()
+        astrae_io::canonicalize(parent.join(relative))
             .ok()
-            .filter(|path| path.is_file())
+            .filter(|path| astrae_io::is_file(path))
     };
     match format {
         ModelFormat::Glb => {
@@ -969,33 +977,38 @@ pub fn external_texture_paths(path: &Path) -> Result<Vec<PathBuf>> {
                 .collect())
         }
         ModelFormat::Fbx => {
-            let model = ufbx::load_memory(
-                &bytes,
-                ufbx::LoadOpts {
-                    file_format: ufbx::FileFormat::Fbx,
-                    ignore_geometry: true,
-                    ignore_animation: true,
-                    load_external_files: false,
-                    node_depth_limit: 256,
-                    ..Default::default()
-                },
-            )
-            .map_err(|error| {
-                anyhow::anyhow!("reading FBX {}: {}", path.display(), error.description)
-            })?;
-            let model: &ufbx::Scene = &model;
-            Ok(model
-                .textures
-                .iter()
-                .filter(|texture| {
-                    texture.content.is_empty()
-                        && texture
-                            .video
-                            .as_deref()
-                            .is_none_or(|video| video.content.is_empty())
-                })
-                .filter_map(|texture| canonical(&texture.relative_filename.replace('\\', "/")))
-                .collect())
+            #[cfg(target_arch = "wasm32")]
+            return Ok(Vec::new());
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let model = ufbx::load_memory(
+                    &bytes,
+                    ufbx::LoadOpts {
+                        file_format: ufbx::FileFormat::Fbx,
+                        ignore_geometry: true,
+                        ignore_animation: true,
+                        load_external_files: false,
+                        node_depth_limit: 256,
+                        ..Default::default()
+                    },
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("reading FBX {}: {}", path.display(), error.description)
+                })?;
+                let model: &ufbx::Scene = &model;
+                Ok(model
+                    .textures
+                    .iter()
+                    .filter(|texture| {
+                        texture.content.is_empty()
+                            && texture
+                                .video
+                                .as_deref()
+                                .is_none_or(|video| video.content.is_empty())
+                    })
+                    .filter_map(|texture| canonical(&texture.relative_filename.replace('\\', "/")))
+                    .collect())
+            }
         }
     }
 }

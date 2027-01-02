@@ -2,10 +2,11 @@
 fn external_project_thumbnails_use_materials() {
     let fixture = crate::checks::external_project::fixture();
     let root = fixture.root;
-    let mut assets = Assets::default();
+    let mut cache = PreviewCache::default();
     for name in &fixture.cases.scenes {
         let start = std::time::Instant::now();
-        let image = thumbnail_with_assets(&root, Path::new(name), Kind::Scene, &mut assets)
+        let image = cache
+            .render(&root, Path::new(name), Kind::Scene, None, None)
             .unwrap_or_else(|error| panic!("{name}: thumbnail · {error:#}"));
         eprintln!("{name}: {:?}", start.elapsed());
         assert_eq!(image.resolution(), [WIDTH, HEIGHT]);
@@ -31,10 +32,39 @@ fn external_project_thumbnails_use_materials() {
     // Textured model cards use the same material-aware path.
     for name in &fixture.cases.models {
         let start = std::time::Instant::now();
-        let image = thumbnail_with_assets(&root, Path::new(name), Kind::Model, &mut assets)
+        let image = cache
+            .render(&root, Path::new(name), Kind::Model, None, None)
             .unwrap_or_else(|error| panic!("{name}: model thumbnail · {error:#}"));
         eprintln!("{name}: {:?}", start.elapsed());
         save_fixture_thumbnail(&image, name, "model-");
+    }
+}
+
+#[test]
+#[ignore = "requires a graphics device"]
+fn scene_card_renders_an_authored_camera() {
+    use astrae_render::platform_instance;
+    let fixture = crate::checks::external_project::fixture();
+    let name =
+        std::env::var("ASTRAE_TEST_SCENE").unwrap_or_else(|_| fixture.cases.scenes[0].clone());
+    let path = resolve_asset(&fixture.root, Path::new(&name)).unwrap();
+    let doc = Document::open(&path, &fixture.root).unwrap();
+    let gpu = pollster::block_on(Gpu::new(&platform_instance(), None, false)).unwrap();
+    let mut scene = PreviewScene::default();
+    let image = scene
+        .thumbnail(&gpu, &fixture.root, &doc, [356, 222])
+        .unwrap();
+    assert_eq!(image.resolution(), [356, 222]);
+    save_fixture_thumbnail(&image, &name, "camera-");
+    if let Some(path) = std::env::var_os("ASTRAE_PREVIEW_OUT") {
+        let large = scene
+            .thumbnail(&gpu, &fixture.root, &doc, [1600, 1000])
+            .unwrap();
+        let raw = large.pixels().iter().flat_map(|p| p.to_array()).collect();
+        image::RgbaImage::from_raw(1600, 1000, raw)
+            .unwrap()
+            .save(path)
+            .unwrap();
     }
 }
 
@@ -81,7 +111,8 @@ fn save_fixture_thumbnail(image: &egui::ColorImage, name: &str, prefix: &str) {
         .iter()
         .flat_map(|pixel| pixel.to_array())
         .collect();
-    image::RgbaImage::from_raw(WIDTH as u32, HEIGHT as u32, raw)
+    let [width, height] = image.resolution();
+    image::RgbaImage::from_raw(width as u32, height as u32, raw)
         .unwrap()
         .save(out)
         .unwrap();

@@ -208,19 +208,23 @@ fn surface_coords(p: SurfaceVertex, second: bool) -> Coords {
 
 fn surface_image(image: texture_2d<f32>, p: Coords) -> vec4<f32> {
     let z = textureSample(image, material_sampler, p.uv);
+    let dx = dpdx(p.sides);
+    let dy = dpdy(p.sides);
     if (p.weights.z >= 1.0) { return z; }
     return z * p.weights.z
-        + textureSample(image, material_sampler, p.sides.xy) * p.weights.x
-        + textureSample(image, material_sampler, p.sides.zw) * p.weights.y;
+        + textureSampleGrad(image, material_sampler, p.sides.xy, dx.xy, dy.xy) * p.weights.x
+        + textureSampleGrad(image, material_sampler, p.sides.zw, dx.zw, dy.zw) * p.weights.y;
 }
 
 fn extra_map(layer: f32, p: Coords) -> vec4<f32> {
     if (layer < 0.) { return vec4<f32>(1.); }
     let z = textureSample(surface_maps, material_sampler, p.uv, i32(layer));
+    let dx = dpdx(p.sides);
+    let dy = dpdy(p.sides);
     if (p.weights.z >= 1.0) { return z; }
     return z * p.weights.z
-        + textureSample(surface_maps, material_sampler, p.sides.xy, i32(layer)) * p.weights.x
-        + textureSample(surface_maps, material_sampler, p.sides.zw, i32(layer)) * p.weights.y;
+        + textureSampleGrad(surface_maps, material_sampler, p.sides.xy, i32(layer), dx.xy, dy.xy) * p.weights.x
+        + textureSampleGrad(surface_maps, material_sampler, p.sides.zw, i32(layer), dx.zw, dy.zw) * p.weights.y;
 }
 
 fn surface_channel(texel: vec4<f32>, channel: f32) -> f32 {
@@ -570,8 +574,9 @@ fn fs_surface(p: SurfaceVertex, @builtin(front_facing) front: bool) -> @location
     let t2 = surface_coords(p,true);
     var image = surface_image(base_color_texture,t);
     if (s.msdf.x > 0.) {image = vec4<f32>(1.);}
-    if (!face && material.surface_options.y > 0.) {
-        image = textureSample(back_face_texture,material_sampler,vec2<f32>(1.-t.uv.x,t.uv.y));
+    if (material.surface_options.y > 0.) {
+        let back = textureSample(back_face_texture,material_sampler,vec2<f32>(1.-t.uv.x,t.uv.y));
+        image = select(back,image,face);
     }
     let sampled = material.base_color * image * p.color;
     var alpha = surface_alpha(p,sampled,t);

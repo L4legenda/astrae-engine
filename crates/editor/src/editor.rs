@@ -40,6 +40,7 @@ use crate::{
     project_manifest::Manifest,
 };
 use deletion::BrowserDeletion;
+pub(crate) use game_build::WebOpen;
 use player::PreviewProcess;
 
 pub use browser::Browser;
@@ -128,6 +129,7 @@ pub struct Editor {
     play: Option<PreviewProcess>,
     hair_drafts: Vec<hair::Draft>,
     game_build: Option<game_build::GameBuild>,
+    web_preview: Option<astrae_web::server::Server>,
     player: Option<PathBuf>,
     scanner: Arc<Mutex<Scanner>>,
     pub(crate) deletion: BrowserDeletion,
@@ -210,6 +212,7 @@ impl Editor {
             play: None,
             hair_drafts: Vec::new(),
             game_build: None,
+            web_preview: None,
             player,
             scanner: Arc::new(Mutex::new(scanner)),
             deletion: BrowserDeletion::default(),

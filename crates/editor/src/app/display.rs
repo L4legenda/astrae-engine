@@ -117,6 +117,9 @@ impl Display {
             });
         }
         theme::style(&context);
+        if !manager {
+            crate::thumbnails::install_gpu(&context, gpu);
+        }
         let input = egui_winit::State::new(
             context.clone(),
             egui::ViewportId::ROOT,

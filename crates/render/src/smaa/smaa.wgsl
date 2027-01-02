@@ -194,10 +194,10 @@ fn luma_edge_detection_fragment_main(in: EdgeDetectionVaryings) -> @location(0) 
 
     // Calculate luma:
     let weights = vec3(0.2126, 0.7152, 0.0722);
-    let L = dot(textureSample(color_texture, linear_sampler, in.tex_coord).rgb, weights);
+    let L = dot(textureSampleLevel(color_texture, linear_sampler, in.tex_coord, 0.0).rgb, weights);
 
-    let Lleft = dot(textureSample(color_texture, linear_sampler, in.offset_0.xy).rgb, weights);
-    let Ltop  = dot(textureSample(color_texture, linear_sampler, in.offset_0.zw).rgb, weights);
+    let Lleft = dot(textureSampleLevel(color_texture, linear_sampler, in.offset_0.xy, 0.0).rgb, weights);
+    let Ltop  = dot(textureSampleLevel(color_texture, linear_sampler, in.offset_0.zw, 0.0).rgb, weights);
 
     // We do the usual threshold:
     var delta: vec4<f32> = vec4(abs(L - vec2(Lleft, Ltop)), 0.0, 0.0);
@@ -209,16 +209,16 @@ fn luma_edge_detection_fragment_main(in: EdgeDetectionVaryings) -> @location(0) 
     }
 
     // Calculate right and bottom deltas:
-    let Lright  = dot(textureSample(color_texture, linear_sampler, in.offset_1.xy).rgb, weights);
-    let Lbottom = dot(textureSample(color_texture, linear_sampler, in.offset_1.zw).rgb, weights);
+    let Lright  = dot(textureSampleLevel(color_texture, linear_sampler, in.offset_1.xy, 0.0).rgb, weights);
+    let Lbottom = dot(textureSampleLevel(color_texture, linear_sampler, in.offset_1.zw, 0.0).rgb, weights);
     delta = vec4(delta.xy, abs(L - vec2(Lright, Lbottom)));
 
     // Calculate the maximum delta in the direct neighborhood:
     var max_delta = max(delta.xy, delta.zw);
 
     // Calculate left-left and top-top deltas:
-    let Lleftleft = dot(textureSample(color_texture, linear_sampler, in.offset_2.xy).rgb, weights);
-    let Ltoptop   = dot(textureSample(color_texture, linear_sampler, in.offset_2.zw).rgb, weights);
+    let Lleftleft = dot(textureSampleLevel(color_texture, linear_sampler, in.offset_2.xy, 0.0).rgb, weights);
+    let Ltoptop   = dot(textureSampleLevel(color_texture, linear_sampler, in.offset_2.zw, 0.0).rgb, weights);
     delta = vec4(delta.xy, abs(vec2(Lleft, Ltop) - vec2(Lleftleft, Ltoptop)));
 
     // Calculate the final maximum delta:

@@ -71,6 +71,25 @@ fn preview_editor() -> (tempfile::TempDir, Editor) {
 }
 
 #[test]
+fn web_build_does_not_start_with_unsaved_scenes_or_without_a_preview() {
+    let (_project, mut editor) = preview_editor();
+    assert!(
+        editor
+            .build_web()
+            .unwrap_err()
+            .to_string()
+            .contains("Сохраните")
+    );
+    assert!(!editor.building_game());
+    use crate::editor::WebOpen;
+    for action in [WebOpen::Play, WebOpen::Stats, WebOpen::Folder] {
+        assert!(editor.open_web(action).is_err());
+    }
+    assert!(editor.web_preview.is_none());
+    assert!(!editor.web_directory().exists());
+}
+
+#[test]
 fn play_active_scene_bypasses_menu_without_changing_f5() {
     use playback::LaunchMode;
     let (project, mut editor) = preview_editor();

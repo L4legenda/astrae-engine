@@ -2,7 +2,7 @@
 //! Validate it in isolation before adding the function to the forward shader.
 //! This keeps the binding layout, geometry, other passes and loop bounds private.
 use anyhow::{Result, anyhow, ensure};
-use wgpu::naga::{
+use naga::{
     front::wgsl,
     valid::{Capabilities, ValidationFlags, Validator},
 };

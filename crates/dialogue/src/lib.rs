@@ -581,10 +581,10 @@ impl Content {
     }
     pub fn read(root: &Path, relative: &Path) -> Result<Self, String> {
         let path = checked_path(root, relative)?;
-        if fs::metadata(&path).map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
+        if astrae_io::metadata(&path).map_err(|e| e.to_string())?.len() > 8 * 1024 * 1024 {
             return Err("Документ превышает 8 МБ".into());
         }
-        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        let bytes = astrae_io::read(path).map_err(|e| e.to_string())?;
         let mut content = if relative
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("dialog"))
@@ -671,20 +671,16 @@ pub(crate) fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf, Stri
     if !safe_relative(&relative.to_string_lossy()) {
         return Err("Недопустимый путь документа".into());
     }
-    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    let root = astrae_io::canonicalize(root).map_err(|e| e.to_string())?;
     let path = root.join(relative);
     if path.is_symlink() {
         return Err("Недопустимая ссылка на документ".into());
     }
-    let parent = path
-        .parent()
-        .ok_or("Нет папки документа")?
-        .canonicalize()
+    let parent = astrae_io::canonicalize(path.parent().ok_or("Нет папки документа")?)
         .map_err(|e| e.to_string())?;
     if !parent.starts_with(&root)
-        || (path.exists()
-            && !path
-                .canonicalize()
+        || (astrae_io::exists(&path)
+            && !astrae_io::canonicalize(&path)
                 .map_err(|e| e.to_string())?
                 .starts_with(&root))
     {
@@ -849,10 +845,10 @@ impl DialogueLibrary {
 
 fn read_bytes(root: &Path, path: &Path) -> io::Result<Vec<u8>> {
     let file = checked_path(root, path).map_err(io::Error::other)?;
-    if file.metadata()?.len() > 8 * 1024 * 1024 {
+    if astrae_io::metadata(&file)?.len() > 8 * 1024 * 1024 {
         return Err(io::Error::other("Dialogue file exceeds 8 MiB"));
     }
-    std::fs::read(file)
+    astrae_io::read(file)
 }
 
 #[cfg(test)]

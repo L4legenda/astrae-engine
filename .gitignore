@@ -1,6 +1,7 @@
 # Local Cargo overrides and build output.
 /.cargo/local.toml
 /target/
+/dist/web/
 
 # Generated captures.
 /screenshots/

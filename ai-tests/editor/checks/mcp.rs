@@ -418,6 +418,12 @@ fn synthetic_live_input_cannot_close_a_clean_tab_or_write_a_project_file() {
     ed.create();
     assert_eq!(ed.tabs.len(), 1);
     assert!(ed.save(0, "Copy.scene".into()).is_err());
+    assert!(ed.build_web().is_err());
+    use crate::editor::WebOpen;
+    for action in [WebOpen::Play, WebOpen::Stats, WebOpen::Folder] {
+        assert!(ed.open_web(action).is_err());
+    }
+    assert!(!ed.building_game());
     assert!(layout.end(&ctx, ed, [1200, 720], 1.).is_some());
     assert!(!inspect::synthetic());
     assert!(!ed.root.join("Copy.scene").exists());

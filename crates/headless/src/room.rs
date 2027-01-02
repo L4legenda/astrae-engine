@@ -84,7 +84,7 @@ impl BoxSpec {
 }
 
 pub fn load(path: &Path, assets: &mut Assets) -> Result<Runtime> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = astrae_io::read(path).with_context(|| format!("reading {}", path.display()))?;
     let room: Room =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     room.build(assets)

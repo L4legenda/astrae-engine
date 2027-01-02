@@ -5,6 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+web-time = "1"
+naga = { version = "30", features = ["wgsl-in"] }
 serde = { version = "1", features = ["derive"] }
 anyhow.workspace = true
 astrae-assets.workspace = true
@@ -14,6 +16,9 @@ half = "2"
 image = { version = "0.25", default-features = false, features = ["hdr", "exr"] }
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 wgpu.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { workspace = true, features = ["webgpu"] }
 
 [dev-dependencies]
 pollster = "0.4"

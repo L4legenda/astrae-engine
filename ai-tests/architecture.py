@@ -107,7 +107,11 @@ def verify():
         raise ValueError(f"MCP simulation must be windowless: {attached}")
     if "astrae-headless" not in closure("astrae-mcp"):
         raise ValueError("Use the headless session for MCP simulation")
-    for name in ("astrae-clock", "astrae-ecs", "astrae-navigation", "bevy-scene-format"):
+    if attached := closure("bevy-scene-format") - {"astrae-io"}:
+        raise ValueError(f"Scene I/O must stay independent of higher engine layers: {attached}")
+    if attached := closure("astrae-web") & (optional | bridge | {"astrae-platform", "astrae-paint"}):
+        raise ValueError(f"The standard web player pulls in optional or desktop dependencies: {attached}")
+    for name in ("astrae-clock", "astrae-ecs", "astrae-navigation", "astrae-io"):
         if closure(name):
             raise ValueError(f"{name} must stay independent of higher engine layers")
     print(f"{len(packages)} engine packages, default runtime imports {sorted(runtime)}")

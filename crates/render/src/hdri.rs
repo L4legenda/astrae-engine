@@ -54,7 +54,7 @@ pub fn load(
 ) -> Result<Option<EnvironmentMaps>> {
     if let Some(asset) = asset {
         let resolved = resolve(root, &asset.asset)?;
-        let bytes = std::fs::read(&resolved)
+        let bytes = astrae_assets::io::read(&resolved)
             .with_context(|| format!("reading HDRI {}", resolved.display()))?;
         let extension = resolved
             .extension()
@@ -71,8 +71,8 @@ pub fn load(
                 .and_then(|name| name.strip_suffix(".specular.ktx2"))
             {
                 let diffuse = resolved.with_file_name(format!("{prefix}.diffuse.ktx2"));
-                if diffuse.is_file() {
-                    EnvironmentCube::from_ktx2(&std::fs::read(resolve(root, &diffuse)?)?)?
+                if astrae_assets::io::is_file(&diffuse) {
+                    EnvironmentCube::from_ktx2(&astrae_assets::io::read(resolve(root, &diffuse)?)?)?
                 } else {
                     EnvironmentCube::from_ktx2(&bytes)?
                 }
@@ -96,8 +96,8 @@ pub fn load(
     let cube = |kind: &str| -> Result<EnvironmentCube> {
         let path = PathBuf::from(format!("hdri/editor/{}.{kind}.ktx2", preset.name()));
         let path = resolve(root, &path)?;
-        let bytes =
-            std::fs::read(&path).with_context(|| format!("reading HDRI {}", path.display()))?;
+        let bytes = astrae_assets::io::read(&path)
+            .with_context(|| format!("reading HDRI {}", path.display()))?;
         EnvironmentCube::from_ktx2(&bytes)
             .with_context(|| format!("decoding HDRI {}", path.display()))
     };
@@ -109,10 +109,8 @@ pub fn load(
 }
 
 fn resolve(root: &Path, path: &Path) -> Result<PathBuf> {
-    let root = root.canonicalize()?;
-    let resolved = root
-        .join(path)
-        .canonicalize()
+    let root = astrae_assets::io::canonicalize(root)?;
+    let resolved = astrae_assets::io::canonicalize(root.join(path))
         .with_context(|| format!("finding HDRI asset {}", path.display()))?;
     ensure!(
         resolved.starts_with(&root),
@@ -324,19 +322,25 @@ fn irradiance(source: &Panorama) -> [Vec3; 9] {
 }
 
 fn face_bytes(size: u32, color: impl Fn(u32, Vec3) -> Vec3 + Sync) -> Vec<u8> {
+    let render = |face| {
+        let mut bytes = Vec::with_capacity((size * size * 8) as usize);
+        for y in 0..size {
+            for x in 0..size {
+                pack(color(face, cube_direction(face, x, y, size)), &mut bytes);
+            }
+        }
+        bytes
+    };
+    #[cfg(target_arch = "wasm32")]
+    {
+        (0..6).flat_map(render).collect()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     std::thread::scope(|scope| {
         let jobs: Vec<_> = (0..6)
             .map(|face| {
-                let color = &color;
-                scope.spawn(move || {
-                    let mut bytes = Vec::with_capacity((size * size * 8) as usize);
-                    for y in 0..size {
-                        for x in 0..size {
-                            pack(color(face, cube_direction(face, x, y, size)), &mut bytes);
-                        }
-                    }
-                    bytes
-                })
+                let render = &render;
+                scope.spawn(move || render(face))
             })
             .collect();
         jobs.into_iter()

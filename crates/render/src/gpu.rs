@@ -4,7 +4,9 @@ use anyhow::{Context, Result};
 
 /// Create an instance using the native backend supported by the application.
 pub fn platform_instance() -> wgpu::Instance {
-    let backend = if cfg!(target_os = "macos") {
+    let backend = if cfg!(target_arch = "wasm32") {
+        wgpu::Backends::BROWSER_WEBGPU
+    } else if cfg!(target_os = "macos") {
         wgpu::Backends::METAL
     } else {
         wgpu::Backends::VULKAN

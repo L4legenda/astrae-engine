@@ -9,6 +9,26 @@ mod skin;
 #[cfg(test)]
 mod tests;
 
+pub(super) fn variant_count(path: &Path) -> Result<usize> {
+    let root = asset_root(path);
+    let mut inputs = FileInputs::new();
+    let settings = settings::Settings::find(&root, path, &mut inputs)?;
+    let Some(dir) = settings.and_then(|s| s.profiles) else {
+        return Ok(1);
+    };
+    let sidecar = dir
+        .join(path.file_name().context("Missing FBX name")?)
+        .with_extension("json");
+    let data = std::fs::read(input(&root, &sidecar, &mut inputs)?)?;
+    let profiles: Vec<profile::Profile> = serde_json::from_slice(&data)?;
+    ensure!(
+        !profiles.is_empty(),
+        "No FBX profiles for {}",
+        path.display()
+    );
+    Ok(profiles.len())
+}
+
 fn read_scene(path: &Path, bytes: &[u8], motion_only: bool) -> Result<ufbx::SceneRoot> {
     ufbx::load_memory(
         bytes,

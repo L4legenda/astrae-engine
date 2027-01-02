@@ -13,15 +13,30 @@ use std::{
 #[cfg(test)]
 use crate::model_preview::{HEIGHT, WIDTH};
 use crate::model_preview::{load_model_drawables, render};
+use crate::preview::PreviewScene;
 use anyhow::{Context as _, Result, ensure};
 use astrae_assets::{
     Assets,
     authoring::{Document, resolve_asset},
 };
+use astrae_render::Gpu;
 use egui::{ColorImage, Context, TextureHandle};
 use glam::Mat4;
 
 const UPLOADS_PER_FRAME: usize = 4;
+
+fn gpu_key() -> egui::Id {
+    egui::Id::unique("asset-card-gpu")
+}
+
+pub(crate) fn install_gpu(ctx: &Context, gpu: &Gpu) {
+    let shared = Arc::new(Gpu {
+        adapter: gpu.adapter.clone(),
+        device: gpu.device.clone(),
+        queue: gpu.queue.clone(),
+    });
+    ctx.data_mut(|data| data.insert_temp(gpu_key(), shared));
+}
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -209,7 +224,8 @@ impl Thumbnails {
         kind: Kind,
         scene: Option<&crate::editor::Tab>,
     ) -> Option<&TextureHandle> {
-        let revision = scene.map(|tab| (tab.id, tab.scene_revision));
+        // A change to the camera or lighting can leave static geometry untouched.
+        let revision = scene.map(|tab| (tab.id, tab.draft_revision()));
         if self
             .entries
             .get(path)
@@ -223,6 +239,7 @@ impl Thumbnails {
             let (jobs, waiting) = mpsc::sync_channel::<Job>(24);
             let (finished, completed) = mpsc::channel();
             let ctx = ctx.clone();
+            let gpu = ctx.data(|data| data.get_temp::<Arc<Gpu>>(gpu_key()));
             let generation = Arc::new(AtomicU64::new(self.generation));
             let current = generation.clone();
             std::thread::spawn(move || {
@@ -231,8 +248,19 @@ impl Thumbnails {
                 let mut cached_root = PathBuf::new();
                 let mut cached_revision = u64::MAX;
                 let mut cached_folder = PathBuf::new();
-                let mut cached_assets = Assets::default();
-                for job in waiting {
+                let mut cache = PreviewCache::default();
+                loop {
+                    // Only the uploaded cards need to survive closing the drawer.
+                    // Release the GPU scene and decoded models after an idle burst.
+                    let job = match waiting.recv_timeout(Duration::from_secs(5)) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            cache = PreviewCache::default();
+                            let Ok(job) = waiting.recv() else { break };
+                            job
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     if job.generation != current.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -244,13 +272,15 @@ impl Thumbnails {
                         cached_root.clone_from(&job.root);
                         cached_revision = job.revision;
                         cached_folder = folder;
-                        cached_assets = Assets::default();
+                        cache = PreviewCache::default();
                     }
-                    let pixels = if let Some(doc) = job.scene {
-                        scene_thumbnail(&job.root, &doc, &mut cached_assets)
-                    } else {
-                        thumbnail_with_assets(&job.root, &job.path, job.kind, &mut cached_assets)
-                    };
+                    let pixels = cache.render(
+                        &job.root,
+                        &job.path,
+                        job.kind,
+                        job.scene.as_deref(),
+                        gpu.as_deref(),
+                    );
                     if job.generation != current.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -311,27 +341,54 @@ impl Thumbnails {
 
 #[cfg(test)]
 fn thumbnail(root: &Path, relative: &Path, kind: Kind) -> Result<ColorImage> {
-    let mut assets = Assets::default();
-    thumbnail_with_assets(root, relative, kind, &mut assets)
+    PreviewCache::default().render(root, relative, kind, None, None)
 }
 
-fn thumbnail_with_assets(
-    root: &Path,
-    relative: &Path,
-    kind: Kind,
-    assets: &mut Assets,
-) -> Result<ColorImage> {
-    let path = resolve_asset(root, relative)?;
-    if matches!(kind, Kind::Image) {
-        return crate::editor::images::decode(&path, [356, 222]);
+#[derive(Default)]
+struct PreviewCache {
+    assets: Assets,
+    scene: Option<Box<PreviewScene>>,
+}
+
+impl PreviewCache {
+    fn render(
+        &mut self,
+        root: &Path,
+        relative: &Path,
+        kind: Kind,
+        open: Option<&Document>,
+        gpu: Option<&Gpu>,
+    ) -> Result<ColorImage> {
+        if let Some(doc) = open {
+            return self.scene(root, doc, gpu);
+        }
+        let path = resolve_asset(root, relative)?;
+        if matches!(kind, Kind::Image) {
+            return crate::editor::images::decode(&path, [356, 222]);
+        }
+        ensure!(path.metadata()?.len() <= 64 << 20, "Файл больше 64 МиБ");
+        if matches!(kind, Kind::Model) {
+            let drawables = load_model_drawables(&mut self.assets, &path, Mat4::IDENTITY, None)?;
+            render(&self.assets, &drawables, false)
+        } else {
+            let doc = Document::open(&path, root).context("Не удалось открыть сцену")?;
+            self.scene(root, &doc, gpu)
+        }
     }
-    ensure!(path.metadata()?.len() <= 64 << 20, "Файл больше 64 МиБ");
-    if matches!(kind, Kind::Model) {
-        let drawables = load_model_drawables(assets, &path, Mat4::IDENTITY, None)?;
-        render(assets, &drawables, false)
-    } else {
-        let doc = Document::open(&path, root).context("Не удалось открыть сцену")?;
-        scene_thumbnail(root, &doc, assets)
+
+    fn scene(&mut self, root: &Path, doc: &Document, gpu: Option<&Gpu>) -> Result<ColorImage> {
+        if let Some(gpu) = gpu
+            && doc.nodes.iter().any(|node| node.camera.is_some())
+            && let Ok(image) = self.scene.get_or_insert_with(Default::default).thumbnail(
+                gpu,
+                root,
+                doc,
+                [356, 222],
+            )
+        {
+            return Ok(image);
+        }
+        scene_thumbnail(root, doc, &mut self.assets)
     }
 }
 
@@ -370,7 +427,7 @@ fn scene_thumbnail(root: &Path, doc: &Document, assets: &mut Assets) -> Result<C
 
 /// Scene thumbnails show the interior like a cutaway; ceilings would hide it.
 fn is_ceiling(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
+    let name = name.to_lowercase();
     name.contains("ceiling") || name.contains("потолок") || name.contains("roof")
 }
 

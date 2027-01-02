@@ -528,8 +528,8 @@ fn blend_state(blend: Blend) -> wgpu::BlendState {
     }
 }
 
-/// The four combinations of faded alpha and reflected winding are resolved
-/// lazily. Material edits replace Authored, invalidating just its own handles.
+/// The four combinations of faded alpha and reflected winding share the
+/// pipeline cache. Material edits invalidate only the edited surface's handles.
 #[derive(Clone, Copy)]
 pub(super) struct Variant {
     faded: bool,

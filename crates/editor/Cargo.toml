@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 astrae-build = { path = "../build" }
+astrae-web = { path = "../web" }
 astrae-paint = { path = "../paint" }
 astrae-audio = { path = "../audio", features = ["preview"] }
 astrae-music.workspace = true

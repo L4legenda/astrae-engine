@@ -124,6 +124,78 @@ fn model_toolbar(ui: &mut Ui, editor: &mut Editor, view: &View, model: &mut View
         .on_hover_text(format!("{name}\n{note}"));
 }
 
+fn web_menu(ui: &mut Ui, editor: &mut Editor) {
+    use crate::{components::menu, editor::WebOpen, mcp::inspect};
+
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(34., 30.), egui::Sense::hover());
+    let button = Button::flat_icon(Icon::Globe, "Веб-версия")
+        .tooltip("Собрать и открыть игру в браузере")
+        .icon_size(17.)
+        .tint(if editor.building_game() { MUTED } else { TEXT })
+        .show_at(ui, rect, "scene.web");
+    inspect::response(ui, "scene.web", "button", &button);
+    menu::popup(&button).width(242.).show(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        menu::header(ui, "ВЕБ-ВЕРСИЯ");
+        let path = editor.web_directory();
+        let ready = path.join("index.html").is_file() && path.join("game.json").is_file();
+        let build = ui
+            .add_enabled(
+                !editor.playing() && !editor.building_game(),
+                Button::menu(Icon::Hammer, "Собрать для браузера", ""),
+            )
+            .on_hover_text("Собрать сохранённые файлы проекта в dist/web")
+            .on_disabled_hover_text("Дождитесь завершения сборки или остановите игру");
+        inspect::response(ui, "scene.web.build", "button", &build);
+        if build.clicked() {
+            ui.close();
+            let result = editor.build_web();
+            editor.report(result);
+        }
+        for (id, icon, label, mode, tip) in [
+            (
+                "scene.web.open",
+                Icon::Play,
+                "Открыть в браузере",
+                WebOpen::Play,
+                "Запустить готовую сборку на локальном сервере",
+            ),
+            (
+                "scene.web.stats",
+                Icon::Monitor,
+                "Открыть со счётчиком FPS",
+                WebOpen::Stats,
+                "Показать частоту кадров, разрешение и время кадра",
+            ),
+            (
+                "scene.web.folder",
+                Icon::Folder,
+                "Показать в папке",
+                WebOpen::Folder,
+                "Открыть папку dist/web",
+            ),
+        ] {
+            let action = ui
+                .add_enabled(
+                    ready && !editor.building_game(),
+                    Button::menu(icon, label, ""),
+                )
+                .on_hover_text(tip)
+                .on_disabled_hover_text(if ready {
+                    "Дождитесь завершения сборки"
+                } else {
+                    "Сначала соберите игру для браузера"
+                });
+            inspect::response(ui, id, "button", &action);
+            if action.clicked() {
+                ui.close();
+                let result = editor.open_web(mode);
+                editor.report(result);
+            }
+        }
+    });
+}
+
 pub(super) fn toolbar(
     ui: &mut Ui,
     top: f32,
@@ -225,6 +297,7 @@ pub(super) fn toolbar(
                 });
             let playing = editor.playing();
             if !has_scene && !playing {
+                web_menu(ui, editor);
                 ui.label(
                     RichText::new("Откройте сцену в файловом менеджере")
                         .size(12.)
@@ -254,6 +327,7 @@ pub(super) fn toolbar(
             if busy {
                 ui.disable();
             }
+            web_menu(ui, editor);
             let (glyph, label, tint) = if playing {
                 (Icon::Stop, "Остановить", Color32::from_rgb(255, 112, 94))
             } else {
@@ -337,4 +411,61 @@ fn play_button(
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, response.enabled(), label));
     response
+}
+
+#[test]
+fn web_menu_opens_and_closes_without_building_or_changing_the_document() {
+    use egui::{Event, PointerButton};
+    for scale in [1.0, 1.5] {
+        let (project, _) = crate::checks::project();
+        let mut editor = Editor::new(project.path(), "unused".into()).unwrap();
+        let revision = editor.tabs[0].draft_revision();
+        let ctx = egui::Context::default();
+        theme::style(&ctx);
+        ctx.set_pixels_per_point(scale);
+        let mut draw = |events| {
+            let mut anchor = egui::Pos2::ZERO;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(350., 260.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                anchor = ui.cursor().min + egui::vec2(16., 15.);
+                web_menu(ui, &mut editor);
+            });
+            // This test exercises input and layout without a GPU renderer.
+            output.textures_delta.clear();
+            anchor
+        };
+        draw(vec![]);
+        let pos = draw(vec![]);
+        for pressed in [true, false] {
+            draw(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+        draw(vec![]);
+        assert!(egui::Popup::is_any_open(&ctx));
+        draw(vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]);
+        draw(vec![]);
+        assert!(!egui::Popup::is_any_open(&ctx));
+        assert!(!editor.building_game());
+        assert_eq!(editor.tabs[0].draft_revision(), revision);
+    }
 }

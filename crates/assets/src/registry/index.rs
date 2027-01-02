@@ -174,8 +174,7 @@ fn load_snapshot(root: &Path, refresh: bool) -> Result<Arc<Index>> {
     if !refresh && let Some(index) = INDICES.read().unwrap().get(root) {
         return Ok(index.clone());
     }
-    let key = root
-        .canonicalize()
+    let key = astrae_io::canonicalize(root)
         .with_context(|| format!("resolving asset root {}", root.display()))?;
     let _load = LOAD.lock().unwrap();
     if !refresh && let Some(index) = INDICES.read().unwrap().get(&key) {

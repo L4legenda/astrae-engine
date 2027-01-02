@@ -107,7 +107,7 @@ pub enum Script {
 
 impl Script {
     pub fn read(path: &Path) -> Result<Self> {
-        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let bytes = astrae_io::read(path).with_context(|| format!("reading {}", path.display()))?;
         let script: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("parsing {}", path.display()))?;
         for (index, step) in script.steps().iter().enumerate() {

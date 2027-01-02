@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{collections::BTreeMap, io, path::Path};
 
 /// Internal port identity. It never occupies an answer slot.
 pub const OTHERWISE: usize = usize::MAX;
@@ -128,7 +128,7 @@ impl Catalog {
     }
 
     pub fn read(root: &Path) -> Result<Self, String> {
-        match fs::read(Self::path(root)) {
+        match astrae_io::read(Self::path(root)) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error.to_string()),

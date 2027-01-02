@@ -1,4 +1,5 @@
 pub(super) mod animation;
+mod thumbnail;
 
 use std::{
     collections::{BTreeSet, HashMap, HashSet},

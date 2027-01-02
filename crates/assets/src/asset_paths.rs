@@ -61,11 +61,11 @@ impl Redirects {
     fn read_sidecar(root: &Path) -> io::Result<Self> {
         for name in [FILE, LEGACY_FILE] {
             let path = root.join(name);
-            match std::fs::symlink_metadata(&path) {
+            match astrae_io::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     return Err(invalid("The asset path sidecar must not be a symlink"));
                 }
-                Ok(_) => return Self::parse(&std::fs::read(path)?),
+                Ok(_) => return Self::parse(&astrae_io::read(path)?),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
@@ -205,11 +205,11 @@ pub fn resolve_asset_path(root: impl AsRef<Path>, path: &str) -> io::Result<Stri
     let redirects = Redirects::read(root)?;
     let mut resolved = path_string(&redirects.resolve(path)?);
     // Historical aliases from the Astrae registry continue a legacy move chain.
-    if !root.join(&resolved).exists() && crate::registry::supported(&resolved) {
+    if !astrae_io::exists(root.join(&resolved)) && crate::registry::supported(&resolved) {
         let index = crate::registry::index(root).map_err(io::Error::other)?;
         let mut candidate = resolved.clone();
         index.read_ref(&mut candidate, &mut None);
-        if root.join(&candidate).is_file() {
+        if astrae_io::is_file(root.join(&candidate)) {
             resolved = candidate;
         }
     }

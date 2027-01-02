@@ -7,6 +7,7 @@ use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
 pub mod asset_paths;
+pub use astrae_io as io;
 pub mod authoring;
 pub mod dataset;
 pub mod files;
@@ -377,12 +378,11 @@ impl Assets {
 }
 
 fn canonical_path(path: &Path) -> Result<PathBuf> {
-    path.canonicalize()
-        .with_context(|| format!("resolving {}", path.display()))
+    astrae_io::canonicalize(path).with_context(|| format!("resolving {}", path.display()))
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = astrae_io::read(path).with_context(|| format!("reading {}", path.display()))?;
     serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 

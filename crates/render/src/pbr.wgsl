@@ -644,9 +644,9 @@ fn fs_opaque(input: VertexOutput, @builtin(front_facing) front: bool) -> @locati
 
 // Keep the yarn attached to the skinned mesh. Fade each axis before it
 // reaches the pixel grid so the weave cannot shimmer on distant folds.
-fn cloth_weave(uv: vec2<f32>, threads: f32) -> f32 {
+fn cloth_weave(uv: vec2<f32>, threads: f32, uv_width: vec2<f32>) -> f32 {
     let p = uv * threads;
-    let footprint = fwidth(p);
+    let footprint = uv_width * threads;
     let fade = vec2<f32>(1.0) - smoothstep(vec2<f32>(0.18), vec2<f32>(0.5), footprint);
     let twill = 1.0 - smoothstep(0.60, 1.55, footprint.x + footprint.y);
     if (twill <= 0.0 && all(fade == vec2<f32>(0.0))) {
@@ -771,14 +771,20 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
     if (material.surface_options.w > 0.0) {
         return hover_border(input.uv, input.color.r, material.surface_options.w, input.opacity);
     }
+    // A mirror flag varies by instance. Compute screen derivatives before
+    // any fragment in the quad can take the reflection-only path.
+    let sampled = material.base_color * sample_base_color(input.uv);
+    let dx = dpdx(input.world_position);
+    let dy = dpdy(input.world_position);
+    let uvx = dpdx(input.uv);
+    let uvy = dpdy(input.uv);
     if (input.mirror > 0.5) {
         let uv = input.clip_position.xy / camera.viewport.xy * camera.screen_uv.xy + camera.screen_uv.zw;
-        let reflected = textureSample(reflection_texture, reflection_sampler, uv).rgb;
+        let reflected = textureSampleLevel(reflection_texture, reflection_sampler, uv, 0.0).rgb;
         // Reflection target stores linear HDR; the post pass tonemaps it once.
         return vec4<f32>(reflected * vec3<f32>(0.87, 0.92, 0.94) + vec3<f32>(0.025, 0.029, 0.031), 1.0);
     }
     let front_face = front != (camera.viewport.z > 0.5);
-    let sampled = material.base_color * sample_base_color(input.uv);
     var base = sampled * input.color;
     if (material.surface_options.y > 0.5 && !front_face) {
         let mirrored_uv = vec2<f32>(-input.uv.x, input.uv.y);
@@ -789,7 +795,7 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
     if (material.tile_grid.x > 0.0) {
         let grid = input.world_position.xz / material.tile_grid.x;
         let distance = (vec2<f32>(0.5) - abs(fract(grid) - vec2<f32>(0.5))) * material.tile_grid.x;
-        let pixel_size = max(fwidth(input.world_position.xz), vec2<f32>(0.0001));
+        let pixel_size = max(abs(dx.xz) + abs(dy.xz), vec2<f32>(0.0001));
         let joint = vec2<f32>(material.tile_grid.y);
         let coverage = smoothstep(joint, joint + pixel_size, distance);
         tile_interior = coverage.x * coverage.y;
@@ -812,8 +818,8 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
     if (camera.ambient.w > 0.5) {
         return vec4<f32>(base.rgb, alpha);
     }
-    let mr = textureSample(metallic_roughness_texture, material_sampler, input.uv);
-    let emissive_texture_value = textureSample(emissive_texture, material_sampler, input.uv).rgb;
+    let mr = textureSampleGrad(metallic_roughness_texture, material_sampler, input.uv, uvx, uvy);
+    let emissive_texture_value = textureSampleGrad(emissive_texture, material_sampler, input.uv, uvx, uvy).rgb;
     let emissive = material.emissive.rgb * emissive_texture_value;
     if (material.metallic_roughness.z > 0.5) {
         // Unlit materials (hologram markers, etc.) may carry baked vertex
@@ -831,14 +837,10 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
         n = -n;
     }
     if (material.metallic_roughness.w > 0.5) {
-        let dx = dpdx(input.world_position);
-        let dy = dpdy(input.world_position);
-        let uvx = dpdx(input.uv);
-        let uvy = dpdy(input.uv);
         let tangent = cross(dy, n) * uvx.x + cross(n, dx) * uvy.x;
         let bitangent = cross(dy, n) * uvx.y + cross(n, dx) * uvy.y;
         let length_squared = max(dot(tangent, tangent), dot(bitangent, bitangent));
-        let sample = textureSample(normal_texture, material_sampler, input.uv).xyz * 2.0 - 1.0;
+        let sample = textureSampleGrad(normal_texture, material_sampler, input.uv, uvx, uvy).xyz * 2.0 - 1.0;
         if (length_squared > 1e-12) {
             let mapped = (tangent * sample.x + bitangent * sample.y) * inverseSqrt(length_squared) + n * sample.z;
             n = mapped * inverseSqrt(max(dot(mapped, mapped), 1e-12));
@@ -856,7 +858,7 @@ fn shade(input: VertexOutput, front: bool) -> vec4<f32> {
     if (cloth) {
         // Broad, dye-coloured scattering at grazing angles, without a white rim.
         let grazing = 1.0 - n_dot_v;
-        albedo *= cloth_weave(input.uv, material.flags.w) * (1.0 + 0.25 * grazing * grazing);
+        albedo *= cloth_weave(input.uv, material.flags.w, abs(uvx) + abs(uvy)) * (1.0 + 0.25 * grazing * grazing);
     }
     let reflectance = material.surface_options.z;
     let dielectric_f0 = 0.16 * reflectance * reflectance;

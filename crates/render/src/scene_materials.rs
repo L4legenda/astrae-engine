@@ -71,7 +71,7 @@ pub struct SceneMaterials {
     animated_parts: HashMap<usize, Vec<AnimatedPart>>,
     materials: HashMap<MaterialId, PbrMaterialId>,
     geometry: Arc<PreparedGeometry>,
-    animated_since: Option<std::time::Instant>,
+    animated_since: Option<web_time::Instant>,
     revision: u64,
 }
 
@@ -227,7 +227,7 @@ impl SceneMaterials {
                 .is_some_and(|m| m.params.animated())
         }) {
             self.animated_since
-                .get_or_insert_with(std::time::Instant::now);
+                .get_or_insert_with(web_time::Instant::now);
         } else {
             self.animated_since = None;
         }
@@ -389,7 +389,7 @@ impl SceneMaterials {
                 }) {
                     renderer.load_environment_panorama(gpu, path)
                 } else {
-                    std::fs::read(path)
+                    astrae_assets::io::read(path)
                         .map_err(anyhow::Error::from)
                         .and_then(|bytes| renderer.load_environment_ktx2(gpu, &bytes))
                 };

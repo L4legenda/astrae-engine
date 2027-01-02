@@ -37,12 +37,12 @@ pub fn source_of(path: &Path) -> Option<PathBuf> {
 /// A linked document belongs to the source image's card and UID. A document
 /// copied to the project by itself is a first-class, independently movable asset.
 pub fn is_companion(root: &Path, relative: &Path) -> bool {
-    source_of(relative).is_some_and(|source| root.join(source).is_file())
+    source_of(relative).is_some_and(|source| astrae_io::is_file(root.join(source)))
 }
 
 pub fn canonical_card(path: &Path) -> PathBuf {
     source_of(path)
-        .filter(|p| p.is_file())
+        .filter(|p| astrae_io::is_file(p))
         .unwrap_or_else(|| path.to_owned())
 }
 
@@ -51,7 +51,8 @@ pub fn load(path: &Path) -> Result<image::DynamicImage> {
         return Ok(animation.frame(0)?.into());
     }
     // Use the extension as a fallback for formats without a signature (TGA).
-    let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(astrae_io::File::open(path)?))
+        .with_guessed_format()?;
     if reader.format().is_none() {
         reader.set_format(image::ImageFormat::from_path(path)?);
     }
@@ -70,6 +71,12 @@ pub fn playback(path: &Path) -> Result<Option<Archive>> {
         return Ok(Some(archive));
     }
     let doc = companion(path);
+    #[cfg(target_arch = "wasm32")]
+    if astrae_io::is_file(&doc) {
+        let archive = Archive::open(&doc)?;
+        ensure!(archive.cooked(), "Ожидался игровой ресурс Astrae");
+        return Ok(Some(archive));
+    }
     if !doc.is_file() {
         return Ok(None);
     }

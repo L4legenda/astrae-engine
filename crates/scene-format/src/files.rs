@@ -18,7 +18,7 @@ impl Revision {
         Self::Content(content_digest(bytes))
     }
     pub fn read(path: &Path) -> io::Result<Self> {
-        let file = match fs::File::open(path) {
+        let file = match astrae_io::File::open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::Missing),
             Err(error) => return Err(error),
@@ -35,7 +35,7 @@ impl Revision {
 }
 
 pub fn read_limited(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
+    let file = astrae_io::File::open(path)?;
     if file.metadata()?.len() > limit as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

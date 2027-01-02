@@ -201,7 +201,7 @@ impl Catalog {
     /// Missing is a valid, monolingual project. Never treat a corrupt file as missing.
     pub fn read(root: &Path) -> Result<(Self, Revision)> {
         let path = root.join(FILE);
-        match path.symlink_metadata() {
+        match astrae_io::symlink_metadata(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok((Self::default(), Revision::Missing));
             }

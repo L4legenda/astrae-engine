@@ -241,7 +241,7 @@ impl Document {
         if native::is_source(path) || native::is_packed(path) {
             return native::open(path, native::asset_root(path)?);
         }
-        let data = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let data = astrae_io::read(path).with_context(|| format!("reading {}", path.display()))?;
         Self::from_slice(&data).with_context(|| format!("parsing {}", path.display()))
     }
 
@@ -275,7 +275,7 @@ impl Document {
     pub fn from_legacy(path: &Path, root: &Path) -> Result<Self> {
         let legacy: crate::SceneDocument = crate::read_json(path)?;
         ensure!(legacy.version == 1, "unsupported flat scene version");
-        let root = root.canonicalize()?;
+        let root = astrae_io::canonicalize(root)?;
         let folder = path.parent().context("missing scene directory")?;
         let name = path
             .file_stem()
@@ -285,17 +285,13 @@ impl Document {
         document.camera = legacy.camera;
         document.light = legacy.light;
         for (index, object) in legacy.objects.into_iter().enumerate() {
-            let mesh = folder
-                .join(&object.mesh)
-                .canonicalize()
+            let mesh = astrae_io::canonicalize(folder.join(&object.mesh))
                 .with_context(|| format!("mesh {} in {}", object.mesh.display(), path.display()))?;
             let mesh = mesh
                 .strip_prefix(&root)
                 .context("mesh outside the project")?;
-            let material = folder
-                .join(&object.material)
-                .canonicalize()
-                .with_context(|| {
+            let material =
+                astrae_io::canonicalize(folder.join(&object.material)).with_context(|| {
                     format!(
                         "material {} in {}",
                         object.material.display(),
@@ -603,7 +599,7 @@ impl Document {
         let environment = self.native_environment();
         let probe = resolve_asset(root, Path::new(SCENE_LIGHT_PROBE))
             .ok()
-            .filter(|p| p.is_file());
+            .filter(|p| astrae_io::is_file(p));
         (!lights.is_empty() || environment.is_some() || probe.is_some()).then_some(
             crate::SceneLighting {
                 lights,
@@ -627,14 +623,11 @@ pub fn resolve_asset(root: &Path, path: &Path) -> Result<PathBuf> {
 /// path hint when both are present.
 pub fn resolve_asset_ref(root: &Path, path: &Path, uid: Option<&str>) -> Result<PathBuf> {
     ensure!(relative_asset(path), "expected an asset-relative path");
-    let root = root
-        .canonicalize()
+    let root = astrae_io::canonicalize(root)
         .with_context(|| format!("resolving asset root {}", root.display()))?;
     let portable = path.to_string_lossy().replace('\\', "/");
     let resolved = crate::registry::index(&root)?.resolve(&portable, uid);
-    let absolute = root
-        .join(&resolved)
-        .canonicalize()
+    let absolute = astrae_io::canonicalize(root.join(&resolved))
         .with_context(|| format!("locating {}", path.display()))?;
     ensure!(
         absolute.starts_with(&root),

@@ -1,6 +1,8 @@
 # Astrae Engine
 
-Astrae v0.2 — минимальный 3D-движок на Rust с собственным ECS и рендером на `wgpu`. На Windows используется Vulkan, на macOS — Metal.
+Astrae v0.2 — минимальный 3D-движок на Rust с собственным ECS и рендером на `wgpu`. На Windows используется Vulkan, на macOS — Metal, в браузере — WebGPU.
+
+[Сборка игр для браузера](docs/web.md) через меню с глобусом в редакторе или команду `cargo astrae web --project .`.
 
 ## Запуск
 

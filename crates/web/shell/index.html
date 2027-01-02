@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0d0e11">
+<link rel="icon" href="data:,">
+<title>Astrae</title>
+<style>
+:root{color-scheme:dark;background:#08090a;color:#f4f1eb;font:15px/1.5 system-ui,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;height:100dvh;overflow:hidden;display:grid;place-items:center;user-select:none}
+canvas{width:100%;height:100%;max-width:240dvh;max-height:100vw;display:block;outline:0;touch-action:none}
+#load{position:fixed;inset:0;display:grid;place-items:center;background:radial-gradient(ellipse at 50% 30%,#1f1e1c 0%,#101115 50%,#0b0c0e 100%)}
+#load[hidden],[hidden]{display:none}
+main{width:min(390px,85vw);text-align:center;padding-bottom:3vh}
+svg{width:48px;color:#e5be82}
+h1{margin:18px 0 34px;font-size:clamp(21px,4vw,26px);font-weight:520;letter-spacing:-.025em;overflow-wrap:anywhere}
+progress{appearance:none;width:100%;height:3px;display:block;border:none;border-radius:4px;overflow:hidden;background:#363638;accent-color:#e5be82}
+progress::-webkit-progress-bar{background:#363638}
+progress::-webkit-progress-value{background:#e5be82;transition:width .23s}
+progress::-moz-progress-bar{background:#e5be82}
+footer{display:flex;justify-content:space-between;gap:16px;margin-top:13px;color:#bab9b7;font-size:14px}
+output{font-variant-numeric:tabular-nums}
+p{white-space:pre-line;overflow-wrap:anywhere;user-select:text;max-height:35vh;overflow:auto;color:#c9c6c1}
+button{background:#e5be82;color:#1c150b;padding:11px 21px;border:0;border-radius:7px;font:inherit;font-weight:600;cursor:pointer}
+button:hover{background:#f2cb8f}
+#stats{pointer-events:none;position:fixed;left:max(12px,env(safe-area-inset-left));bottom:max(12px,env(safe-area-inset-bottom));padding:7px 11px;border-radius:7px;background:#0e1014da;border:1px solid #ffffff20;color:#c5c9d0;font:12px/1.45 ui-monospace,monospace;white-space:pre}
+#stats::first-line{color:#f5dbac;font-weight:600}
+</style>
+</head>
+<body>
+<canvas id="game" tabindex="0" aria-label="Игра"></canvas>
+<section id="load">
+<main>
+<svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+<path d="M24 4 45 15 24 26 3 15Z M3 24 24 35 45 24 M3 33 24 44 45 33"/>
+</svg>
+<h1 id="title">Astrae</h1>
+<progress value="0" max="100" aria-label="Загрузка"></progress>
+<footer><span role="status">Запуск игры</span><output>0%</output></footer>
+<p id="message" hidden></p>
+<button id="retry" hidden>Повторить</button>
+<noscript>Для запуска игры включите JavaScript.</noscript>
+</main>
+</section>
+<div id="stats" hidden></div>
+<script>
+if(location.protocol==="file:"){
+  document.querySelector("footer").hidden=document.querySelector("progress").hidden=true;
+  document.getElementById("message").hidden=false;
+  document.getElementById("message").textContent="Запустите игру через «Открыть в браузере» в редакторе Astrae или с локального HTTP-сервера.";
+}
+</script>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

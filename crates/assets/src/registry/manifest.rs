@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 
@@ -51,7 +50,7 @@ pub(super) fn missing_path(uid: &str, path: &str) -> String {
 
 pub(super) fn read_manifest(root: &Path) -> Result<(Manifest, bevy_scene_format::Revision)> {
     let path = root.join(FILE);
-    match fs::symlink_metadata(&path) {
+    match astrae_io::symlink_metadata(&path) {
         Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
             bail!("Asset registry must be a regular file");
         }

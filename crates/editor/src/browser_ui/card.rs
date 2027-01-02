@@ -19,6 +19,26 @@ use crate::{
 
 use super::{Action, file_size, filename, folder_drop, menu};
 
+// Numbered chapters often repeat the collection and file number before the title.
+fn scene_title<'a>(name: &'a str, path: &Path) -> &'a str {
+    let mut parts = name.rsplitn(3, " · ");
+    if let (Some(title), Some(number), Some(_)) = (parts.next(), parts.next(), parts.next())
+        && !title.trim().is_empty()
+        && !number.is_empty()
+        && number.bytes().all(|c| c.is_ascii_digit())
+        && path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| {
+                stem.strip_prefix(number)
+                    .is_some_and(|s| s.starts_with(['_', '-', ' ']))
+            })
+    {
+        return title.trim();
+    }
+    name
+}
+
 pub(super) fn card(
     ui: &mut Ui,
     thumbnails: &mut Thumbnails,
@@ -58,7 +78,11 @@ pub(super) fn card(
     };
     painter.rect_filled(rect, 10., background);
     let compact = height < CARD_HEIGHT;
-    let preview_height = if compact {
+    let scene = !entry.directory && astrae_assets::files::is_scene_path(&entry.path);
+    let scene_card = scene && !astrae_assets::files::is_scene_json(&entry.path);
+    let preview_height = if scene_card {
+        height - if compact { 31. } else { 39. }
+    } else if compact {
         (height - 45.).min(PREVIEW)
     } else {
         PREVIEW
@@ -86,7 +110,6 @@ pub(super) fn card(
     let portrait = meta
         .and_then(|m| m.portraits.first())
         .map(|p| Path::new(&p.path));
-    let scene = !entry.directory && astrae_assets::files::is_scene_path(&entry.path);
     let picture = !entry.directory && astrae_assets::files::is_image(&entry.path);
     let (icon, accent, mut label, preview) = if entry.directory {
         (Icon::Folder, MUTED, "Папка".into(), None)
@@ -108,12 +131,7 @@ pub(super) fn card(
     } else if scene && astrae_assets::files::is_scene_json(&entry.path) {
         (Icon::Layer, AMBER, "Импорт сцены · JSON".into(), None)
     } else if scene {
-        (
-            Icon::Layer,
-            AMBER,
-            format!("Сцена · {}", filename(&entry.path)),
-            Some(Kind::Scene),
-        )
+        (Icon::Layer, AMBER, "Сцена".into(), Some(Kind::Scene))
     } else if entry.path == std::path::Path::new(astrae_assets::localization::FILE) {
         (Icon::Globe, GREEN, "Переводы игры".to_owned(), None)
     } else if astrae_assets::files::is_dialogue(&entry.path) {
@@ -180,7 +198,7 @@ pub(super) fn card(
         if picture && let Some(dims) = thumbnails.dimensions(path) {
             label = format!("{extension} · {:.0} × {:.0}", dims.x, dims.y);
         }
-        let area = if compact || picture || portrait.is_some() {
+        let area = if !scene_card && (compact || picture || portrait.is_some()) {
             let factor = (inner.width() / size.x).min(inner.height() / size.y);
             Rect::from_center_size(inner.center(), size * factor)
         } else {
@@ -194,9 +212,15 @@ pub(super) fn card(
         if !picture && portrait.is_some() {
             crate::images::checker(ui, area.shrink(1.), 9.);
         }
-        egui::Image::new((thumb.id(), area.size()))
-            .corner_radius(rounded)
-            .paint_at(ui, area);
+        let mut image = egui::Image::new((thumb.id(), area.size()));
+        if scene_card {
+            let scale = (inner.width() / size.x).max(inner.height() / size.y);
+            image = image.uv(Rect::from_center_size(
+                pos2(0.5, 0.5),
+                inner.size() / (size * scale),
+            ));
+        }
+        image.corner_radius(rounded).paint_at(ui, area);
     } else {
         let icon = if picture && thumbnails.failed(&entry.path) {
             Icon::File
@@ -258,37 +282,68 @@ pub(super) fn card(
         Stroke::new(1.0_f32, accent.gamma_multiply(0.65)),
     );
     paint_button_fx(ui, &response, 0.75, 10.);
-    text::paint(
-        ui,
-        Rect::from_min_max(
-            pos2(
-                rect.left() + 8.,
-                inner.bottom() + if compact { 4. } else { 7. },
+    if scene_card {
+        let caption = Rect::from_min_max(
+            pos2(rect.left() + 10., inner.bottom()),
+            pos2(rect.right() - 10., rect.bottom()),
+        );
+        icon::paint(
+            ui,
+            Icon::Layer,
+            accent,
+            caption.left_center() + vec2(7., 0.),
+            14.,
+        );
+        let title = if name == filename(&entry.path) {
+            entry
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&name)
+        } else {
+            scene_title(&name, &entry.path)
+        };
+        text::paint(
+            ui,
+            Rect::from_min_max(caption.min + vec2(22., 0.), caption.max),
+            title,
+            13.,
+            TEXT,
+            TextWrap::SingleLine,
+        );
+    } else {
+        text::paint(
+            ui,
+            Rect::from_min_max(
+                pos2(
+                    rect.left() + 8.,
+                    inner.bottom() + if compact { 4. } else { 7. },
+                ),
+                pos2(
+                    rect.right() - 8.,
+                    inner.bottom() + if compact { 21. } else { 38. },
+                ),
             ),
-            pos2(
-                rect.right() - 8.,
-                inner.bottom() + if compact { 21. } else { 38. },
+            &name,
+            13.,
+            TEXT,
+            TextWrap::Lines(if compact { 1 } else { 2 }),
+        );
+        text::paint(
+            ui,
+            Rect::from_min_max(
+                pos2(
+                    rect.left() + 8.,
+                    inner.bottom() + if compact { 23. } else { 43. },
+                ),
+                pos2(rect.right() - 8., rect.bottom() - 2.),
             ),
-        ),
-        &name,
-        13.,
-        TEXT,
-        TextWrap::Lines(if compact { 1 } else { 2 }),
-    );
-    text::paint(
-        ui,
-        Rect::from_min_max(
-            pos2(
-                rect.left() + 8.,
-                inner.bottom() + if compact { 23. } else { 43. },
-            ),
-            pos2(rect.right() - 8., rect.bottom() - 2.),
-        ),
-        &label,
-        11.,
-        accent,
-        TextWrap::Lines(1),
-    );
+            &label,
+            11.,
+            accent,
+            TextWrap::Lines(1),
+        );
+    }
     if selected || response.hovered() {
         painter.rect_stroke(
             rect,
@@ -297,7 +352,11 @@ pub(super) fn card(
             StrokeKind::Inside,
         );
     }
-    let mut hint = format!("{}\n{} · {}", name, entry.path.display(), label);
+    let mut hint = if scene_card {
+        format!("{}\n{}", name, entry.path.display())
+    } else {
+        format!("{}\n{} · {}", name, entry.path.display(), label)
+    };
     if let Some(reason) = thumbnails.failure(path) {
         hint.push('\n');
         hint.push_str(reason);

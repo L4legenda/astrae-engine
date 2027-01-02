@@ -170,6 +170,8 @@ impl PbrRenderer {
         if let Some(encoder) = mip_encoder {
             gpu.queue.submit([encoder.finish()]);
         }
+        #[cfg(target_arch = "wasm32")]
+        let mut custom_programs = Vec::new();
         for index in assets.pbr_material_ids() {
             let id = PbrMaterialId(index);
             let data = assets.surface_data(id);
@@ -198,6 +200,15 @@ impl PbrRenderer {
                 }
             }
             let authored = data.map(|data| Box::new(surface::Authored::new(assets, id, data)));
+            // WebGPU can stall the presentation queue for hundreds of ms
+            // compiling a new fragment program, even when pipeline creation
+            // returns immediately. Prepare the main pass with the scene,
+            // including effects that are initially invisible. Reflections
+            // and other variants still share the normal on-demand cache.
+            #[cfg(target_arch = "wasm32")]
+            if authored.as_ref().is_some_and(|s| s.program.is_some()) {
+                custom_programs.push((id, surface::Variant::new(1., false)));
+            }
             let (metallic, roughness, unlit) = (
                 match material.metallic {
                     value if value.is_finite() => value.clamp(0.0, 1.0),
@@ -372,6 +383,9 @@ impl PbrRenderer {
                 },
             );
         }
+        #[cfg(target_arch = "wasm32")]
+        self.surface_pipelines
+            .resolve(&gpu.device, &mut self.materials, &custom_programs);
         for index in assets.model_mesh_ids() {
             let id = ModelMeshId(index);
             let version = assets.model_mesh_version(id);

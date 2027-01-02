@@ -17,11 +17,17 @@ fn main() -> std::io::Result<()> {
                 "astrae-editor",
             ]);
         }
+        Some("web") => {
+            cargo
+                .args(["run", "--release", "--locked", "-p", "astrae-web", "--"])
+                .args(&args[1..]);
+        }
         Some("build" | "check" | "test" | "clippy" | "run") => {
             cargo.args(&args);
         }
         _ => {
             eprintln!("cargo astrae [build|check|test|clippy|run] [Cargo arguments...]");
+            eprintln!("cargo astrae web --project DIR [--out DIR] [--scene FILE]");
             eprintln!("With no arguments, builds the release editor and player.");
             if matches!(args[0].to_str(), Some("--help" | "-h")) {
                 return Ok(());

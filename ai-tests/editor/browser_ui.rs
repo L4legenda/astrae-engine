@@ -665,6 +665,26 @@ fn browser_image_keyboard_reuses_tab_and_cycles_in_current_folder() {
 }
 
 #[test]
+fn scene_card_shows_one_title_but_keeps_the_full_name_searchable() {
+    let mut rig = Rig::new();
+    let title = "Глава · 04 · Рассвет";
+    rig.editor.tab().document.name = title.into();
+    rig.editor
+        .save(0, "models/04_morning.scene".into())
+        .unwrap();
+    // Restrict the search to this folder. Saving also creates a separate
+    // environment preset with the full scene name under environments/.
+    rig.editor.browser.enter("models".into());
+    for query in ["Глава", "04_morning.scene", "Рассв"] {
+        rig.editor.browser.query = query.into();
+        let output = rig.settle();
+        assert!(label(&output, "Рассвет").is_some(), "{query}");
+        assert!(label(&output, title).is_none(), "{query}");
+        assert!(label(&output, "Сцена · 04_morning.scene").is_none());
+    }
+}
+
+#[test]
 #[ignore = "requires a graphics device"]
 fn browser_gpu_snapshots_at_native_and_high_dpi() {
     use astrae_render::{Capture, Gpu, platform_instance};
